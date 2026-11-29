@@ -8,7 +8,8 @@
 shared_buffers = 384MB
 effective_cache_size = 1200MB
 maintenance_work_mem = 128MB
-# Per sort/hash node, per backend (hash nodes get hash_mem_multiplier x 2).
+# Per sort or hash node, per backend; a hash node may use
+# work_mem x hash_mem_multiplier (default 2), so 32 MB.
 # The memory_api vector searches spilled 2-4 MB to temp files at 4 MB.
 # Only about 8 client connections are open, so 16 MB is safe on this box.
 work_mem = 16MB
