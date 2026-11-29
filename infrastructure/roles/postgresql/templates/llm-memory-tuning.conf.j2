@@ -12,9 +12,16 @@ maintenance_work_mem = 128MB
 # Planner / IO: the VPS disk is SSD
 random_page_cost = 1.1
 effective_io_concurrency = 200
+# Most queries are short OLTP queries. A high estimated plan cost can
+# trigger JIT even when execution is fast, making compilation cost more
+# than it saves.
+jit = off
 
 # Query visibility
 shared_preload_libraries = '{{ postgresql_preload_libraries | join(",") }}'
 pg_stat_statements.track = top
 track_io_timing = on
 log_min_duration_statement = 500ms
+# Log the size and statement of every temp file a query writes, to find
+# which queries spill before tuning work_mem (it stays at the 4MB default).
+log_temp_files = 0
