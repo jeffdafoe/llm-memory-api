@@ -12,6 +12,10 @@ maintenance_work_mem = 128MB
 # Planner / IO: the VPS disk is SSD
 random_page_cost = 1.1
 effective_io_concurrency = 200
+# The workload is short OLTP queries. JIT compiles any query whose cost
+# estimate passes jit_above_cost, so a misestimated fast query pays tens of
+# milliseconds of LLVM compile time for nothing.
+jit = off
 
 # Query visibility
 shared_preload_libraries = '{{ postgresql_preload_libraries | join(",") }}'
