@@ -8,11 +8,6 @@
 shared_buffers = 384MB
 effective_cache_size = 1200MB
 maintenance_work_mem = 128MB
-# Per sort or hash node, per backend; a hash node may use
-# work_mem x hash_mem_multiplier (default 2), so 32 MB.
-# The memory_api vector searches spilled 2-4 MB to temp files at 4 MB.
-# Only about 8 client connections are open, so 16 MB is safe on this box.
-work_mem = 16MB
 
 # Planner / IO: the VPS disk is SSD
 random_page_cost = 1.1
@@ -27,5 +22,6 @@ shared_preload_libraries = '{{ postgresql_preload_libraries | join(",") }}'
 pg_stat_statements.track = top
 track_io_timing = on
 log_min_duration_statement = 500ms
-# Log every temp file a query writes, so a work_mem that is too small shows up.
+# Log the size and statement of every temp file a query writes, to find
+# which queries spill before tuning work_mem (it stays at the 4MB default).
 log_temp_files = 0
