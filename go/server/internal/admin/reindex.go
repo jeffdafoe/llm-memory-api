@@ -9,6 +9,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/notes"
 )
 
@@ -64,7 +65,23 @@ type reindexStatus struct {
 // notesReindex is POST /admin/notes/reindex: it answers at once and then,
 // in the background, deletes every chunk and indexes every live note again,
 // one at a time, oldest namespace and slug first.
+//
+// An optional slug_prefix (a non-empty string) limits the run to the notes
+// whose slug starts with it, in every namespace: only their chunks are
+// deleted, and only they are indexed again. It is for a change to how one
+// folder is indexed, such as a sim NPC's context/people/ impressions
+// (LLM-1033), where re-embedding every note would be wasted provider calls.
+// The match is case-sensitive, as the folder rules are.
 func (rt *ContentRoutes) notesReindex(w http.ResponseWriter, r *http.Request) error {
+	prefix := ""
+	if f, ok := httpapi.BodyFields(r); ok && f.Raw("slug_prefix") != nil {
+		s, isString := f.String("slug_prefix")
+		if !isString || s == "" {
+			return httpapi.BadRequest(w, "slug_prefix must be a non-empty string")
+		}
+		prefix = s
+	}
+
 	rt.reindex.mu.Lock()
 	if rt.reindex.state != nil && rt.reindex.state.running {
 		rt.reindex.mu.Unlock()
@@ -81,7 +98,7 @@ func (rt *ContentRoutes) notesReindex(w http.ResponseWriter, r *http.Request) er
 	// behind it. Node's run had no bound; each step waits on the embeddings
 	// API.
 	if !db.BackgroundUnbounded(func(ctx context.Context) {
-		rt.runReindex(ctx, progress, userID)
+		rt.runReindex(ctx, progress, userID, prefix)
 	}) {
 		// Shutting down: nothing will run, so nothing is running.
 		rt.reindex.mu.Lock()
@@ -92,7 +109,7 @@ func (rt *ContentRoutes) notesReindex(w http.ResponseWriter, r *http.Request) er
 	return httpapi.WriteJSON(w, http.StatusOK, map[string]bool{"started": true})
 }
 
-func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, userID int) {
+func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, userID int, prefix string) {
 	fail := func(err error) {
 		rt.Log.Errorf("Admin notes reindex error: %s", err)
 		rt.reindex.mu.Lock()
@@ -100,7 +117,19 @@ func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, use
 		p.result = reindexFailure{Error: err.Error()}
 		rt.reindex.mu.Unlock()
 	}
-	tag, err := rt.DB.Exec(ctx, "DELETE FROM memory_chunks")
+	deleteSQL := "DELETE FROM memory_chunks"
+	selectSQL := "SELECT id, namespace, slug, content, title, metadata FROM documents WHERE deleted_at IS NULL ORDER BY namespace, slug"
+	var args []any
+	if prefix != "" {
+		// The prefix is matched literally: EscapeLikePattern escapes the
+		// LIKE wildcards in it, and the appended "%" is the one wildcard.
+		args = []any{memory.EscapeLikePattern(prefix) + "%"}
+		deleteSQL = `DELETE FROM memory_chunks WHERE source_file LIKE $1 ESCAPE '\'`
+		selectSQL = `SELECT id, namespace, slug, content, title, metadata FROM documents
+            WHERE deleted_at IS NULL AND slug LIKE $1 ESCAPE '\'
+            ORDER BY namespace, slug`
+	}
+	tag, err := rt.DB.Exec(ctx, deleteSQL, args...)
 	if err != nil {
 		fail(err)
 		return
@@ -108,11 +137,12 @@ func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, use
 	chunksDeleted := tag.RowsAffected()
 
 	type doc struct {
+		id                       int
 		namespace, slug, content string
 		title                    *string
 		metadata                 []byte
 	}
-	rows, err := rt.DB.Query(ctx, "SELECT namespace, slug, content, title, metadata FROM documents WHERE deleted_at IS NULL ORDER BY namespace, slug")
+	rows, err := rt.DB.Query(ctx, selectSQL, args...)
 	if err != nil {
 		fail(err)
 		return
@@ -120,7 +150,7 @@ func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, use
 	var docs []doc
 	for rows.Next() {
 		var d doc
-		if err := rows.Scan(&d.namespace, &d.slug, &d.content, &d.title, &d.metadata); err != nil {
+		if err := rows.Scan(&d.id, &d.namespace, &d.slug, &d.content, &d.title, &d.metadata); err != nil {
 			rows.Close()
 			fail(err)
 			return
@@ -145,7 +175,11 @@ func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, use
 	}
 	enrich := enabled == "true"
 	for _, d := range docs {
-		res, err := rt.Memory.Ingest(ctx, d.namespace, d.slug, d.content)
+		// IngestDocument, not Ingest: the list above is a snapshot, and a
+		// note can be deleted, edited or moved while the run embeds it. The
+		// row guard writes nothing for a deleted or newer note and follows a
+		// move, so the run cannot put back chunks a later write removed.
+		res, err := rt.Memory.IngestDocument(ctx, d.id, d.namespace, d.slug, d.content)
 		rt.reindex.mu.Lock()
 		if err != nil {
 			p.errors = append(p.errors, reindexError{Namespace: d.namespace, Slug: d.slug, Error: err.Error()})
@@ -196,6 +230,7 @@ func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, use
 	rt.reindex.mu.Unlock()
 	rt.LogAdmin("notes_reindex", logger.Fields{
 		{Key: "user_id", Value: userID},
+		{Key: "slug_prefix", Value: prefix},
 		{Key: "chunks_deleted", Value: result.ChunksDeleted},
 		{Key: "docs_indexed", Value: result.DocsIndexed},
 		{Key: "chunks_created", Value: result.ChunksCreated},
