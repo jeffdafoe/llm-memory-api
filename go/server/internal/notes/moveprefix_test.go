@@ -3,7 +3,6 @@ package notes
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/pashagolub/pgxmock/v6"
@@ -12,40 +11,35 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
 )
 
-// expectPrefixScan answers the prefix scan: the nesting guard (not nested),
-// the count and the conflicts. Each conflict is a destination slug; the
-// source that would move onto it is the same rest under oldPrefix, and it
-// is an overwrite when overwrites names it in any case (Postgres decides
-// that in the real query).
-func expectPrefixScan(mock pgxmock.PgxPoolIface, ns, oldPrefix, newPrefix, oldLike string, sources int64, overwrites []string, conflicts ...string) {
-	if newPrefix != "" {
-		mock.ExpectQuery(`SELECT LOWER\(\$1\) = LOWER\(\$2\)`).WithArgs(oldPrefix, newPrefix).
-			WillReturnRows(pgxmock.NewRows([]string{"same", "nested"}).AddRow(false, false))
+// expectPrefixSources answers the move's read of the notes under the
+// prefix, which must lock them (FOR UPDATE), and the read of their
+// destinations. sources are (slug, destination) pairs; the notes get ids
+// 1, 2, ...
+func expectPrefixSources(mock pgxmock.PgxPoolIface, ns, oldPrefix, newPrefix, oldLike string, sources ...[2]string) {
+	ids, slugs := []int{}, []string{}
+	found := pgxmock.NewRows([]string{"id", "slug"})
+	dests := pgxmock.NewRows([]string{"id", "slug", "dest"})
+	for i, s := range sources {
+		ids = append(ids, i+1)
+		slugs = append(slugs, s[0])
+		found.AddRow(i+1, s[0])
+		dests.AddRow(i+1, s[0], s[1])
 	}
-	mock.ExpectExec(`SELECT slug, title FROM documents`).WithArgs(ns, oldLike).
-		WillReturnResult(pgxmock.NewResult("SELECT", sources))
-	rows := pgxmock.NewRows([]string{"slug", "title", "source", "overwrite"})
-	for _, c := range conflicts {
-		title := "T " + c
-		overwrite := false
-		for _, o := range overwrites {
-			overwrite = overwrite || strings.EqualFold(o, c)
-		}
-		rows.AddRow(c, &title, oldPrefix+strings.TrimPrefix(c, newPrefix), overwrite)
+	mock.ExpectQuery(`SELECT id, slug FROM documents[\s\S]*FOR UPDATE`).WithArgs(ns, oldLike).WillReturnRows(found)
+	if len(sources) > 0 {
+		mock.ExpectQuery(`WITH ORDINALITY`).WithArgs(ids, slugs, newPrefix, oldPrefix).WillReturnRows(dests)
 	}
-	if overwrites == nil {
-		overwrites = []string{}
-	}
-	mock.ExpectQuery(`SELECT d2.slug, d2.title, d1.slug,`).WithArgs(ns, oldPrefix, newPrefix, oldLike, overwrites).WillReturnRows(rows)
 }
 
 func TestMovePrefixMovesEverythingInOneTransaction(t *testing.T) {
 	mock := testutil.NewMock(t)
 	mock.MatchExpectationsInOrder(true)
-	expectPrefixScan(mock, "ns", "a_b/", "c/", `a\_b/`, 2, nil)
+	mock.ExpectQuery(`SELECT LOWER\(\$1\) = LOWER\(\$2\)`).WithArgs("a_b/", "c/").
+		WillReturnRows(pgxmock.NewRows([]string{"same", "nested"}).AddRow(false, false))
 	mock.ExpectBegin()
-	mock.ExpectQuery(`FOR UPDATE`).WithArgs("ns", "a_b/", "c/", `a\_b/`, []string{}).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "dest"}).AddRow(1, "a_b/x", "c/x").AddRow(2, "A_B/Y", "c/Y"))
+	expectPrefixSources(mock, "ns", "a_b/", "c/", `a\_b/`, [2]string{"a_b/x", "c/x"}, [2]string{"A_B/Y", "c/Y"})
+	mock.ExpectQuery(`SELECT d.id, d.slug, d.title, m.source_id`).WithArgs("ns", []int{1, 2}, []string{"c/x", "c/Y"}).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "title", "source_id"}))
 	mock.ExpectExec(`SET source_file = x.dest`).WithArgs("ns", "a_b/", "c/", `a\_b/`, []string{"a_b/x", "A_B/Y"}, []string{"c/x", "c/Y"}).WillReturnResult(pgxmock.NewResult("UPDATE", 5))
 	mock.ExpectExec(`SET slug = m.new_slug, updated_at`).WithArgs([]int{1, 2}, []string{"c/x", "c/Y"}).WillReturnResult(pgxmock.NewResult("UPDATE", 2))
 	mock.ExpectExec(`UPDATE note_synchronization src`).WithArgs("ns", []string{"a_b/x", "A_B/Y"}, []string{"c/x", "c/Y"}).WillReturnResult(pgxmock.NewResult("UPDATE", 0))
@@ -64,17 +58,25 @@ func TestMovePrefixMovesEverythingInOneTransaction(t *testing.T) {
 	}
 }
 
+// The notes named for overwrite are locked after the sources, and a
+// conflict is an overwrite only at a locked note. The overwritten note is
+// soft-deleted by id.
 func TestMovePrefixOverwritesListedConflictsAndSkipsTheRest(t *testing.T) {
 	mock := testutil.NewMock(t)
 	mock.MatchExpectationsInOrder(true)
-	expectPrefixScan(mock, "ns", "a/", "b/", "a/", 3, []string{"B/Over"}, "b/keep", "b/over")
+	mock.ExpectQuery(`SELECT LOWER\(\$1\) = LOWER\(\$2\)`).WithArgs("a/", "b/").
+		WillReturnRows(pgxmock.NewRows([]string{"same", "nested"}).AddRow(false, false))
 	mock.ExpectBegin()
-	mock.ExpectExec(`UPDATE documents SET deleted_at = NOW\(\)`).WithArgs("ns", []string{"b/over"}).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+	expectPrefixSources(mock, "ns", "a/", "b/", "a/", [2]string{"a/keep", "b/keep"}, [2]string{"a/over", "b/over"}, [2]string{"a/z", "b/z"})
+	mock.ExpectQuery(`SELECT id FROM documents[\s\S]*FOR UPDATE`).WithArgs("ns", []string{"B/Over"}, []string{"b/keep", "b/over", "b/z"}).
+		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(20))
+	keepTitle, overTitle := "T keep", "T over"
+	mock.ExpectQuery(`SELECT d.id, d.slug, d.title, m.source_id`).WithArgs("ns", []int{1, 2, 3}, []string{"b/keep", "b/over", "b/z"}).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "title", "source_id"}).AddRow(10, "b/keep", &keepTitle, 1).AddRow(20, "b/over", &overTitle, 2))
+	mock.ExpectExec(`UPDATE documents SET deleted_at = NOW\(\)\s+WHERE id = ANY\(\$1\)`).WithArgs([]int{20}).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	mock.ExpectExec(`DELETE FROM memory_chunks`).WithArgs("ns", []string{"b/over"}).WillReturnResult(pgxmock.NewResult("DELETE", 1))
-	mock.ExpectQuery(`slug != ALL\(\$5\)\s+FOR UPDATE`).WithArgs("ns", "a/", "b/", "a/", []string{"a/keep"}).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "dest"}).AddRow(1, "a/over", "b/over").AddRow(2, "a/z", "b/z"))
 	mock.ExpectExec(`SET source_file = x.dest`).WithArgs("ns", "a/", "b/", "a/", []string{"a/over", "a/z"}, []string{"b/over", "b/z"}).WillReturnResult(pgxmock.NewResult("UPDATE", 2))
-	mock.ExpectExec(`SET slug = m.new_slug, updated_at`).WithArgs([]int{1, 2}, []string{"b/over", "b/z"}).WillReturnResult(pgxmock.NewResult("UPDATE", 2))
+	mock.ExpectExec(`SET slug = m.new_slug, updated_at`).WithArgs([]int{2, 3}, []string{"b/over", "b/z"}).WillReturnResult(pgxmock.NewResult("UPDATE", 2))
 	mock.ExpectExec(`UPDATE note_synchronization src`).WithArgs("ns", []string{"a/over", "a/z"}, []string{"b/over", "b/z"}).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	mock.ExpectCommit()
 
@@ -95,10 +97,10 @@ func TestMovePrefixOverwritesListedConflictsAndSkipsTheRest(t *testing.T) {
 func TestMovePrefixFailedWriteRollsBack(t *testing.T) {
 	mock := testutil.NewMock(t)
 	mock.MatchExpectationsInOrder(true)
-	expectPrefixScan(mock, "ns", "a/", "", "a/", 1, nil)
 	mock.ExpectBegin()
-	mock.ExpectQuery(`FOR UPDATE`).WithArgs("ns", "a/", "", "a/", []string{}).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "dest"}).AddRow(1, "a/x", "x"))
+	expectPrefixSources(mock, "ns", "a/", "", "a/", [2]string{"a/x", "x"})
+	mock.ExpectQuery(`SELECT d.id, d.slug, d.title, m.source_id`).WithArgs("ns", []int{1}, []string{"x"}).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "title", "source_id"}))
 	mock.ExpectExec(`SET source_file = x.dest`).WithArgs("ns", "a/", "", "a/", []string{"a/x"}, []string{"x"}).WillReturnError(errors.New("connection reset"))
 	mock.ExpectRollback()
 
