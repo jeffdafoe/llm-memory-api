@@ -67,6 +67,10 @@ func TestMovePrefixMovesEverythingInOneTransaction(t *testing.T) {
 	mock.ExpectQuery(`SELECT d.id, d.slug, d.title, m.source_id`).WithArgs("ns", []int{1, 2}, []string{"c/x", "c/Y"}).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "title", "source_id"}))
 	expectNoIncoming(mock, []int{1, 2}, []string{"c/x", "c/Y"})
+	// The raw file is checked against the notes after the move: the two
+	// moving sources are gone from their slugs and live at their new ones.
+	mock.ExpectQuery(`AS r\(old_file, new_file\)`).WithArgs("ns", []string{"a_b/raw"}, []string{"c/raw"}, []int{1, 2}, []string{"c/x", "c/Y"}).
+		WillReturnRows(pgxmock.NewRows([]string{"old_file", "new_file", "slug"}))
 	mock.ExpectExec(`SET source_file = x.dest`).WithArgs("ns", []string{"a_b/x", "A_B/Y"}, []string{"c/x", "c/Y"}, []string{"a_b/raw"}, []string{"c/raw"}).WillReturnResult(pgxmock.NewResult("UPDATE", 5))
 	mock.ExpectExec(`SET slug = m.new_slug, updated_at`).WithArgs([]int{1, 2}, []string{"c/x", "c/Y"}).WillReturnResult(pgxmock.NewResult("UPDATE", 2))
 	mock.ExpectExec(`UPDATE note_synchronization src`).WithArgs("ns", []string{"a_b/x", "A_B/Y"}, []string{"c/x", "c/Y"}).WillReturnResult(pgxmock.NewResult("UPDATE", 0))
