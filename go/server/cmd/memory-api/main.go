@@ -29,6 +29,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/cron"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/dream"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/server"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/watchdog"
 )
@@ -156,6 +157,16 @@ func run() error {
 		close(sweeperDone)
 	}()
 
+	// The re-embed pass fills chunk embeddings an ingest could not get
+	// during a provider outage. Like the sweeper, it drains its own pass.
+	reembedder := &memory.Reembedder{Service: services.Memory}
+	reembedDone := make(chan struct{})
+	reembedClean := true
+	go func() {
+		reembedClean = reembedder.Run(ctx, backgroundDrain)
+		close(reembedDone)
+	}()
+
 	serveErr := make(chan error, 1)
 	go func() {
 		serveErr <- srv.Serve(listener)
@@ -204,6 +215,10 @@ func run() error {
 	<-sweeperDone
 	if !sweptClean {
 		fmt.Fprintln(os.Stderr, "memory-api: stale-activity sweep still running at shutdown")
+	}
+	<-reembedDone
+	if !reembedClean {
+		fmt.Fprintln(os.Stderr, "memory-api: re-embed pass still running at shutdown")
 	}
 	if !db.DrainBackground(backgroundDrain) {
 		fmt.Fprintln(os.Stderr, "memory-api: background writes still running at shutdown")
