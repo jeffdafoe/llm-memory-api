@@ -96,6 +96,11 @@ func TestNarrateEvent(t *testing.T) {
 		{`{"kind":"labor_unpaid","payload":{"role":"employer","counterparty":"Abraham Warren","amount":12,"text":"Abraham Warren finished the work for you, but you could not pay the 1 milk and 12 coins agreed for it."}}`,
 			"(Abraham Warren finished the work for you, but you could not pay the 1 milk and 12 coins agreed for it.)"},
 		{`{"kind":"labor_unpaid","payload":{"role":"worker","amount":12}}`, ""},
+		{`{"kind":"booking_lapsed","payload":{"order_id":9,"amount":4,"refunded":4,"text":"The room you booked at Hannah's Inn was never taken up, so the booking lapsed, and the 4 coins you paid came back to you."}}`,
+			"(The room you booked at Hannah's Inn was never taken up, so the booking lapsed, and the 4 coins you paid came back to you.)"},
+		{`{"kind":"booking_lapsed","payload":{"order_id":9,"amount":4,"refunded":2,"text":"The room Ezekiel Crane booked with you was never taken up, so the booking lapsed. You had already spent the 4 coins they paid, so you could give back only the 2 coins you had left."}}`,
+			"(The room Ezekiel Crane booked with you was never taken up, so the booking lapsed. You had already spent the 4 coins they paid, so you could give back only the 2 coins you had left.)"},
+		{`{"kind":"booking_lapsed","payload":{"order_id":9}}`, ""},
 	}
 	for _, c := range cases {
 		if got := narrate(t, c.event); got != c.want {

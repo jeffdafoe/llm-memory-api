@@ -434,7 +434,10 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 	// labor_unpaid (salem LLM-1014): a finished job the employer could not pay,
 	// one row per party (the worker unpaid, the employer who could not pay),
 	// pre-rendered from that party's view by the engine.
-	case "ruled", "placed_ward", "order_lapsed", "farm_tools_worn", "settled", "labor_unpaid":
+	// booking_lapsed (salem LLM-1013): a room booking that was never taken up
+	// and lapsed, one row per party (the guest, the keeper), with the refund or
+	// kept deposit, pre-rendered from that party's view by the engine.
+	case "ruled", "placed_ward", "order_lapsed", "farm_tools_worn", "settled", "labor_unpaid", "booking_lapsed":
 		s, err := sanitizeNarration(or(prop(p, "text"), ""))
 		if err != nil || s == "" {
 			return "", err
