@@ -23,6 +23,11 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # Wait 7 days after an action release before an update is proposed
+    # (LLM-1065). The updates auto-merge, so this wait is the time a bad
+    # release has to be found and withdrawn. Security updates do not wait.
+    cooldown:
+      default-days: 7
     # Actions are pinned to commit SHAs (LLM-1059), so each action release is
     # an update here. One group keeps a week's updates in one PR.
     groups:
