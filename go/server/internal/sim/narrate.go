@@ -431,7 +431,10 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 	// settled (salem LLM-1018): the passive party's side of a settlement the
 	// engine made outside its turn (a carter buy, a wage, a night's rent),
 	// pre-rendered from that party's view by the engine.
-	case "ruled", "placed_ward", "order_lapsed", "farm_tools_worn", "settled":
+	// labor_unpaid (salem LLM-1014): a finished job the employer could not pay,
+	// one row per party (the worker unpaid, the employer who could not pay),
+	// pre-rendered from that party's view by the engine.
+	case "ruled", "placed_ward", "order_lapsed", "farm_tools_worn", "settled", "labor_unpaid":
 		s, err := sanitizeNarration(or(prop(p, "text"), ""))
 		if err != nil || s == "" {
 			return "", err
