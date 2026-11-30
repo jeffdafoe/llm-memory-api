@@ -91,6 +91,11 @@ func TestNarrateEvent(t *testing.T) {
 		{`{"kind":"settled","payload":{"settlement":"carter_buy","counterparty":"Isaac Reed","amount":6,"text":"Sold 3 salt to the carter Isaac Reed for 6 coins."}}`,
 			"(Sold 3 salt to the carter Isaac Reed for 6 coins.)"},
 		{`{"kind":"settled","payload":{"settlement":"wage","amount":4}}`, ""},
+		{`{"kind":"labor_unpaid","payload":{"role":"worker","counterparty":"Elizabeth Ellis","amount":12,"text":"You finished the work for Elizabeth Ellis, but Elizabeth Ellis could not pay the 1 milk and 12 coins agreed for it."}}`,
+			"(You finished the work for Elizabeth Ellis, but Elizabeth Ellis could not pay the 1 milk and 12 coins agreed for it.)"},
+		{`{"kind":"labor_unpaid","payload":{"role":"employer","counterparty":"Abraham Warren","amount":12,"text":"Abraham Warren finished the work for you, but you could not pay the 1 milk and 12 coins agreed for it."}}`,
+			"(Abraham Warren finished the work for you, but you could not pay the 1 milk and 12 coins agreed for it.)"},
+		{`{"kind":"labor_unpaid","payload":{"role":"worker","amount":12}}`, ""},
 	}
 	for _, c := range cases {
 		if got := narrate(t, c.event); got != c.want {
