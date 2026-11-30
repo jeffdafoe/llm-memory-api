@@ -66,7 +66,22 @@ func writeAllGrant(mock pgxmock.PgxPoolIface) {
 
 const setErrorBody = `{"namespace":"alpha","old_prefix":"a/","new_prefix":"b/","overwrite_slugs":7}`
 
-// A value the Set cannot take fails after the prefix checks and the two scan
+// expectPreviewTx is the dry run's read-only transaction.
+func expectPreviewTx(mock pgxmock.PgxPoolIface) {
+	mock.ExpectBegin()
+	mock.ExpectExec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").WillReturnResult(pgxmock.NewResult("SET", 0))
+}
+
+// expectPrefixSourceX answers the dry run's read of the notes under "a/" in
+// "alpha" with one note, "a/x", and its destination under "b/".
+func expectPrefixSourceX(mock pgxmock.PgxPoolIface) {
+	mock.ExpectQuery("SELECT id, slug FROM documents").WithArgs("alpha", "a/").
+		WillReturnRows(pgxmock.NewRows([]string{"id", "slug"}).AddRow(1, "a/x"))
+	mock.ExpectQuery("WITH ORDINALITY").WithArgs([]int{1}, []string{"a/x"}, "b/", "a/").
+		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "dest"}).AddRow(1, "a/x", "b/x"))
+}
+
+// A value the Set cannot take fails after the prefix checks and the scan
 // queries, as in Node: error_log holds V8's TypeError, and nothing is
 // written.
 func TestMovePrefixSetErrorAfterScan(t *testing.T) {
@@ -74,10 +89,11 @@ func TestMovePrefixSetErrorAfterScan(t *testing.T) {
 	writeAllGrant(mock)
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT LOWER($1) = LOWER($2)")).WithArgs("a/", "b/").
 		WillReturnRows(pgxmock.NewRows([]string{"same", "nested"}).AddRow(false, false))
-	mock.ExpectExec("SELECT slug, title FROM documents").WithArgs("alpha", "a/").
-		WillReturnResult(pgxmock.NewResult("SELECT", 1))
-	mock.ExpectQuery("SELECT d2.slug, d2.title, d1.slug,").WithArgs("alpha", "a/", "b/", "a/", []string{}).
-		WillReturnRows(pgxmock.NewRows([]string{"slug", "title", "source", "overwrite"}))
+	expectPreviewTx(mock)
+	expectPrefixSourceX(mock)
+	mock.ExpectQuery("SELECT d.id, d.slug, d.title, m.source_id").WithArgs("alpha", []int{1}, []string{"b/x"}).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "title", "source_id"}))
+	mock.ExpectRollback()
 	expectErrorMessage(mock, "number 7 is not iterable (cannot read property Symbol(Symbol.iterator))")
 	rec := serve(h, asUser(1, "/v1/admin/notes/move-prefix", setErrorBody))
 	check(t, "set error", rec, 500, errorBody("INTERNAL", "Failed: notes-move-prefix"))
@@ -86,16 +102,18 @@ func TestMovePrefixSetErrorAfterScan(t *testing.T) {
 
 // A failed scan query is the error, not the Set's TypeError behind it.
 func TestMovePrefixScanErrorBeforeSetError(t *testing.T) {
-	t.Run("count", func(t *testing.T) {
+	t.Run("sources", func(t *testing.T) {
 		h, mock := newContent(t)
 		writeAllGrant(mock)
 		mock.ExpectQuery(regexp.QuoteMeta("SELECT LOWER($1) = LOWER($2)")).WithArgs("a/", "b/").
 			WillReturnRows(pgxmock.NewRows([]string{"same", "nested"}).AddRow(false, false))
-		mock.ExpectExec("SELECT slug, title FROM documents").WithArgs("alpha", "a/").
-			WillReturnError(errors.New("count failed"))
-		expectErrorMessage(mock, "count failed")
+		expectPreviewTx(mock)
+		mock.ExpectQuery("SELECT id, slug FROM documents").WithArgs("alpha", "a/").
+			WillReturnError(errors.New("sources failed"))
+		mock.ExpectRollback()
+		expectErrorMessage(mock, "sources failed")
 		rec := serve(h, asUser(1, "/v1/admin/notes/move-prefix", setErrorBody))
-		check(t, "count", rec, 500, errorBody("INTERNAL", "Failed: notes-move-prefix"))
+		check(t, "sources", rec, 500, errorBody("INTERNAL", "Failed: notes-move-prefix"))
 		testutil.WaitMet(t, mock)
 	})
 	t.Run("conflicts", func(t *testing.T) {
@@ -103,10 +121,11 @@ func TestMovePrefixScanErrorBeforeSetError(t *testing.T) {
 		writeAllGrant(mock)
 		mock.ExpectQuery(regexp.QuoteMeta("SELECT LOWER($1) = LOWER($2)")).WithArgs("a/", "b/").
 			WillReturnRows(pgxmock.NewRows([]string{"same", "nested"}).AddRow(false, false))
-		mock.ExpectExec("SELECT slug, title FROM documents").WithArgs("alpha", "a/").
-			WillReturnResult(pgxmock.NewResult("SELECT", 1))
-		mock.ExpectQuery("SELECT d2.slug, d2.title, d1.slug,").WithArgs("alpha", "a/", "b/", "a/", []string{}).
+		expectPreviewTx(mock)
+		expectPrefixSourceX(mock)
+		mock.ExpectQuery("SELECT d.id, d.slug, d.title, m.source_id").WithArgs("alpha", []int{1}, []string{"b/x"}).
 			WillReturnError(errors.New("conflicts failed"))
+		mock.ExpectRollback()
 		expectErrorMessage(mock, "conflicts failed")
 		rec := serve(h, asUser(1, "/v1/admin/notes/move-prefix", setErrorBody))
 		check(t, "conflicts", rec, 500, errorBody("INTERNAL", "Failed: notes-move-prefix"))
