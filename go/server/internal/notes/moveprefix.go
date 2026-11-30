@@ -2,7 +2,9 @@ package notes
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"sort"
 
 	"github.com/jackc/pgx/v5"
 
@@ -10,14 +12,23 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 )
 
+// moveFolderLockClass is the first key of the two-key advisory lock that
+// serializes the prefix moves of one namespace (the second key is a hash of
+// the namespace). Keys follow <ticket number>001 and are never reused.
+const moveFolderLockClass = 1047001
+
 // PrefixConflict is a live note at a destination slug of a prefix move.
 // id is that note and sourceID the note that would move onto it; neither is
-// part of the response.
+// part of the response. With incoming set, the note at id is another source
+// whose own destination has the same LOWER key as sourceID's, and Slug is
+// that destination: the two would collide on the unique index, so neither
+// can move. An overwrite cannot clear it.
 type PrefixConflict struct {
 	Slug     string  `json:"slug"`
 	Title    *string `json:"title"`
 	id       int
 	sourceID int
+	incoming bool
 }
 
 // PrefixPreview is a dry run of a prefix move.
@@ -47,6 +58,13 @@ type prefixSources struct {
 	oldSlugs, newSlugs []string
 }
 
+// rawChunkMoves is the raw chunk files a prefix move takes (chunks under
+// the prefix with no live note): each file name as stored, and its
+// destination, index for index.
+type rawChunkMoves struct {
+	oldFiles, newFiles []string
+}
+
 // queryer is the one method of a pool or a transaction that the prefix-move
 // reads use, so the dry run (on the pool) and the move (in its transaction)
 // share them.
@@ -56,8 +74,9 @@ type queryer interface {
 
 // PreviewMovePrefix is movePrefix with dryRun: how many notes are under the
 // prefix (WouldMove counts them all, before conflicts skip or overwrite
-// any) and which destination slugs already hold a live note. Nothing
-// changes.
+// any) and which destination slugs already hold a live note. A destination
+// that is not a valid slug fails the preview with the same 400 as the move.
+// Nothing changes.
 func (s *Service) PreviewMovePrefix(ctx context.Context, in MovePrefixInput) (PrefixPreview, error) {
 	if err := s.checkPrefixMove(ctx, in); err != nil {
 		return PrefixPreview{}, err
@@ -78,6 +97,13 @@ func (s *Service) PreviewMovePrefix(ctx context.Context, in MovePrefixInput) (Pr
 	if err != nil {
 		return PrefixPreview{}, err
 	}
+	raw, err := readRawChunkMoves(ctx, tx, in)
+	if err != nil {
+		return PrefixPreview{}, err
+	}
+	if err := checkPrefixDestinations(in, src, raw); err != nil {
+		return PrefixPreview{}, err
+	}
 	conflicts, err := readPrefixConflicts(ctx, tx, in.Namespace, src)
 	if err != nil {
 		return PrefixPreview{}, err
@@ -90,7 +116,8 @@ func (s *Service) PreviewMovePrefix(ctx context.Context, in MovePrefixInput) (Pr
 // three must move together). The chunks and mappings take the note's exact
 // new slug. A destination slug that already holds a live
 // note is soft-deleted first when it is in OverwriteSlugs; otherwise the
-// source note that collides with it stays where it is.
+// source note that collides with it stays where it is. A destination that
+// is not a valid slug refuses the whole move with a 400, before any write.
 func (s *Service) MovePrefix(ctx context.Context, in MovePrefixInput) (PrefixMoved, error) {
 	if err := s.checkPrefixMove(ctx, in); err != nil {
 		return PrefixMoved{}, err
@@ -102,6 +129,16 @@ func (s *Service) MovePrefix(ctx context.Context, in MovePrefixInput) (PrefixMov
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
 
+	// One prefix move at a time per namespace. The raw chunks are not
+	// locked row by row, so two moves over the same raw chunks could each
+	// work out a destination from a file name that the other then changes.
+	// The lock is held until this transaction ends, and under READ
+	// COMMITTED every statement after it sees what an earlier move
+	// committed.
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1, hashtext($2))", moveFolderLockClass, in.Namespace); err != nil {
+		return PrefixMoved{}, err
+	}
+
 	// Lock the notes that move before anything else, and plan the move from
 	// the slugs read under the lock. FOR UPDATE waits for a concurrent rename
 	// or delete of one of them to commit, then re-reads the row and re-checks
@@ -111,6 +148,20 @@ func (s *Service) MovePrefix(ctx context.Context, in MovePrefixInput) (PrefixMov
 	// overwrite a note that no longer collides with anything.
 	src, err := readPrefixSources(ctx, tx, in, true)
 	if err != nil {
+		return PrefixMoved{}, err
+	}
+
+	// Which chunks are raw (no live note) is decided here, before any note
+	// moves or is overwritten. Decided after the notes moved, a raw chunk
+	// could pass for a moved note's chunk at that note's new slug, or the
+	// other way round.
+	raw, err := readRawChunkMoves(ctx, tx, in)
+	if err != nil {
+		return PrefixMoved{}, err
+	}
+	// Refuse the whole move, before any write, when a destination is not a
+	// valid slug. Skipping only that note would leave the folder half moved.
+	if err := checkPrefixDestinations(in, src, raw); err != nil {
 		return PrefixMoved{}, err
 	}
 
@@ -189,35 +240,28 @@ func (s *Service) MovePrefix(ctx context.Context, in MovePrefixInput) (PrefixMov
 
 	// The chunks move by id, with every destination computed in this one
 	// statement, before any note's slug changes. A moved note's chunks
-	// (matched without case) take its exact new slug; chunks under the old
-	// prefix with no live note (raw ingests) move by the prefix. Decided
-	// after the notes moved, a raw chunk could pass for a moved note's chunk
-	// at that note's new slug, or the other way round. A skipped note's
-	// chunks have their live note and stay. unnest of two arrays pairs them
-	// up row by row: (old_slug, new_slug).
+	// (matched without case) take its exact new slug; the raw chunk files
+	// read above (matched by exact name) take the destination read with
+	// them. A skipped note's chunks have their live note and stay. unnest
+	// of two arrays pairs them up row by row: (old, new).
 	if _, err := tx.Exec(ctx, `
             UPDATE memory_chunks mc
             SET source_file = x.dest
             FROM (
                 SELECT c.id, m.new_slug AS dest
                 FROM memory_chunks c
-                JOIN unnest($5::text[], $6::text[]) AS m(old_slug, new_slug)
+                JOIN unnest($2::text[], $3::text[]) AS m(old_slug, new_slug)
                   ON LOWER(c.source_file) = LOWER(m.old_slug)
                 WHERE c.namespace = $1
                 UNION ALL
-                SELECT c.id, $3 || substring(c.source_file FROM cut.k + 1)
+                SELECT c.id, r.new_file
                 FROM memory_chunks c
-                `+prefixCut("c.source_file", "$2")+`
-                WHERE c.namespace = $1 AND LOWER(c.source_file) LIKE LOWER($4) || '%'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM documents d
-                      WHERE d.namespace = c.namespace
-                        AND LOWER(d.slug) = LOWER(c.source_file)
-                        AND d.deleted_at IS NULL
-                  )
+                JOIN unnest($4::text[], $5::text[]) AS r(old_file, new_file)
+                  ON c.source_file = r.old_file
+                WHERE c.namespace = $1
             ) x
             WHERE mc.id = x.id
-        `, in.Namespace, in.OldPrefix, in.NewPrefix, memory.EscapeLikePattern(in.OldPrefix), oldSlugs, newSlugs); err != nil {
+        `, in.Namespace, oldSlugs, newSlugs, raw.oldFiles, raw.newFiles); err != nil {
 		return PrefixMoved{}, err
 	}
 
@@ -273,25 +317,30 @@ func (s *Service) MovePrefix(ctx context.Context, in MovePrefixInput) (PrefixMov
 // overwritten. locked holds the notes that the caller named for overwrite,
 // locked by this move. A source moves when it is not itself overwritten
 // and its destination is free or holds a locked note. A note is
-// overwritten only when a source that moves lands on it. skipped counts
-// the sources that stay where they are and stay live.
+// overwritten only when a source that moves lands on it. A source with an
+// incoming conflict (another source with the same destination key) never
+// moves. skipped counts the sources that stay where they are and stay
+// live.
 //
 // The rules depend on each other, because a source can sit at another
 // source's destination: a move of "a/" to the root takes "a/a/x" onto
 // "a/x", and "a/x" onto "x". With "a/x" and "x" both named, "a/x" is
-// overwritten, so it does not move, so "x" stays. Each note is at the
-// destination of at most one source (destinations are unique without
-// case), so the dependencies form chains, followed here from the source
-// whose own slug is no source's destination.
+// overwritten, so it does not move, so "x" stays. Of the sources that can
+// move, each note is at the destination of at most one (two sources with
+// one destination key both stay), so the dependencies form chains,
+// followed here from the source whose own slug is no source's destination.
 func planPrefixMove(sourceIDs []int, conflicts []PrefixConflict, locked map[int]bool) (moving map[int]bool, overwrites []PrefixConflict, skipped int) {
 	// conflictsOf: a source's conflicts (one, unless an ICU collation makes
 	// two notes match one destination). landsOn: the sources whose
-	// destination holds a note.
+	// destination holds a note. An incoming conflict is not a landing: the
+	// other source is not at that destination.
 	conflictsOf := map[int][]PrefixConflict{}
 	landsOn := map[int][]int{}
 	for _, c := range conflicts {
 		conflictsOf[c.sourceID] = append(conflictsOf[c.sourceID], c)
-		landsOn[c.id] = append(landsOn[c.id], c.sourceID)
+		if !c.incoming {
+			landsOn[c.id] = append(landsOn[c.id], c.sourceID)
+		}
 	}
 
 	moving = map[int]bool{}
@@ -317,7 +366,7 @@ func planPrefixMove(sourceIDs []int, conflicts []PrefixConflict, locked map[int]
 			}
 		}
 		for _, c := range conflictsOf[id] {
-			if !locked[c.id] {
+			if c.incoming || !locked[c.id] {
 				result = false
 			}
 		}
@@ -378,6 +427,86 @@ func (s *Service) checkPrefixMove(ctx context.Context, in MovePrefixInput) error
 			`Cannot move prefix "`+in.OldPrefix+`" to "`+in.NewPrefix+`": the destination is the same as, or nested under, the source.`)
 	}
 	return nil
+}
+
+// checkPrefixDestinations refuses a move that would turn a valid name into
+// one that ValidateSlug refuses for a saved note. A prefix without a
+// trailing "/" can do that: "notes/fo" to "archive/" takes "notes/fo/bar"
+// to "archive//bar", and "notes/fo" to the root takes "notes/fo" itself to
+// "". The 400 names the first such source (in byte order of its name, the
+// notes before the raw chunk files) and its destination.
+//
+// A name that is already invalid is not checked. Raw chunk files are named
+// at ingest with no slug rules, so a raw file may already hold "//" or end
+// in "/"; refusing every move that takes it would leave the folder unable
+// to move at all, and its destination is no worse than the name it had.
+func checkPrefixDestinations(in MovePrefixInput, src prefixSources, raw rawChunkMoves) error {
+	check := func(oldNames, newNames []string) error {
+		order := make([]int, len(oldNames))
+		for i := range order {
+			order[i] = i
+		}
+		sort.Slice(order, func(a, b int) bool { return oldNames[order[a]] < oldNames[order[b]] })
+		for _, i := range order {
+			if ValidateSlug(oldNames[i], false, false) != nil {
+				continue
+			}
+			err := ValidateSlug(newNames[i], false, false)
+			if err == nil {
+				continue
+			}
+			reason := err.Error()
+			var apiErr *apierr.Error
+			if errors.As(err, &apiErr) {
+				reason = apiErr.Message
+			}
+			return apierr.New(http.StatusBadRequest,
+				`Cannot move prefix "`+in.OldPrefix+`" to "`+in.NewPrefix+`": "`+oldNames[i]+`" would move to "`+newNames[i]+`", which is not a valid slug (`+reason+`).`)
+		}
+		return nil
+	}
+	if err := check(src.oldSlugs, src.newSlugs); err != nil {
+		return err
+	}
+	return check(raw.oldFiles, raw.newFiles)
+}
+
+// readRawChunkMoves reads the raw chunk files under in.OldPrefix (chunks
+// with no live note at their file, matched without case) and the
+// destination of each. The rows are not locked: MovePrefix holds the
+// namespace's move lock instead.
+func readRawChunkMoves(ctx context.Context, q queryer, in MovePrefixInput) (rawChunkMoves, error) {
+	// DISTINCT first, so the prefix cut runs once per file, not once per
+	// chunk.
+	rows, err := q.Query(ctx, `
+        SELECT r.source_file, $3 || substring(r.source_file FROM cut.k + 1)
+        FROM (
+            SELECT DISTINCT c.source_file
+            FROM memory_chunks c
+            WHERE c.namespace = $1 AND LOWER(c.source_file) LIKE LOWER($2) || '%'
+              AND NOT EXISTS (
+                  SELECT 1 FROM documents d
+                  WHERE d.namespace = c.namespace
+                    AND LOWER(d.slug) = LOWER(c.source_file)
+                    AND d.deleted_at IS NULL
+              )
+        ) r
+        `+prefixCut("r.source_file", "$4")+`
+    `, in.Namespace, memory.EscapeLikePattern(in.OldPrefix), in.NewPrefix, in.OldPrefix)
+	if err != nil {
+		return rawChunkMoves{}, err
+	}
+	defer rows.Close()
+	raw := rawChunkMoves{oldFiles: []string{}, newFiles: []string{}}
+	for rows.Next() {
+		var oldFile, newFile string
+		if err := rows.Scan(&oldFile, &newFile); err != nil {
+			return rawChunkMoves{}, err
+		}
+		raw.oldFiles = append(raw.oldFiles, oldFile)
+		raw.newFiles = append(raw.newFiles, newFile)
+	}
+	return raw, rows.Err()
 }
 
 // prefixCut is a LATERAL join, for a FROM list that has the slug column
@@ -466,7 +595,8 @@ func readPrefixSources(ctx context.Context, q queryer, in MovePrefixInput, lock 
 
 // readPrefixConflicts lists the live notes at the destination slugs of src,
 // matched without case. A note at its own destination (a rename that only
-// changes case) is not a conflict.
+// changes case) is not a conflict. After them come the incoming conflicts:
+// two sources whose destinations have one LOWER key.
 func readPrefixConflicts(ctx context.Context, q queryer, namespace string, src prefixSources) ([]PrefixConflict, error) {
 	conflicts := []PrefixConflict{}
 	if len(src.ids) == 0 {
@@ -488,6 +618,44 @@ func readPrefixConflicts(ctx context.Context, q queryer, namespace string, src p
 	defer rows.Close()
 	for rows.Next() {
 		var c PrefixConflict
+		if err := rows.Scan(&c.id, &c.Slug, &c.Title, &c.sourceID); err != nil {
+			return nil, err
+		}
+		conflicts = append(conflicts, c)
+	}
+	// A transaction's connection runs one query at a time, so the rows are
+	// closed before the next query. The deferred Close covers an early
+	// return.
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(src.ids) < 2 {
+		return conflicts, nil
+	}
+
+	// Distinct old slugs can give destinations with one LOWER key. Under a
+	// libc collation LOWER maps one character to one, so the prefix cut
+	// keeps distinct keys distinct. An ICU LOWER is context-sensitive: "a/Σ"
+	// and "a/ς" lower to "a/σ" and "a/ς", but moved to "bΣ" and "bς" both
+	// lower to "bς". Both moves would then fail on the unique index, so each
+	// source gets the other as a conflict, with the other's destination and
+	// title. Postgres does the lowering, so the check follows the same
+	// collation as the index.
+	rows, err = q.Query(ctx, `
+        SELECT o.id, o.new_slug, d.title, s.source_id
+        FROM unnest($1::int[], $2::text[]) AS s(source_id, new_slug)
+        JOIN unnest($1::int[], $2::text[]) AS o(id, new_slug)
+          ON LOWER(o.new_slug) = LOWER(s.new_slug) AND o.id <> s.source_id
+        JOIN documents d ON d.id = o.id
+        ORDER BY o.new_slug
+    `, src.ids, src.newSlugs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		c := PrefixConflict{incoming: true}
 		if err := rows.Scan(&c.id, &c.Slug, &c.Title, &c.sourceID); err != nil {
 			return nil, err
 		}

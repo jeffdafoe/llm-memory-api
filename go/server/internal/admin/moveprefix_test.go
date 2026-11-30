@@ -73,12 +73,15 @@ func expectPreviewTx(mock pgxmock.PgxPoolIface) {
 }
 
 // expectPrefixSourceX answers the dry run's read of the notes under "a/" in
-// "alpha" with one note, "a/x", and its destination under "b/".
+// "alpha" with one note, "a/x", and its destination under "b/", and its
+// read of the raw chunks there with none.
 func expectPrefixSourceX(mock pgxmock.PgxPoolIface) {
 	mock.ExpectQuery("SELECT id, slug FROM documents").WithArgs("alpha", "a/").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "slug"}).AddRow(1, "a/x"))
 	mock.ExpectQuery("WITH ORDINALITY").WithArgs([]int{1}, []string{"a/x"}, "b/", "a/").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "dest"}).AddRow(1, "a/x", "b/x"))
+	mock.ExpectQuery("SELECT DISTINCT c.source_file").WithArgs("alpha", "a/", "b/", "a/").
+		WillReturnRows(pgxmock.NewRows([]string{"source_file", "dest"}))
 }
 
 // A value the Set cannot take fails after the prefix checks and the scan

@@ -3,6 +3,8 @@ package notes
 import (
 	"context"
 	"errors"
+	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/pashagolub/pgxmock/v6"
@@ -31,16 +33,41 @@ func expectPrefixSources(mock pgxmock.PgxPoolIface, ns, oldPrefix, newPrefix, ol
 	}
 }
 
+// expectMoveLock is the move's advisory lock on the namespace.
+func expectMoveLock(mock pgxmock.PgxPoolIface, ns string) {
+	mock.ExpectExec(`pg_advisory_xact_lock`).WithArgs(moveFolderLockClass, ns).WillReturnResult(pgxmock.NewResult("SELECT", 1))
+}
+
+// expectRawChunks answers the read of the raw chunk files under the prefix.
+// files are (file, destination) pairs.
+func expectRawChunks(mock pgxmock.PgxPoolIface, ns, oldLike, newPrefix, oldPrefix string, files ...[2]string) {
+	rows := pgxmock.NewRows([]string{"source_file", "dest"})
+	for _, f := range files {
+		rows.AddRow(f[0], f[1])
+	}
+	mock.ExpectQuery(`SELECT DISTINCT c.source_file`).WithArgs(ns, oldLike, newPrefix, oldPrefix).WillReturnRows(rows)
+}
+
+// expectNoIncoming answers the read of sources with one destination key
+// with none.
+func expectNoIncoming(mock pgxmock.PgxPoolIface, ids []int, newSlugs []string) {
+	mock.ExpectQuery(`AS o\(id, new_slug\)`).WithArgs(ids, newSlugs).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "new_slug", "title", "source_id"}))
+}
+
 func TestMovePrefixMovesEverythingInOneTransaction(t *testing.T) {
 	mock := testutil.NewMock(t)
 	mock.MatchExpectationsInOrder(true)
 	mock.ExpectQuery(`SELECT LOWER\(\$1\) = LOWER\(\$2\)`).WithArgs("a_b/", "c/").
 		WillReturnRows(pgxmock.NewRows([]string{"same", "nested"}).AddRow(false, false))
 	mock.ExpectBegin()
+	expectMoveLock(mock, "ns")
 	expectPrefixSources(mock, "ns", "a_b/", "c/", `a\_b/`, [2]string{"a_b/x", "c/x"}, [2]string{"A_B/Y", "c/Y"})
+	expectRawChunks(mock, "ns", `a\_b/`, "c/", "a_b/", [2]string{"a_b/raw", "c/raw"})
 	mock.ExpectQuery(`SELECT d.id, d.slug, d.title, m.source_id`).WithArgs("ns", []int{1, 2}, []string{"c/x", "c/Y"}).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "title", "source_id"}))
-	mock.ExpectExec(`SET source_file = x.dest`).WithArgs("ns", "a_b/", "c/", `a\_b/`, []string{"a_b/x", "A_B/Y"}, []string{"c/x", "c/Y"}).WillReturnResult(pgxmock.NewResult("UPDATE", 5))
+	expectNoIncoming(mock, []int{1, 2}, []string{"c/x", "c/Y"})
+	mock.ExpectExec(`SET source_file = x.dest`).WithArgs("ns", []string{"a_b/x", "A_B/Y"}, []string{"c/x", "c/Y"}, []string{"a_b/raw"}, []string{"c/raw"}).WillReturnResult(pgxmock.NewResult("UPDATE", 5))
 	mock.ExpectExec(`SET slug = m.new_slug, updated_at`).WithArgs([]int{1, 2}, []string{"c/x", "c/Y"}).WillReturnResult(pgxmock.NewResult("UPDATE", 2))
 	mock.ExpectExec(`UPDATE note_synchronization src`).WithArgs("ns", []string{"a_b/x", "A_B/Y"}, []string{"c/x", "c/Y"}).WillReturnResult(pgxmock.NewResult("UPDATE", 0))
 	mock.ExpectCommit()
@@ -67,15 +94,18 @@ func TestMovePrefixOverwritesListedConflictsAndSkipsTheRest(t *testing.T) {
 	mock.ExpectQuery(`SELECT LOWER\(\$1\) = LOWER\(\$2\)`).WithArgs("a/", "b/").
 		WillReturnRows(pgxmock.NewRows([]string{"same", "nested"}).AddRow(false, false))
 	mock.ExpectBegin()
+	expectMoveLock(mock, "ns")
 	expectPrefixSources(mock, "ns", "a/", "b/", "a/", [2]string{"a/keep", "b/keep"}, [2]string{"a/over", "b/over"}, [2]string{"a/z", "b/z"})
+	expectRawChunks(mock, "ns", "a/", "b/", "a/")
 	mock.ExpectQuery(`SELECT id FROM documents[\s\S]*FOR UPDATE`).WithArgs("ns", []string{"B/Over"}, []string{"b/keep", "b/over", "b/z"}).
 		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(20))
 	keepTitle, overTitle := "T keep", "T over"
 	mock.ExpectQuery(`SELECT d.id, d.slug, d.title, m.source_id`).WithArgs("ns", []int{1, 2, 3}, []string{"b/keep", "b/over", "b/z"}).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "title", "source_id"}).AddRow(10, "b/keep", &keepTitle, 1).AddRow(20, "b/over", &overTitle, 2))
+	expectNoIncoming(mock, []int{1, 2, 3}, []string{"b/keep", "b/over", "b/z"})
 	mock.ExpectExec(`UPDATE documents SET deleted_at = NOW\(\)\s+WHERE id = ANY\(\$1\)`).WithArgs([]int{20}).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	mock.ExpectExec(`DELETE FROM memory_chunks`).WithArgs("ns", []string{"b/over"}).WillReturnResult(pgxmock.NewResult("DELETE", 1))
-	mock.ExpectExec(`SET source_file = x.dest`).WithArgs("ns", "a/", "b/", "a/", []string{"a/over", "a/z"}, []string{"b/over", "b/z"}).WillReturnResult(pgxmock.NewResult("UPDATE", 2))
+	mock.ExpectExec(`SET source_file = x.dest`).WithArgs("ns", []string{"a/over", "a/z"}, []string{"b/over", "b/z"}, []string{}, []string{}).WillReturnResult(pgxmock.NewResult("UPDATE", 2))
 	mock.ExpectExec(`SET slug = m.new_slug, updated_at`).WithArgs([]int{2, 3}, []string{"b/over", "b/z"}).WillReturnResult(pgxmock.NewResult("UPDATE", 2))
 	mock.ExpectExec(`UPDATE note_synchronization src`).WithArgs("ns", []string{"a/over", "a/z"}, []string{"b/over", "b/z"}).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	mock.ExpectCommit()
@@ -98,10 +128,12 @@ func TestMovePrefixFailedWriteRollsBack(t *testing.T) {
 	mock := testutil.NewMock(t)
 	mock.MatchExpectationsInOrder(true)
 	mock.ExpectBegin()
+	expectMoveLock(mock, "ns")
 	expectPrefixSources(mock, "ns", "a/", "", "a/", [2]string{"a/x", "x"})
+	expectRawChunks(mock, "ns", "a/", "", "a/")
 	mock.ExpectQuery(`SELECT d.id, d.slug, d.title, m.source_id`).WithArgs("ns", []int{1}, []string{"x"}).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "title", "source_id"}))
-	mock.ExpectExec(`SET source_file = x.dest`).WithArgs("ns", "a/", "", "a/", []string{"a/x"}, []string{"x"}).WillReturnError(errors.New("connection reset"))
+	mock.ExpectExec(`SET source_file = x.dest`).WithArgs("ns", []string{"a/x"}, []string{"x"}, []string{}, []string{}).WillReturnError(errors.New("connection reset"))
 	mock.ExpectRollback()
 
 	s := &Service{DB: mock}
@@ -129,5 +161,56 @@ func TestPreviewMovePrefixRefusesANestedDestination(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Two sources with one destination key (an ICU collation) never move, and
+// an overwrite cannot clear that: not one named at their shared key, where
+// a live note sits. A third source may still land on one of them when the
+// caller named it for overwrite; that note is then overwritten, as any
+// approved note at a moving source's destination is.
+func TestPlanPrefixMoveIncomingConflicts(t *testing.T) {
+	incoming := func(id, sourceID int) PrefixConflict {
+		return PrefixConflict{id: id, sourceID: sourceID, incoming: true}
+	}
+	at := func(id, sourceID int) PrefixConflict {
+		return PrefixConflict{id: id, sourceID: sourceID}
+	}
+	for _, c := range []struct {
+		name           string
+		sources        []int
+		conflicts      []PrefixConflict
+		locked         map[int]bool
+		wantMoving     []int
+		wantOverwrites []int
+		wantSkipped    int
+	}{
+		{"one key, both stay", []int{1, 2, 3},
+			[]PrefixConflict{incoming(2, 1), incoming(1, 2)}, map[int]bool{},
+			[]int{3}, nil, 2},
+		{"approved live note at the shared key stays", []int{1, 2, 3},
+			[]PrefixConflict{incoming(2, 1), incoming(1, 2), at(10, 1), at(10, 2)}, map[int]bool{10: true},
+			[]int{3}, nil, 2},
+		{"approved source under a third source's destination", []int{1, 2, 3},
+			[]PrefixConflict{incoming(2, 1), incoming(1, 2), at(1, 3)}, map[int]bool{1: true},
+			[]int{3}, []int{1}, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			moving, overwrites, skipped := planPrefixMove(c.sources, c.conflicts, c.locked)
+			var gotMoving, gotOverwrites []int
+			for id, m := range moving {
+				if m {
+					gotMoving = append(gotMoving, id)
+				}
+			}
+			sort.Ints(gotMoving)
+			for _, o := range overwrites {
+				gotOverwrites = append(gotOverwrites, o.id)
+			}
+			if !reflect.DeepEqual(gotMoving, c.wantMoving) || !reflect.DeepEqual(gotOverwrites, c.wantOverwrites) || skipped != c.wantSkipped {
+				t.Fatalf("moving %v, overwrites %v, skipped %d; want %v, %v, %d",
+					gotMoving, gotOverwrites, skipped, c.wantMoving, c.wantOverwrites, c.wantSkipped)
+			}
+		})
 	}
 }
