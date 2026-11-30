@@ -77,7 +77,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 	bc := events.Broadcaster(hub)
 	sessions := &auth.Sessions{DB: conn}
 	keys := &auth.APIKeys{DB: conn, Warnf: func(format string, args ...any) { log.Errorf(format, args...) }}
-	mem := &memory.Service{DB: conn, Config: store, Embedder: &memory.OpenAI{}, Errors: recorder}
+	mem := &memory.Service{DB: conn, Config: store, Embedder: &memory.OpenAI{}, Errors: recorder, Log: log}
 	llm := &providers.Providers{Config: store, Log: log}
 	notesService := &notes.Service{
 		DB: conn, Config: store, Actors: actorCache, Memory: mem, Errors: recorder, Events: bc,

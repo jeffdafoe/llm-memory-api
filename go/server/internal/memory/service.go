@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -20,6 +22,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/dockind"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/syserrors"
 )
 
@@ -30,6 +33,31 @@ type Service struct {
 	Embedder Embedder
 	// Errors records failures of background work; nil drops them.
 	Errors *syserrors.Recorder
+	// Log takes the embeddings-outage lines (search-embed-failed,
+	// ingest-embed-failed, the re-embed pass); nil drops them.
+	Log Logger
+
+	// embedsSettled is true once a re-embed pass found no chunk without an
+	// embedding and no ingest has written one since. The zero value (false)
+	// makes the first pass after a start look, which catches chunks left
+	// by an outage before a restart. sync/atomic because ingests and the
+	// pass run on different goroutines.
+	embedsSettled atomic.Bool
+	// reembedRejected holds the ids of chunks the provider refused to
+	// embed (see ReembedPass); rejectedMu guards it.
+	rejectedMu      sync.Mutex
+	reembedRejected map[int]bool
+}
+
+// Logger is the part of *logger.Logger the service uses.
+type Logger interface {
+	Log(subsystem, action string, details logger.Fields)
+}
+
+func (s *Service) log(action string, details logger.Fields) {
+	if s.Log != nil {
+		s.Log.Log("memory", action, details)
+	}
 }
 
 // ingestLockClass is the first key of the two-key advisory lock that
@@ -43,6 +71,11 @@ type IngestResult struct {
 	ChunksCreated int    `json:"chunks_created"`
 	SourceFile    string `json:"source_file,omitempty"`
 	Namespace     string `json:"namespace,omitempty"`
+	// EmbeddingDeferred is an ingest that wrote its chunks without
+	// embeddings because the provider failed or timed out (see
+	// embedOutage). The keyword search finds the chunks at once; the
+	// re-embed pass fills the embeddings later.
+	EmbeddingDeferred bool `json:"embedding_deferred,omitempty"`
 	// Skipped is an IngestDocument whose note was deleted, or changed, by
 	// the time its chunks were to be written; nothing was written.
 	Skipped bool `json:"-"`
@@ -51,7 +84,9 @@ type IngestResult struct {
 // Ingest replaces a document's chunks: it chunks the content, embeds every
 // chunk, then deletes the old rows and inserts the new ones in one
 // transaction. Conversation logs are chunked by message window, everything
-// else by heading.
+// else by heading. When the embeddings provider is down the chunks are
+// written with a NULL embedding (EmbeddingDeferred), so a note saved during
+// an outage is still found by the keyword search.
 func (s *Service) Ingest(ctx context.Context, namespace, sourceFile, content string) (IngestResult, error) {
 	res, _, err := s.ingestOnce(ctx, namespace, sourceFile, content, 0)
 	return res, err
@@ -230,11 +265,22 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 	for i, c := range chunks {
 		texts[i] = c.ChunkText
 	}
-	vectors, err := s.embedBatched(ctx, texts)
+	vectors, err := s.embedForIngest(ctx, texts)
+	deferred := false
 	if err != nil {
-		return IngestResult{}, false, err
-	}
-	if len(vectors) < len(chunks) {
+		// ctx.Err() set means the caller's own context ended (the
+		// background job's bound, a client gone): the transaction below
+		// could not run either, so the error is returned as before.
+		if ctx.Err() != nil || !embedOutage(err) {
+			return IngestResult{}, false, err
+		}
+		s.log("ingest-embed-failed", logger.Fields{
+			{Key: "namespace", Value: namespace},
+			{Key: "source_file", Value: sourceFile},
+			{Key: "error", Value: embedErrorDetail(err)},
+		})
+		deferred = true
+	} else if len(vectors) < len(chunks) {
 		return IngestResult{}, false, errors.New("expected array or sparse vector")
 	}
 
@@ -292,16 +338,26 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 		return IngestResult{}, false, err
 	}
 	for i, c := range chunks {
+		// A nil interface value is sent as SQL NULL.
+		var embedding any
+		if !deferred {
+			embedding = VectorLiteral(vectors[i])
+		}
 		if _, err := tx.Exec(ctx,
 			"INSERT INTO memory_chunks (namespace, source_file, heading, chunk_text, embedding) VALUES ($1, $2, $3, $4, $5)",
-			namespace, sourceFile, c.Heading, c.ChunkText, VectorLiteral(vectors[i])); err != nil {
+			namespace, sourceFile, c.Heading, c.ChunkText, embedding); err != nil {
 			return IngestResult{}, false, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return IngestResult{}, false, err
 	}
-	return IngestResult{ChunksCreated: len(chunks), SourceFile: sourceFile, Namespace: namespace}, false, nil
+	if deferred {
+		// After the commit, so a re-embed pass that sees the flag also
+		// sees the rows (see ReembedPass).
+		s.embedsSettled.Store(false)
+	}
+	return IngestResult{ChunksCreated: len(chunks), SourceFile: sourceFile, Namespace: namespace, EmbeddingDeferred: deferred}, false, nil
 }
 
 // isConversationSource reports a conversation log, chunked by message window:
@@ -322,6 +378,29 @@ const (
 	embedBatchInputs = 512
 )
 
+// ingestWriteReserve is the part of the caller's deadline an ingest keeps
+// for writing its chunks. The background save job has 30 seconds in all
+// (db.Background); each embeddings request has its own timeout, so a large
+// note's batches could use up the whole bound and leave no time to write
+// the chunks without embeddings.
+const ingestWriteReserve = 5 * time.Second
+
+// embedForIngest is embedBatched with the whole embedding phase ending
+// ingestWriteReserve before the caller's deadline, when it has one. If the
+// phase runs out, the error is a timeout on the phase's own context, the
+// caller's context is still live, and the chunks are written without
+// embeddings in the time kept back. A caller with no more than the reserve
+// left keeps its whole deadline for the embedding, as before: shortening
+// it would fail the request before it was sent.
+func (s *Service) embedForIngest(ctx context.Context, texts []string) ([][]float64, error) {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) > ingestWriteReserve {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-ingestWriteReserve))
+		defer cancel()
+	}
+	return s.embedBatched(ctx, texts)
+}
+
 // embedBatched embeds texts in as many requests as the per-request limits
 // need, and returns the vectors in the order of texts. A note of ordinary
 // size goes in one request, as before.
@@ -339,7 +418,7 @@ func (s *Service) embedBatched(ctx context.Context, texts []string) ([][]float64
 			size += n
 			end++
 		}
-		batch, err := s.Embedder.Embed(ctx, texts[start:end])
+		batch, err := s.embed(ctx, texts[start:end])
 		if err != nil {
 			return nil, err
 		}
@@ -366,10 +445,18 @@ type SearchResult struct {
 	ChunkCount BigCount `json:"chunk_count"`
 }
 
-// SearchResults is the search response.
+// SearchResults is the search response. Mode is SearchModeVector, or
+// SearchModeKeyword when the query could not be embedded and the results
+// are full-text matches.
 type SearchResults struct {
 	Results []SearchResult `json:"results"`
+	Mode    string         `json:"mode"`
 }
+
+const (
+	SearchModeVector  = "vector"
+	SearchModeKeyword = "keyword"
+)
 
 // Float is a float8 column. node-postgres read NaN and ±Infinity as
 // numbers, which JSON.stringify writes as null.
@@ -394,31 +481,51 @@ func (c BigCount) MarshalJSON() ([]byte, error) {
 }
 
 // Search runs the scored search, then stamps last_accessed on the notes it
-// returned, in the background.
+// returned, in the background. When the query cannot be embedded (the
+// provider fails, or takes longer than embedding_timeout_seconds) it runs
+// the keyword search instead (buildKeywordSearch) and says so in Mode.
 func (s *Service) Search(ctx context.Context, in SearchInput) (SearchResults, error) {
 	if in.LimitErr != nil {
 		return SearchResults{}, in.LimitErr
 	}
 	cleaned := PreprocessQuery(in.Query)
-	vectors, err := s.Embedder.Embed(ctx, []string{cleaned})
-	if err != nil {
+	vectors, err := s.embed(ctx, []string{cleaned})
+	if err == nil && len(vectors) == 0 {
+		err = errors.New("expected array or sparse vector")
+	}
+	// The caller's own context ended (the client went away): the query
+	// below would fail too, so the error is returned as before.
+	if err != nil && ctx.Err() != nil {
 		return SearchResults{}, err
 	}
-	if len(vectors) == 0 {
-		return SearchResults{}, errors.New("expected array or sparse vector")
-	}
-	cfg, err := loadSearchConfig(s.Config)
+	// Logged before anything else can fail, so every embedding failure
+	// leaves its line.
 	if err != nil {
-		return SearchResults{}, err
+		s.log("search-embed-failed", logger.Fields{
+			{Key: "namespace", Value: in.Namespace},
+			{Key: "error", Value: embedErrorDetail(err)},
+		})
 	}
-	sql, params := buildSearch(in, cfg, cleaned, VectorLiteral(vectors[0]))
+	cfg, cfgErr := loadSearchConfig(s.Config)
+	if cfgErr != nil {
+		return SearchResults{}, cfgErr
+	}
+	mode := SearchModeVector
+	var sql string
+	var params []any
+	if err != nil {
+		mode = SearchModeKeyword
+		sql, params = buildKeywordSearch(in, cfg, cleaned)
+	} else {
+		sql, params = buildSearch(in, cfg, cleaned, VectorLiteral(vectors[0]))
+	}
 
 	rows, err := s.DB.Query(ctx, sql, params...)
 	if err != nil {
 		return SearchResults{}, err
 	}
 	defer rows.Close()
-	out := SearchResults{Results: []SearchResult{}}
+	out := SearchResults{Results: []SearchResult{}, Mode: mode}
 	for rows.Next() {
 		var r SearchResult
 		var created *time.Time

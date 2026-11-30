@@ -129,6 +129,11 @@ func (s *Server) search(ctx context.Context, args *jsutil.Object, c caller) (str
 	if err != nil {
 		return "", err
 	}
+	return searchText(data), nil
+}
+
+// searchText is the search tool's answer for a search response.
+func searchText(data memory.SearchResults) string {
 	lines := make([]string, len(data.Results))
 	for i, r := range data.Results {
 		heading := "(no heading)"
@@ -143,11 +148,20 @@ func (s *Server) search(ctx context.Context, args *jsutil.Object, c caller) (str
 		lines[i] = fmt.Sprintf("[%s] %s — %s (%s%%)\n%s", r.Namespace, r.SourceFile, heading,
 			jsutil.ToFixed(similarity*100, 1), r.ChunkText)
 	}
-	if len(lines) == 0 {
-		return "No results found.", nil
+	// In keyword mode the embeddings provider failed, so the caller is told
+	// the results are full-text matches: a miss may only mean the words
+	// differ, and the percentages are not cosine similarities.
+	notice := ""
+	if data.Mode == memory.SearchModeKeyword {
+		notice = keywordModeNotice + "\n\n"
 	}
-	return strings.Join(lines, "\n\n---\n\n"), nil
+	if len(lines) == 0 {
+		return notice + "No results found."
+	}
+	return notice + strings.Join(lines, "\n\n---\n\n")
 }
+
+const keywordModeNotice = "Semantic search is unavailable right now, so these are keyword matches."
 
 func (s *Server) saveNote(ctx context.Context, args *jsutil.Object, c caller) (string, error) {
 	targetNs := orNamespace(args, "namespace", c.namespace)

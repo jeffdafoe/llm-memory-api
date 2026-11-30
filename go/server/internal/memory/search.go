@@ -109,7 +109,44 @@ func maxResults(limit float64) float64 {
 // The inner select scores each chunk: vector similarity plus the filename,
 // BM25 and access boosts, times the decay and the kind weight. The outer
 // select keeps one row per note (its best chunk) with the note's chunk count.
+// Chunks without an embedding (written during a provider outage, see
+// Ingest) are left out: their similarity would be NULL, which ORDER BY ...
+// DESC puts first.
 func buildSearch(in SearchInput, cfg searchConfig, cleaned, vector string) (string, []any) {
+	return buildScored(in, cfg, cleaned, vector)
+}
+
+// buildKeywordSearch is the search SQL for when the query has no embedding
+// (the provider failed or timed out). It is buildSearch with the vector
+// similarity replaced by the full-text rank, ts_rank(mc.tsv,
+// plainto_tsquery('english', cleaned)), on the same rows: the same
+// namespace, permission and slug-prefix filters, the same decay, kind
+// weight, filename and access boosts. A chunk qualifies when its text
+// matches the query (the GIN index idx_chunks_tsv answers that) or its file
+// name holds one of the query words. Chunks without an embedding are
+// included, so a note saved during the outage is found. There is no BM25
+// boost (the rank is the score) and no search_min_similarity floor: the
+// floor is calibrated for cosine similarity, and a full-text rank is on a
+// far smaller scale.
+func buildKeywordSearch(in SearchInput, cfg searchConfig, cleaned string) (string, []any) {
+	return buildScored(in, cfg, cleaned, "")
+}
+
+// anyWordQuery is the keyword search's tsquery: the query's words, any of
+// which may match. plainto_tsquery('english', ...) gives the stemmed words
+// joined by " & " (all must match), which would miss most natural-language
+// queries; the operators become " | " here, and ts_rank then ranks a chunk
+// higher the more of the words it holds. The cast back to tsquery reads the
+// text form as it is, so the english-stemmed words are not parsed again. A
+// lexeme holds no space, so " & " can only be an operator. A query of stop
+// words only gives an empty tsquery, which matches nothing (a file name can
+// still match).
+const anyWordQuery = "replace(plainto_tsquery('english', $1)::text, ' & ', ' | ')::tsquery"
+
+// buildScored writes both searches. vector "" is the keyword search; there
+// $1 is the query text where the vector search has the embedding.
+func buildScored(in SearchInput, cfg searchConfig, cleaned, vector string) (string, []any) {
+	keyword := vector == ""
 	limit := maxResults(in.Limit)
 	// Fetch a larger candidate pool from pgvector, then let the boosts
 	// reorder it before the final trim.
@@ -121,7 +158,11 @@ func buildSearch(in SearchInput, cfg searchConfig, cleaned, vector string) (stri
 		return fmt.Sprintf("$%d", len(params))
 	}
 
-	add(vector)
+	if keyword {
+		add(cleaned)
+	} else {
+		add(vector)
+	}
 	if !in.wildcard() {
 		add(in.Namespace)
 	}
@@ -149,7 +190,7 @@ func buildSearch(in SearchInput, cfg searchConfig, cleaned, vector string) (stri
 	// BM25 boost, only for chunks whose vector similarity is above 0.3, so
 	// keyword-heavy but unrelated chunks are not lifted.
 	bm25Boost := "0"
-	if len(words) > 0 {
+	if len(words) > 0 && !keyword {
 		tsqIdx := add(cleaned)
 		scaleIdx := add(jsutil.Num(cfg.bm25Boost))
 		bm25Boost = `CASE WHEN (1 - (mc.embedding <=> $1)) > 0.3 AND mc.tsv IS NOT NULL
@@ -233,20 +274,34 @@ func buildSearch(in SearchInput, cfg searchConfig, cleaned, vector string) (stri
 	// created_at, not the decay age: last_accessed is stamped by every
 	// search hit, so an age based on it would make every recalled memory
 	// look new. NULL for raw ingests.
+	base := "(1 - (mc.embedding <=> $1))"
+	// The vector search skips chunks with no embedding. The keyword search
+	// takes the chunks whose text matches, or whose file name holds a query
+	// word (the filename boost's own test).
+	rowFilter := "AND mc.embedding IS NOT NULL"
+	if keyword {
+		base = "COALESCE(ts_rank(mc.tsv, " + anyWordQuery + "), 0)"
+		match := "mc.tsv @@ " + anyWordQuery
+		if len(clauses) > 0 {
+			match += " OR " + strings.Join(clauses, " OR ")
+		}
+		rowFilter = "AND (" + match + ")"
+	}
+
 	score := `SELECT mc.source_file, mc.heading, mc.chunk_text, mc.namespace, d.created_at,
-                   ((1 - (mc.embedding <=> $1)) + ` + filenameBoost + ` + ` + bm25Boost + ` + ` + accessBoost + `)
+                   (` + base + ` + ` + filenameBoost + ` + ` + bm25Boost + ` + ` + accessBoost + `)
                    * ` + decay + ` * ` + kindWeight + ` AS similarity
             FROM memory_chunks mc
             LEFT JOIN documents d ON d.namespace = mc.namespace AND LOWER(d.slug) = LOWER(mc.source_file)`
 	var inner string
 	if in.wildcard() {
 		inner = score + `
-            WHERE 1=1 ` + nsFilter + ` ` + slugFilter + ` ` + softDelete + `
+            WHERE 1=1 ` + nsFilter + ` ` + slugFilter + ` ` + softDelete + ` ` + rowFilter + `
             ORDER BY similarity DESC
             LIMIT ` + poolIdx
 	} else {
 		inner = score + `
-            WHERE mc.namespace = $2 ` + slugFilter + ` ` + softDelete + `
+            WHERE mc.namespace = $2 ` + slugFilter + ` ` + softDelete + ` ` + rowFilter + `
             ORDER BY similarity DESC
             LIMIT ` + poolIdx
 	}
@@ -256,7 +311,7 @@ func buildSearch(in SearchInput, cfg searchConfig, cleaned, vector string) (stri
 	// Relevance floor on the composite score: below it a hit is dropped
 	// instead of filling the top k. Off at 0.
 	floor := ""
-	if cfg.minSimilarity > 0 {
+	if cfg.minSimilarity > 0 && !keyword {
 		floor = " AND similarity >= " + add(jsutil.Num(cfg.minSimilarity)) + "::numeric"
 	}
 
