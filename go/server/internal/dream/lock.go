@@ -13,8 +13,8 @@ import (
 
 // runLockKey is the dream run's advisory lock key (LLM-532). Keys follow
 // <ticket number>001 and are never reused. The other keys in use are
-// signup.eventLockClass (734001) and memory.ingestLockClass (919001), each
-// the first of a two-key lock.
+// signup.eventLockClass (734001), memory.ingestLockClass (919001) and
+// notes.moveFolderLockClass (1047001), each the first of a two-key lock.
 const runLockKey = 532001
 
 // lockTimeout bounds the lock's own statements: the unlock runs when the
