@@ -84,12 +84,12 @@ func TestReindexEnrichesEachNote(t *testing.T) {
 	untitled := (*string)(nil)
 	titled := "B"
 	other := "C"
-	mock.ExpectQuery("SELECT namespace, slug, content, title, metadata FROM documents").
-		WillReturnRows(pgxmock.NewRows([]string{"namespace", "slug", "content", "title", "metadata"}).
-			AddRow("agent-a", "context/a", "one", untitled, []byte(`{"_enriched_at": "2026-01-01T00:00:00.000Z"}`)).
-			AddRow("agent-a", "context/b", "two", &titled, []byte(`"not json"`)).
-			AddRow("agent-a", "context/c", "three", &other, []byte(`"{\"k\": 1}"`)).
-			AddRow("agent-b", "context/d", "four", &other, []byte(nil)))
+	mock.ExpectQuery("SELECT id, namespace, slug, content, title, metadata FROM documents").
+		WillReturnRows(pgxmock.NewRows([]string{"id", "namespace", "slug", "content", "title", "metadata"}).
+			AddRow(1, "agent-a", "context/a", "one", untitled, []byte(`{"_enriched_at": "2026-01-01T00:00:00.000Z"}`)).
+			AddRow(2, "agent-a", "context/b", "two", &titled, []byte(`"not json"`)).
+			AddRow(3, "agent-a", "context/c", "three", &other, []byte(`"{\"k\": 1}"`)).
+			AddRow(4, "agent-b", "context/d", "four", &other, []byte(nil)))
 	check(t, "start", serve(h, asUser(1, "/v1/admin/notes/reindex", `{}`)), 200, `{"started":true}`)
 	testutil.WaitMet(t, mock)
 	status := awaitReindex(t, h)

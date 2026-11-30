@@ -241,8 +241,8 @@ func (f *failingWriter) WriteHeader(int)           {}
 
 func expectReindexRun(mock pgxmock.PgxPoolIface) {
 	mock.ExpectExec("DELETE FROM memory_chunks").WillReturnResult(pgxmock.NewResult("DELETE", 3))
-	mock.ExpectQuery("SELECT namespace, slug, content, title, metadata FROM documents").
-		WillReturnRows(pgxmock.NewRows([]string{"namespace", "slug", "content", "title", "metadata"}))
+	mock.ExpectQuery("SELECT id, namespace, slug, content, title, metadata FROM documents").
+		WillReturnRows(pgxmock.NewRows([]string{"id", "namespace", "slug", "content", "title", "metadata"}))
 }
 
 // A reindex whose answer cannot be written still runs, and once it has

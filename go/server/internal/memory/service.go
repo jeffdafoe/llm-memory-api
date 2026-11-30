@@ -37,8 +37,8 @@ type Service struct {
 // file's identity).
 const ingestLockClass = 919001
 
-// IngestResult is the ingest response. A context/ document is not indexed
-// and answers only {"chunks_created":0}.
+// IngestResult is the ingest response. A context/ document that is not
+// indexed (see policyFor) answers only {"chunks_created":0}.
 type IngestResult struct {
 	ChunksCreated int    `json:"chunks_created"`
 	SourceFile    string `json:"source_file,omitempty"`
@@ -70,8 +70,8 @@ func (s *Service) Ingest(ctx context.Context, namespace, sourceFile, content str
 //     the window open.
 //   - A note that moved during the embedding gets its chunks at its current
 //     slug, or is prepared again there when the move changed how it is
-//     indexed (into or out of a conversations/ path, or into context/,
-//     where nothing is written).
+//     indexed (into or out of a conversations/ path, or into a context/
+//     path that is not indexed, where nothing is written).
 func (s *Service) IngestDocument(ctx context.Context, documentID int, namespace, slug, content string) (IngestResult, error) {
 	for attempt := 1; ; attempt++ {
 		res, retry, err := s.ingestOnce(ctx, namespace, slug, content, documentID)
@@ -97,16 +97,72 @@ const (
 	notIndexed
 )
 
-func policyFor(sourceFile string) indexPolicy {
+// rowQuerier is the one method policyFor needs, so it can read through the
+// pool or through the transaction that writes the chunks.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// policyFor is how a source file is indexed. The path decides, except for
+// context/people/, where the namespace's agent decides too. lockAgent is
+// for the check in the transaction that writes the chunks.
+func policyFor(ctx context.Context, q rowQuerier, namespace, sourceFile string, lockAgent bool) (indexPolicy, error) {
 	switch {
-	// Context documents (context/soul) go into sessions whole; they are
-	// not searched.
+	// context/people/<person> in a dedicated sim NPC's namespace holds the
+	// NPC's impressions of that person, written by the dream's people
+	// agent. Salem's recall tool searches the NPC's namespace for them, so
+	// they are indexed. In every other namespace context/people is a
+	// virtual agent's mail and chat person context, which goes into the
+	// session whole like the soul, so it is not searched.
+	case strings.HasPrefix(sourceFile, "context/people/"):
+		sim, err := isSimNamespace(ctx, q, namespace, lockAgent)
+		if err != nil {
+			return notIndexed, err
+		}
+		if sim {
+			return indexByHeading, nil
+		}
+		return notIndexed, nil
+	// Other context documents (context/soul) go into sessions whole; they
+	// are not searched.
 	case strings.HasPrefix(sourceFile, "context/"):
-		return notIndexed
+		return notIndexed, nil
 	case isConversationSource(sourceFile):
-		return indexByMessageWindow
+		return indexByMessageWindow, nil
 	}
-	return indexByHeading
+	return indexByHeading, nil
+}
+
+// isSimNamespace reports whether the namespace belongs to a dedicated sim
+// NPC: an agent with dream_mode 'sim'. A dedicated agent's namespace is its
+// own name (the dream writes the agent's notes to the namespace named
+// after it), so the namespace names the agent. A sim-shared agent
+// (salem-vendor) is not one: its villagers' impressions live at
+// <villager>/context/people/..., which is not a context/ path and is
+// indexed like any note.
+//
+// With lock, the agent's configuration row is read FOR SHARE, so a change
+// to its dream mode waits until the transaction that writes the chunks
+// commits. A cleanup started after that change (a scoped reindex) then
+// sees the chunks and removes them. Without the lock the change, and the
+// cleanup, could run between this check and the commit, and the chunks of
+// an agent that is no longer sim would stay.
+func isSimNamespace(ctx context.Context, q rowQuerier, namespace string, lock bool) (bool, error) {
+	sql := `SELECT agc.dream_mode FROM agent_configuration agc
+        JOIN actors a ON a.id = agc.actor_id
+        WHERE a.name = $1`
+	if lock {
+		sql += " FOR SHARE OF agc"
+	}
+	var mode string
+	err := q.QueryRow(ctx, sql, namespace).Scan(&mode)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return mode == "sim", nil
 }
 
 // ingestOnce is one prepare-and-write, guarded by the documents row
@@ -114,11 +170,16 @@ func policyFor(sourceFile string) indexPolicy {
 // during the embedding changed its indexing policy: nothing was written,
 // and the caller prepares again.
 func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content string, documentID int) (res IngestResult, retry bool, err error) {
-	// A note saved under context/ is not indexed, so there is nothing to
-	// prepare and no row to check. A move never re-indexes a note (Move
-	// carries the chunks it has), so one that later leaves context/ stays
-	// unindexed until its next save, as before.
-	if policyFor(sourceFile) == notIndexed {
+	// A note saved under context/ is not indexed (except a sim NPC's
+	// impressions), so there is nothing to prepare and no row to check. A
+	// move never re-indexes a note (Move carries the chunks it has), so one
+	// that later leaves context/ stays unindexed until its next save, as
+	// before.
+	early, err := policyFor(ctx, s.DB, namespace, sourceFile, false)
+	if err != nil {
+		return IngestResult{}, false, err
+	}
+	if early == notIndexed {
 		return IngestResult{}, false, nil
 	}
 	if documentID != 0 {
@@ -134,7 +195,10 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 			return IngestResult{}, false, err
 		}
 	}
-	policy := policyFor(sourceFile)
+	policy, err := policyFor(ctx, s.DB, namespace, sourceFile, false)
+	if err != nil {
+		return IngestResult{}, false, err
+	}
 	if policy == notIndexed {
 		return IngestResult{}, false, nil
 	}
@@ -195,10 +259,21 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 		if err != nil {
 			return IngestResult{}, false, err
 		}
-		if policyFor(sourceFile) != policy {
+	}
+	// The final policy check, in the writing transaction, with the agent row
+	// locked (see isSimNamespace).
+	current, err := policyFor(ctx, tx, namespace, sourceFile, true)
+	if err != nil {
+		return IngestResult{}, false, err
+	}
+	if current != policy {
+		if documentID != 0 {
 			// The deferred Rollback releases the row before the retry.
 			return IngestResult{}, true, nil
 		}
+		// A plain Ingest has a fixed path, so only the agent can have
+		// changed the policy: it left sim, and nothing is written.
+		return IngestResult{}, false, nil
 	}
 	// Two ingests of one file at once would both run their DELETE before
 	// either inserts, and both versions' chunks would stay. The lock makes
