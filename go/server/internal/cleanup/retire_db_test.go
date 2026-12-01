@@ -18,8 +18,8 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
 )
 
-// These run the decay cleanup against a real Postgres, with the notes
-// service's own move and delete running between the candidate query and the
+// These run the decay cleanup against a real Postgres, with a rename or the
+// notes service's own delete running between the candidate query and the
 // retire. What they check is which chunks the retire deletes, which depends
 // on where the note is when the retire runs. testutil.ScratchDB says when
 // they run.
@@ -202,18 +202,24 @@ func decayDeleted(t *testing.T, rec *recorder) []string {
 	return out
 }
 
-// A note renamed or moved between the candidate query and the retire is
-// retired at its new key: its chunks there are deleted, and whatever sits
-// at its old key afterwards (a note saved there, a raw file) keeps its
-// chunks. The credit goes to the namespace the note is in. Deleting at the
-// candidate's key instead left the note's chunks at its new key with no live
-// note, and deleted the chunks at the old key.
-func TestDecayRetiresAMovedNoteAtItsNewKey(t *testing.T) {
+// A note whose key changed between the candidate query and the retire,
+// while it still meets the decay condition, is retired at its new key: its
+// chunks there are deleted, and whatever sits at its old key afterwards (a
+// note saved there, a raw file) keeps its chunks. The credit goes to the
+// namespace the note is in. Deleting at the candidate's key instead left
+// the note's chunks at its new key with no live note, and deleted the
+// chunks at the old key.
+//
+// move_note and move_folder set updated_at, so a note they move is rescued
+// (TestDecayRescuesANoteTouchedSinceTheCandidateQuery). These rename the
+// note in SQL and leave its age fields alone, so the retire still takes it
+// and the key it uses is the one its UPDATE returns.
+func TestDecayRetiresARenamedNoteAtItsNewKey(t *testing.T) {
 	for _, c := range []struct {
 		name string
-		// move moves the note on the notes service and then puts something
-		// at the old key.
-		move       func(t *testing.T, pool *pgxpool.Pool, s *notes.Service)
+		// rename changes the note's key, moves its chunks with it, and then
+		// puts something at the old key.
+		rename     string
 		wantLog    string
 		wantLive   []string // "namespace/slug" of the live notes after
 		wantChunks map[string][]string
@@ -223,48 +229,27 @@ func TestDecayRetiresAMovedNoteAtItsNewKey(t *testing.T) {
 			// The note saved at the old slug is written as a save leaves it
 			// (row, chunks, usage), so the test can check that it stays live
 			// and keeps its chunks and its usage.
-			name: "move_note in the namespace, then a note saved at the old slug",
-			move: func(t *testing.T, pool *pgxpool.Pool, s *notes.Service) {
-				if _, err := s.Move(context.Background(), notes.MoveInput{Namespace: "ns", Slug: "notes/old", NewSlug: "notes/new"}); err != nil {
-					t.Fatal(err)
-				}
-				movedChunks(t, pool, "ns/notes/new")
-				exec(t, pool, `INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'notes/old', 'saved since');
-                    INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'notes/old', 'saved since');
-                    UPDATE namespace_usage SET note_count = note_count + 1, total_bytes = total_bytes + 11 WHERE namespace = 'ns';`)
-			},
+			name: "renamed in the namespace, then a note saved at the old slug",
+			rename: `UPDATE documents SET slug = 'notes/new' WHERE slug = 'notes/old';
+                UPDATE memory_chunks SET source_file = 'notes/new' WHERE source_file = 'notes/old';
+                INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'notes/old', 'saved since');
+                INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'notes/old', 'saved since');
+                UPDATE namespace_usage SET note_count = note_count + 1, total_bytes = total_bytes + 11 WHERE namespace = 'ns';`,
 			wantLog:    `{"namespace":"ns","slug":"notes/new"}`,
 			wantLive:   []string{"ns/notes/old"},
 			wantChunks: map[string][]string{"ns/notes/old": {"saved since"}},
 			wantUsage:  map[string][2]int64{"ns": {1, 11}},
 		},
 		{
-			name: "move_note to another namespace, then a raw file at the old slug",
-			move: func(t *testing.T, pool *pgxpool.Pool, s *notes.Service) {
-				if _, err := s.Move(context.Background(), notes.MoveInput{Namespace: "ns", Slug: "notes/old", NewSlug: "notes/new", NewNamespace: "other"}); err != nil {
-					t.Fatal(err)
-				}
-				movedChunks(t, pool, "other/notes/new")
-				waitUsage(t, pool, "other", [2]int64{1, 8})
-				waitUsage(t, pool, "ns", [2]int64{0, 0})
-				exec(t, pool, `INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'notes/old', 'raw file');`)
-			},
+			name: "moved to another namespace, then a raw file at the old slug",
+			rename: `UPDATE documents SET namespace = 'other', slug = 'notes/new' WHERE slug = 'notes/old';
+                UPDATE memory_chunks SET namespace = 'other', source_file = 'notes/new' WHERE source_file = 'notes/old';
+                UPDATE namespace_usage SET note_count = 0, total_bytes = 0 WHERE namespace = 'ns';
+                INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('other', 1, 8);
+                INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'notes/old', 'raw file');`,
 			wantLog:    `{"namespace":"other","slug":"notes/new"}`,
 			wantChunks: map[string][]string{"ns/notes/old": {"raw file"}},
 			wantUsage:  map[string][2]int64{"ns": {0, 0}, "other": {0, 0}},
-		},
-		{
-			name: "move_folder, then a raw file at the old slug",
-			move: func(t *testing.T, pool *pgxpool.Pool, s *notes.Service) {
-				if _, err := s.MovePrefix(context.Background(), notes.MovePrefixInput{Namespace: "ns", OldPrefix: "notes/", NewPrefix: "archive/"}); err != nil {
-					t.Fatal(err)
-				}
-				movedChunks(t, pool, "ns/archive/old")
-				exec(t, pool, `INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'notes/old', 'raw file');`)
-			},
-			wantLog:    `{"namespace":"ns","slug":"archive/old"}`,
-			wantChunks: map[string][]string{"ns/notes/old": {"raw file"}},
-			wantUsage:  map[string][2]int64{"ns": {0, 0}},
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -275,9 +260,8 @@ func TestDecayRetiresAMovedNoteAtItsNewKey(t *testing.T) {
 			if err := pool.QueryRow(context.Background(), "SELECT id FROM documents").Scan(&id); err != nil {
 				t.Fatal(err)
 			}
-			s := &notes.Service{DB: pool}
 			rec := &recorder{}
-			j := &Job{DB: &hookDB{DB: pool, between: func() { c.move(t, pool, s) }}, Config: storeOf(decayNotesOnly), Log: rec}
+			j := &Job{DB: &hookDB{DB: pool, between: func() { exec(t, pool, c.rename) }}, Config: storeOf(decayNotesOnly), Log: rec}
 
 			if _, err := j.RunDecayCleanup(context.Background()); err != nil {
 				t.Fatal(err)
@@ -291,7 +275,7 @@ func TestDecayRetiresAMovedNoteAtItsNewKey(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !deleted {
-				t.Error("the moved note is still live")
+				t.Error("the renamed note is still live")
 			}
 			if got := liveNotes(t, pool); !reflect.DeepEqual(got, c.wantLive) {
 				t.Errorf("live notes %v, want %v", got, c.wantLive)

@@ -23,9 +23,10 @@ import (
 // goldens is testdata/goldens.json, recorded from
 // Node's cleanup.js with its database scripted. Regenerate it with that
 // script when the Node side changes. The decay retire steps were edited by
-// hand where the port leaves Node on purpose: the retire UPDATE returns the
-// note's namespace and slug, and a retire whose UPDATE finds no row deletes
-// no chunks (see retireNote).
+// hand where the port leaves Node on purpose: each retire first locks the
+// note's row and stops there when it is deleted, and the retire UPDATE
+// re-checks the candidate query's decay condition and returns the note's
+// namespace and slug (see retireNote).
 type goldens struct {
 	Pass []struct {
 		Name    string            `json:"name"`
@@ -241,6 +242,8 @@ func assign(dest, v any) error {
 			n := int64(v.(float64))
 			*d = &n
 		}
+	case *bool:
+		*d = v.(bool)
 	case *string:
 		*d = v.(string)
 	case **string:
@@ -378,9 +381,10 @@ func TestPassTransactions(t *testing.T) {
 		db := &scriptDB{script: append([]scriptStep(nil), sc.Script...)}
 		j := &Job{DB: db, Config: storeOf(sc.Config), Log: &recorder{}}
 		j.Pass(context.Background(), "0 5 * * *")
-		// The second decay note finds no row (a request deleted it), so its
+		// Each decay note's transaction locks its row first. The second
+		// note's lock finds it deleted (a request deleted it), so its
 		// transaction writes nothing and rolls back.
-		want := "SELECT BEGIN UPDATE INSERT DELETE COMMIT BEGIN UPDATE ROLLBACK DELETE " +
+		want := "SELECT BEGIN SELECT UPDATE INSERT DELETE COMMIT BEGIN SELECT ROLLBACK DELETE " +
 			"BEGIN UPDATE DELETE DELETE DELETE INSERT INSERT COMMIT BEGIN UPDATE DELETE COMMIT SELECT WITH"
 		if got := strings.Join(db.marks, " "); got != want {
 			t.Errorf("marks\n got %s\nwant %s", got, want)
