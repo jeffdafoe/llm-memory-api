@@ -43,7 +43,10 @@ import (
 //  3. documents rows (UPDATE, FOR UPDATE) and, in the ingest, the agent's
 //     agent_configuration row (FOR SHARE);
 //  4. the ingest's per-file lock (memory ingestLockClass);
-//  5. memory_chunks rows.
+//  5. memory_chunks rows;
+//  6. namespace_usage rows: a Move to another namespace moves its usage
+//     counters in its transaction, the two rows in namespace order
+//     (moveUsage).
 //
 // The actor delete then deletes its namespaces' chunks before their
 // documents, against 3 and 5; it can, because its exclusive lock keeps out

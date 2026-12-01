@@ -1,7 +1,8 @@
 // Package notes is the documents service: save, list, read, delete, restore,
 // edit and move notes (Node's services/documents.js). Every write keeps the
 // note's search chunks (memory package) and the namespace usage counters in
-// step, in the background.
+// step, in the background, except a move to another namespace, which moves
+// its usage counters in its own transaction (moveUsage).
 package notes
 
 import (
@@ -121,19 +122,69 @@ func (s *Service) recordFailure(code, namespace, slug string, fn func(ctx contex
 	}
 }
 
-// updateUsage moves the namespace_usage counters in the background. Usage
-// tracking never blocks or fails a note operation; a failure is dropped.
-func (s *Service) updateUsage(namespace string, countDelta, bytesDelta int) {
-	db.Background(func(ctx context.Context) {
-		s.DB.Exec(ctx, `
+// usageSQL adds $2 notes and $3 bytes to the namespace_usage row of
+// namespace $1. Each counter stops at zero: a delta that would take it
+// below zero is lost, not kept for later.
+const usageSQL = `
         INSERT INTO namespace_usage (namespace, note_count, total_bytes, updated_at)
         VALUES ($1, $2, $3, NOW())
         ON CONFLICT (namespace) DO UPDATE SET
             note_count = GREATEST(0, namespace_usage.note_count + $2),
             total_bytes = GREATEST(0, namespace_usage.total_bytes + $3),
             updated_at = NOW()
-    `, namespace, countDelta, bytesDelta)
+    `
+
+// updateUsage moves the namespace_usage counters in the background. Usage
+// tracking never blocks or fails a note operation; a failure is dropped.
+func (s *Service) updateUsage(namespace string, countDelta, bytesDelta int) {
+	db.Background(func(ctx context.Context) {
+		s.DB.Exec(ctx, usageSQL, namespace, countDelta, bytesDelta)
 	})
+}
+
+// moveUsage moves note id's count and bytes from namespace from to
+// namespace to, inside tx, the transaction of a Move that changes the
+// note's namespace.
+//
+// It runs in the move's transaction, not in the background after the
+// commit, so the target is charged when the note becomes visible there.
+// Any write that finds the note at the target and credits it back (a
+// delete, the decay retire) then comes after the charge. With the charge in
+// the background, such a credit could land first, stop at zero, and the
+// charge after it left the target counting a note it does not hold. A
+// failure here fails the move, as a failed credit fails the decay retire.
+//
+// The size is read here, under the row lock of the move's UPDATE, so it is
+// the size of the content that moves, even when a save changed the note
+// after Move first read it.
+//
+// The two rows are updated in namespace order, so two moves in opposite
+// directions lock them in the same order and cannot deadlock on them. Move
+// takes the namespace folder-move locks before any row lock, and these
+// rows come last (notes.moveFolderLockClass has the order).
+func moveUsage(ctx context.Context, tx pgx.Tx, id int, from, to string) error {
+	var length *int
+	if err := tx.QueryRow(ctx, "SELECT LENGTH(content) FROM documents WHERE id = $1", id).Scan(&length); err != nil {
+		return err
+	}
+	size := 0
+	if length != nil {
+		size = *length
+	}
+	type delta struct {
+		namespace    string
+		count, bytes int
+	}
+	deltas := []delta{{from, -1, -size}, {to, 1, size}}
+	if strings.Compare(to, from) < 0 {
+		deltas[0], deltas[1] = deltas[1], deltas[0]
+	}
+	for _, d := range deltas {
+		if _, err := tx.Exec(ctx, usageSQL, d.namespace, d.count, d.bytes); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkQuota returns the 413 message when adding bytes to the namespace
@@ -988,10 +1039,9 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 
 	var sourceID int
 	var title *string
-	var length *int
 	err := s.DB.QueryRow(ctx,
-		"SELECT id, title, LENGTH(content) AS content_length FROM documents WHERE namespace = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NULL",
-		in.Namespace, in.Slug).Scan(&sourceID, &title, &length)
+		"SELECT id, title FROM documents WHERE namespace = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NULL",
+		in.Namespace, in.Slug).Scan(&sourceID, &title)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, notFound(in.Slug)
 	}
@@ -1062,16 +1112,13 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 		in.NewSlug, target, in.Namespace, in.Slug); err != nil {
 		return nil, err
 	}
+	if target != in.Namespace {
+		if err := moveUsage(ctx, tx, sourceID, in.Namespace, target); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
-	}
-	if target != in.Namespace {
-		size := 0
-		if length != nil {
-			size = *length
-		}
-		s.updateUsage(in.Namespace, -1, -size)
-		s.updateUsage(target, 1, size)
 	}
 	if note.CreatedBy, err = s.createdByName(ctx, note.CreatedByActorID); err != nil {
 		return nil, err
