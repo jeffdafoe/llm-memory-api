@@ -114,15 +114,18 @@ func stateOf(t *testing.T, pool *pgxpool.Pool) noteState {
 	return s
 }
 
-// A candidate that a request made young again between the candidate query
+// A candidate that a request made ineligible between the candidate query
 // and the retire is not retired: the retire's UPDATE re-checks the decay
 // condition on the row as the request left it. The note stays live where
 // the request left it, with its chunks and its usage, and the run neither
-// counts it nor logs it as deleted. Before the re-check, each of these
-// notes was retired.
+// counts it nor logs it as deleted. A touch rescues a note only when it
+// makes the condition false; with a one-day half-life each touch here
+// does. Before the re-check, each of these notes was retired.
 func TestDecayRescuesANoteTouchedSinceTheCandidateQuery(t *testing.T) {
 	for _, c := range []struct {
 		name string
+		// config is the cleanup's config; nil is decayNotesOnly.
+		config map[string]string
 		// touch runs the request on the services and waits for its
 		// background work.
 		touch   func(t *testing.T, pool *pgxpool.Pool, s *notes.Service, m *memory.Service)
@@ -212,6 +215,19 @@ func TestDecayRescuesANoteTouchedSinceTheCandidateQuery(t *testing.T) {
 			wantUsage:  map[string][2]int64{"ns": {1, 8}},
 		},
 		{
+			// The episodic rule is on here, with a 100-year half-life. The
+			// ten-year-old note meets the one-day note rule, but not the
+			// episodic rule it falls under once enriched.
+			name:   "enrichment to a type with a longer half-life",
+			config: withHalfLife("search_decay_halflife_episodic", "36500"),
+			touch: func(t *testing.T, pool *pgxpool.Pool, _ *notes.Service, _ *memory.Service) {
+				exec(t, pool, enrichSQL("episodic"))
+			},
+			wantLog:    `{"namespace":"ns","slug":"notes/old"}`,
+			wantChunks: "ns/notes/old",
+			wantUsage:  map[string][2]int64{"ns": {1, 8}},
+		},
+		{
 			name: "move_folder",
 			touch: func(t *testing.T, pool *pgxpool.Pool, s *notes.Service, _ *memory.Service) {
 				if _, err := s.MovePrefix(context.Background(), notes.MovePrefixInput{Namespace: "ns", OldPrefix: "notes/", NewPrefix: "archive/"}); err != nil {
@@ -236,10 +252,14 @@ func TestDecayRescuesANoteTouchedSinceTheCandidateQuery(t *testing.T) {
 			s := &notes.Service{DB: pool, Config: memoryStore(), Memory: m}
 			rec := &recorder{}
 			var before noteState
+			cfg := decayNotesOnly
+			if c.config != nil {
+				cfg = c.config
+			}
 			j := &Job{DB: &hookDB{DB: pool, between: func() {
 				c.touch(t, pool, s, m)
 				before = stateOf(t, pool)
-			}}, Config: storeOf(decayNotesOnly), Log: rec}
+			}}, Config: storeOf(cfg), Log: rec}
 
 			result, err := j.RunDecayCleanup(context.Background())
 			if err != nil {
@@ -351,6 +371,16 @@ func TestDecayRetiresANoteRestoredSinceTheCandidateQuery(t *testing.T) {
 	}
 }
 
+// withHalfLife is decayNotesOnly with one key changed.
+func withHalfLife(key, value string) map[string]string {
+	out := map[string]string{}
+	for k, v := range decayNotesOnly {
+		out[k] = v
+	}
+	out[key] = value
+	return out
+}
+
 // enrichSQL is the enrichment service's write of a note's cognitive type
 // (enrichment.go), for the seeded note.
 func enrichSQL(cognitiveType string) string {
@@ -387,81 +417,130 @@ func TestDecayRetiresANoteEnrichedToATypeThatStillDecays(t *testing.T) {
 	}
 }
 
-// A request that holds the note's row when the retire reaches it, and then
-// commits a touch, rescues the note: the retire's lock waits for the
-// request and then reads the row as it left it. The hook tests above commit
-// their touch before the retire begins; this one commits it while the
-// retire waits.
+// A request that holds the note's row when the retire reaches it decides
+// the outcome by what it commits: the retire's lock waits for it and then
+// reads the row as it left it. The hook tests above commit their request
+// before the retire begins; these commit it while the retire waits.
 func TestDecayRetireWaitsForARequestHoldingTheRow(t *testing.T) {
-	pool := testutil.ScratchDB(t, rescueSchema)
-	exec(t, pool, retireSeed+`
-        INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('ns', 1, 8);`)
-	ctx := context.Background()
+	for _, c := range []struct {
+		name string
+		// write is the request's write, left uncommitted until the retire
+		// waits on it.
+		write       string
+		wantDeleted int
+		wantLog     string // "decay-deleted" or "decay-rescued"
+		wantLive    []string
+	}{
+		{
+			// The edit's own write: the note is young again.
+			name:        "an edit",
+			write:       `UPDATE documents SET content = 'new text', updated_at = NOW() WHERE slug = 'notes/old'`,
+			wantDeleted: 0,
+			wantLog:     "decay-rescued",
+			wantLive:    []string{"ns/notes/old"},
+		},
+		{
+			// The delete's own write (its chunk delete and usage come after,
+			// in the background, and are left out): the note is gone, so the
+			// retire writes nothing, and counts and logs it as in Node.
+			name:        "a delete",
+			write:       `UPDATE documents SET deleted_at = NOW() WHERE slug = 'notes/old'`,
+			wantDeleted: 1,
+			wantLog:     "decay-deleted",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pool := testutil.ScratchDB(t, rescueSchema)
+			exec(t, pool, retireSeed+`
+                INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('ns', 1, 8);`)
+			// Bounds every statement, so a retire that never gets the lock
+			// fails the test instead of hanging it.
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
 
-	// The edit's own write, in a transaction left open: it holds the row.
-	writer, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Ends the writer if the test fails before the commit, so the retire
-	// cannot be left waiting on it. After the commit it does nothing.
-	defer writer.Rollback(context.WithoutCancel(ctx))
-	if _, err := writer.Exec(ctx, `UPDATE documents SET content = 'new text', updated_at = NOW() WHERE slug = 'notes/old'`); err != nil {
-		t.Fatal(err)
-	}
-
-	// committed is closed once the writer commits, after the retire was
-	// seen waiting on a lock. waited records that it was.
-	committed := make(chan struct{})
-	waited := false
-	rec := &recorder{}
-	var before noteState
-	j := &Job{DB: &hookDB{DB: pool, between: func() {
-		before = stateOf(t, pool)
-		go func() {
-			defer close(committed)
-			deadline := time.Now().Add(5 * time.Second)
-			for time.Now().Before(deadline) {
-				var n int
-				if err := pool.QueryRow(ctx,
-					"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").Scan(&n); err != nil {
-					t.Error(err)
-					break
-				}
-				if n > 0 {
-					waited = true
-					break
-				}
-				time.Sleep(10 * time.Millisecond)
+			writer, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if err := writer.Commit(ctx); err != nil {
-				t.Error(err)
+			// Ends the writer if the test fails before the commit, so the
+			// retire cannot be left waiting on it. After the commit it does
+			// nothing.
+			defer writer.Rollback(context.WithoutCancel(ctx))
+			var writerPID int
+			if err := writer.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&writerPID); err != nil {
+				t.Fatal(err)
 			}
-		}()
-	}}, Config: storeOf(decayNotesOnly), Log: rec}
+			if _, err := writer.Exec(ctx, c.write); err != nil {
+				t.Fatal(err)
+			}
 
-	result, err := j.RunDecayCleanup(ctx)
-	<-committed
-	if err != nil {
-		t.Fatal(err)
-	}
+			// The goroutine commits the writer once a backend waits on it,
+			// which can only be the retire. committed is closed when it is
+			// done; started says the hook ran, so there is a goroutine to
+			// wait for.
+			committed := make(chan struct{})
+			started := false
+			waited := false
+			rec := &recorder{}
+			var before noteState
+			j := &Job{DB: &hookDB{DB: pool, between: func() {
+				before = stateOf(t, pool)
+				started = true
+				go func() {
+					defer close(committed)
+					deadline := time.Now().Add(5 * time.Second)
+					for time.Now().Before(deadline) {
+						var n int
+						if err := pool.QueryRow(ctx,
+							"SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))", writerPID).Scan(&n); err != nil {
+							t.Error(err)
+							break
+						}
+						if n > 0 {
+							waited = true
+							break
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+					if err := writer.Commit(ctx); err != nil {
+						t.Error(err)
+					}
+				}()
+			}}, Config: storeOf(decayNotesOnly), Log: rec}
 
-	if !waited {
-		t.Error("the retire never waited on the writer's row lock")
-	}
-	if got := result[0]; got.Key != "deleted" || got.Value != 0 {
-		t.Errorf("result %v, want deleted 0", result)
-	}
-	if got := decayRescued(t, rec); !reflect.DeepEqual(got, []string{`{"namespace":"ns","slug":"notes/old"}`}) {
-		t.Errorf("decay-rescued %v", got)
-	}
-	if got := liveNotes(t, pool); !reflect.DeepEqual(got, []string{"ns/notes/old"}) {
-		t.Errorf("live notes %v", got)
-	}
-	// The writer changed only the row, so the chunks and the usage are as
-	// they were before the retire.
-	if after := stateOf(t, pool); !reflect.DeepEqual(after, before) {
-		t.Errorf("the retire changed the state\n got %+v\nwant %+v", after, before)
+			result, err := j.RunDecayCleanup(ctx)
+			if started {
+				<-committed
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if !waited {
+				t.Error("the retire never waited on the writer's row lock")
+			}
+			if got := result[0]; got.Key != "deleted" || got.Value != c.wantDeleted {
+				t.Errorf("result %v, want deleted %d", result, c.wantDeleted)
+			}
+			var logged []string
+			for _, l := range rec.logs {
+				if l[1] == "decay-deleted" || l[1] == "decay-rescued" {
+					logged = append(logged, l[1])
+				}
+			}
+			if !reflect.DeepEqual(logged, []string{c.wantLog}) {
+				t.Errorf("logged %v, want %s", logged, c.wantLog)
+			}
+			if got := liveNotes(t, pool); !reflect.DeepEqual(got, c.wantLive) {
+				t.Errorf("live notes %v, want %v", got, c.wantLive)
+			}
+			// The writer changed only the row, and the retire wrote
+			// nothing, so the chunks and the usage are as they were.
+			after := stateOf(t, pool)
+			if !reflect.DeepEqual(after.chunks, before.chunks) || !reflect.DeepEqual(after.usage, before.usage) {
+				t.Errorf("the retire changed the chunks or usage\n got %+v\nwant %+v", after, before)
+			}
+		})
 	}
 }
 
