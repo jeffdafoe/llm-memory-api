@@ -192,8 +192,8 @@ const (
 	// gone: a request deleted the note after the candidate query.
 	gone
 	// rescued: the note is live but no longer meets the decay condition,
-	// because a request made it young again after the candidate query (an
-	// edit, a read through search or a move sets one of its age fields).
+	// because a request changed it after the candidate query (see
+	// retireNote).
 	rescued
 )
 
@@ -310,40 +310,38 @@ func (j *Job) decayCandidates(ctx context.Context, rule decayRule) ([]decayRow, 
 // their own, so a crash between them left a deleted note whose chunks still
 // came up in search, or a usage counter never credited.
 //
-// The note is found by id, and the credit and the chunk delete use the
-// namespace and slug the UPDATE returns, not the candidate's. A move_note
-// or move_folder that committed after the candidate query moved the note
-// and its chunks together, so the candidate's key can be stale. Deleting
-// chunks there would leave the note's own chunks at its new key with no
-// live note (a raw file that search still returns), and would delete
-// whatever now sits at the old key: a raw file a folder move put there, or
-// the chunks of a note saved there since. After the UPDATE, its row lock
-// keeps the note at the returned key until the commit.
+// It first locks the note's row by id (FOR UPDATE, with no other filter).
+// When a request holds the row, Postgres (READ COMMITTED) makes the lock
+// wait for it and then reads the row as that request left it. From then
+// until the commit no request can change the row, so the outcome comes from
+// that one state:
 //
-// The UPDATE's WHERE also carries the run's decay condition (rule), so the
-// note is retired only if it still meets the condition that chose it. The
-// condition is evaluated on the row's current fields: when a request has
-// the row locked, Postgres (READ COMMITTED) makes the UPDATE wait for it
-// and then re-evaluates the whole WHERE on the row as that request left it.
-// So an edit, a read through search (last_accessed) or a move (updated_at)
-// that committed after the candidate query makes the note young again and
-// keeps it live. That is what the next run would decide; it checks the note
-// again. NOW() here is this transaction's start, not earlier than the
-// candidate query's, so a note nobody touched still meets the condition.
+//   - gone: no live row. A request deleted the note after the candidate
+//     query, and its delete removed the note's chunks in its own
+//     transaction. The deleted row still has a key, but something else may
+//     own that key now. So nothing is credited or deleted. The note is
+//     still logged and counted as retired, as in Node.
+//   - retired: the row is live and the UPDATE, whose WHERE carries the
+//     run's decay condition (rule), still finds it eligible.
+//   - rescued: the row is live but no longer meets the condition. A request
+//     after the candidate query set one of its age fields (an edit sets
+//     updated_at, a read or search sets last_accessed, a move sets
+//     updated_at), or changed what decides its half-life (an enrichment
+//     that sets cognitive_type). Nothing is credited or deleted; its chunks
+//     and its usage stay. That is what the next run would decide, and it
+//     checks the note again.
 //
-// The UPDATE finds no row in two cases, told apart by a read of the row:
+// NOW() is this transaction's start, not earlier than the candidate query's,
+// so a note nobody touched still meets the condition.
 //
-//   - gone: a request deleted the note after the candidate query. That
-//     delete removed the note's chunks in its own transaction, and there is
-//     no live row for this id: the deleted row still has a key, but
-//     something else may own that key now. So nothing is credited or
-//     deleted. The note is still logged and counted as retired, as in Node.
-//   - rescued: the note is live but no longer meets the condition. Nothing
-//     is credited or deleted; its chunks and its usage stay.
-//
-// The read only names the outcome for the log; it writes nothing. A request
-// that deletes or restores the note between the UPDATE and the read changes
-// only which of the two is logged.
+// The credit and the chunk delete use the namespace and slug the UPDATE
+// returns, not the candidate's. A note whose key changed after the
+// candidate query has its chunks at the new key, so the candidate's key can
+// be stale. Deleting chunks there would leave the note's own chunks at its
+// new key with no live note (a raw file that search still returns), and
+// would delete whatever now sits at the old key: a raw file a folder move
+// put there, or the chunks of a note saved there since. The row lock keeps
+// the note at the returned key until the commit.
 //
 // It returns the key the note had when it was retired or rescued, or the
 // candidate's key when a request deleted it first.
@@ -353,6 +351,19 @@ func (j *Job) retireNote(ctx context.Context, rule decayRule, row decayRow) (nam
 		return "", "", 0, err
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
+
+	var live bool
+	err = tx.QueryRow(ctx,
+		`SELECT namespace, slug, deleted_at IS NULL FROM documents WHERE id = $1 FOR UPDATE`,
+		row.id).Scan(&namespace, &slug, &live)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !live) {
+		// Nothing was written; the deferred Rollback ends the transaction
+		// and releases the lock.
+		return row.namespace, row.slug, gone, nil
+	}
+	if err != nil {
+		return "", "", 0, err
+	}
 
 	// The id is the parameter after the rule's own. A new slice, so the
 	// append cannot write into the backing array of rule.params, which
@@ -367,16 +378,7 @@ func (j *Job) retireNote(ctx context.Context, rule decayRule, row decayRow) (nam
          RETURNING d.namespace, d.slug, LENGTH(d.content) AS content_length`,
 		args...).Scan(&namespace, &slug, &length)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// Nothing was written; the deferred Rollback ends the transaction.
-		err = tx.QueryRow(ctx,
-			`SELECT namespace, slug FROM documents WHERE id = $1 AND deleted_at IS NULL`,
-			row.id).Scan(&namespace, &slug)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return row.namespace, row.slug, gone, nil
-		}
-		if err != nil {
-			return "", "", 0, err
-		}
+		// The key the lock read, which the lock still holds.
 		return namespace, slug, rescued, nil
 	}
 	if err != nil {
