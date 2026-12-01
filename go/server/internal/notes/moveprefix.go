@@ -76,7 +76,8 @@ type queryer interface {
 // prefix (WouldMove counts them all, before conflicts skip or overwrite
 // any) and which destination slugs already hold a live note. A destination
 // that is not a valid slug fails the preview with the same 400 as the move,
-// and a raw chunk that would land on a live note with the move's 409.
+// and a raw chunk that would land on a live note, or a raw chunk or a note
+// that would land on a raw file that does not move, with the move's 409.
 // Nothing changes.
 func (s *Service) PreviewMovePrefix(ctx context.Context, in MovePrefixInput) (PrefixPreview, error) {
 	if err := s.checkPrefixMove(ctx, in); err != nil {
@@ -111,7 +112,8 @@ func (s *Service) PreviewMovePrefix(ctx context.Context, in MovePrefixInput) (Pr
 	}
 	// The preview does not know which notes the caller will overwrite, so
 	// it checks the raw chunks against every note any overwrite list could
-	// leave. A slug counts as free only when its note moves with no
+	// leave, and every note any overwrite list could land on a raw file
+	// that does not move. A slug counts as free only when its note moves with no
 	// overwrite list: with any list that note still moves, or is
 	// overwritten by a source that lands on its slug, which the landing
 	// slugs below cover. And a note can land at the new slug
@@ -127,16 +129,22 @@ func (s *Service) PreviewMovePrefix(ctx context.Context, in MovePrefixInput) (Pr
 			held[c.sourceID] = true
 		}
 	}
-	gone, landing := []int{}, []string{}
+	gone := []int{}
+	landing := prefixSources{ids: []int{}, oldSlugs: []string{}, newSlugs: []string{}}
 	for i, id := range src.ids {
 		if moving[id] {
 			gone = append(gone, id)
 		}
 		if !held[id] {
-			landing = append(landing, src.newSlugs[i])
+			landing.ids = append(landing.ids, id)
+			landing.oldSlugs = append(landing.oldSlugs, src.oldSlugs[i])
+			landing.newSlugs = append(landing.newSlugs, src.newSlugs[i])
 		}
 	}
-	if err := checkRawCollisions(ctx, tx, in, raw, gone, landing); err != nil {
+	if err := checkRawCollisions(ctx, tx, in, raw, gone, landing.newSlugs); err != nil {
+		return PrefixPreview{}, err
+	}
+	if err := checkLandingOnStationaryRaw(ctx, tx, in, raw, landing); err != nil {
 		return PrefixPreview{}, err
 	}
 	return PrefixPreview{WouldMove: len(src.ids), Conflicts: conflicts}, nil
@@ -149,7 +157,8 @@ func (s *Service) PreviewMovePrefix(ctx context.Context, in MovePrefixInput) (Pr
 // note is soft-deleted first when it is in OverwriteSlugs; otherwise the
 // source note that collides with it stays where it is. A destination that
 // is not a valid slug refuses the whole move with a 400, and a raw chunk
-// that would land on a live note refuses it with a 409, before any write.
+// that would land on a live note, or a raw chunk or a note that would land
+// on a raw file that does not move, refuses it with a 409, before any write.
 func (s *Service) MovePrefix(ctx context.Context, in MovePrefixInput) (PrefixMoved, error) {
 	if err := s.checkPrefixMove(ctx, in); err != nil {
 		return PrefixMoved{}, err
@@ -236,9 +245,13 @@ func (s *Service) MovePrefix(ctx context.Context, in MovePrefixInput) (PrefixMov
 	}
 	moving, overwrites, skipped := planPrefixMove(src.ids, conflicts, locked)
 	// With the real plan, refuse the whole move when a raw chunk would land
-	// on a live note, before any write.
+	// on a live note, or a raw chunk or a note on a raw file that does not
+	// move, before any write.
 	gone, landing := notesAfterMove(src, moving, overwrites)
-	if err := checkRawCollisions(ctx, tx, in, raw, gone, landing); err != nil {
+	if err := checkRawCollisions(ctx, tx, in, raw, gone, landing.newSlugs); err != nil {
+		return PrefixMoved{}, err
+	}
+	if err := checkLandingOnStationaryRaw(ctx, tx, in, raw, landing); err != nil {
 		return PrefixMoved{}, err
 	}
 	overwriteIDs := make([]int, len(overwrites))
@@ -518,15 +531,18 @@ func checkPrefixDestinations(in MovePrefixInput, src prefixSources, raw rawChunk
 	return check(raw.oldFiles, raw.newFiles)
 }
 
-// notesAfterMove is the move's plan as checkRawCollisions takes it: gone
-// is the sources that move and the notes overwritten, landing the new
-// slugs of the sources that move.
-func notesAfterMove(src prefixSources, moving map[int]bool, overwrites []PrefixConflict) (gone []int, landing []string) {
-	gone, landing = []int{}, []string{}
+// notesAfterMove is the move's plan as checkRawCollisions and
+// checkLandingOnStationaryRaw take it: gone is the sources that move and
+// the notes overwritten, landing the sources that move.
+func notesAfterMove(src prefixSources, moving map[int]bool, overwrites []PrefixConflict) (gone []int, landing prefixSources) {
+	gone = []int{}
+	landing = prefixSources{ids: []int{}, oldSlugs: []string{}, newSlugs: []string{}}
 	for i, id := range src.ids {
 		if moving[id] {
 			gone = append(gone, id)
-			landing = append(landing, src.newSlugs[i])
+			landing.ids = append(landing.ids, id)
+			landing.oldSlugs = append(landing.oldSlugs, src.oldSlugs[i])
+			landing.newSlugs = append(landing.newSlugs, src.newSlugs[i])
 		}
 	}
 	for _, c := range overwrites {
@@ -608,6 +624,73 @@ func checkRawCollisions(ctx context.Context, q queryer, in MovePrefixInput, raw 
 			`Cannot move prefix "`+in.OldPrefix+`" to "`+in.NewPrefix+`": the raw chunk files "`+m.OldA+`" and "`+m.OldB+`" would move to "`+m.NewA+`" and "`+m.NewB+`", one file name without case.`)
 	}
 	return nil
+}
+
+// checkLandingOnStationaryRaw refuses the whole move with a 409 when a note
+// in landing or a moving raw chunk file would land on the LOWER key of a raw
+// file that does not move. Such a raw file is a chunk file in the namespace
+// with no live note at its key that is not among raw's files (matched by
+// exact name, as the chunk update moves them). A raw file landing on it
+// would merge the two files into one, and a note landing on it would take
+// its chunks as the note's own, because chunks belong to a note by
+// LOWER(source_file) = LOWER(slug).
+//
+// Whether a key has a live note is read as it is before the move, and that
+// holds after it too: the move takes every chunk at a key that it moves a
+// note away from, and deletes every chunk at a key that it overwrites, so
+// the move makes no other chunk file raw.
+//
+// Postgres does the lowering, so the check follows the same collation as
+// the chunk-to-note match. The first collision named is a note's before a
+// raw file's, then the lowest moving name in byte order (COLLATE "C").
+func checkLandingOnStationaryRaw(ctx context.Context, q queryer, in MovePrefixInput, raw rawChunkMoves, landing prefixSources) error {
+	if len(landing.ids) == 0 && len(raw.oldFiles) == 0 {
+		return nil
+	}
+	// kind 0 is a note, 1 a raw file. The memory_chunks join scans the
+	// namespace (there is no index on LOWER(source_file)), the same as the
+	// raw read.
+	rows, err := q.Query(ctx, `
+        SELECT m.kind, m.old_name, m.new_name, c.source_file
+        FROM (
+            SELECT 0 AS kind, s.old_slug AS old_name, s.new_slug AS new_name
+            FROM unnest($2::text[], $3::text[]) AS s(old_slug, new_slug)
+            UNION ALL
+            SELECT 1, r.old_file, r.new_file
+            FROM unnest($4::text[], $5::text[]) AS r(old_file, new_file)
+        ) m
+        JOIN memory_chunks c
+          ON c.namespace = $1 AND LOWER(c.source_file) = LOWER(m.new_name)
+        WHERE c.source_file <> ALL($4::text[])
+          AND NOT EXISTS (
+              SELECT 1 FROM documents d
+              WHERE d.namespace = c.namespace
+                AND LOWER(d.slug) = LOWER(c.source_file)
+                AND d.deleted_at IS NULL
+          )
+        ORDER BY m.kind, m.old_name COLLATE "C", c.source_file COLLATE "C"
+        LIMIT 1
+    `, in.Namespace, landing.oldSlugs, landing.newSlugs, raw.oldFiles, raw.newFiles)
+	if err != nil {
+		return err
+	}
+	found, err := pgx.CollectRows(rows, pgx.RowToStructByPos[struct {
+		Kind          int
+		Old, New, Raw string
+	}])
+	if err != nil {
+		return err
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	f := found[0]
+	what := "the note"
+	if f.Kind == 1 {
+		what = "the raw chunk file"
+	}
+	return apierr.New(http.StatusConflict,
+		`Cannot move prefix "`+in.OldPrefix+`" to "`+in.NewPrefix+`": `+what+` "`+f.Old+`" would move to "`+f.New+`", onto the raw chunk file "`+f.Raw+`", which does not move.`)
 }
 
 // readRawChunkMoves reads the raw chunk files under in.OldPrefix (chunks

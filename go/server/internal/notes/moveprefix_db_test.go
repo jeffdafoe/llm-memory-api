@@ -280,6 +280,140 @@ func TestMovePrefixRefusesARawChunkOntoALiveNote(t *testing.T) {
 	})
 }
 
+// A raw chunk file that does not move (no live note at its key, not under
+// the moved prefix) must not get a moved file or note on its key. A raw file
+// moved onto it would merge the two files, and a later ingest of the key
+// would delete both. A note moved onto it would take its chunks as the
+// note's own, because chunks belong to a note by LOWER key. The preview and
+// the move refuse the whole request with a 409, and nothing changes.
+func TestMovePrefixRefusesALandingOnARawFileThatStays(t *testing.T) {
+	for _, c := range []struct {
+		name, seed, message string
+		want                map[string][]string
+	}{
+		{"raw onto raw", `
+            INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'a/x', 'moving'), ('ns', 'b/x', 'staying');
+        `, `Cannot move prefix "a/" to "b/": the raw chunk file "a/x" would move to "b/x", onto the raw chunk file "b/x", which does not move.`,
+			map[string][]string{"a/x": {"moving"}, "b/x": {"staying"}}},
+		{"note onto raw", `
+            INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'a/x', 'note');
+            INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'a/x', 'note'), ('ns', 'B/X', 'staying');
+        `, `Cannot move prefix "a/" to "b/": the note "a/x" would move to "b/x", onto the raw chunk file "B/X", which does not move.`,
+			map[string][]string{"a/x": {"note"}, "B/X": {"staying"}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pool := testutil.ScratchDB(t, slugCaseSchema)
+			s := newDeletedCopiesService(pool)
+			ctx := context.Background()
+			if _, err := pool.Exec(ctx, c.seed); err != nil {
+				t.Fatal(err)
+			}
+			wantLive := liveSlugs(t, pool, "ns")
+			in := MovePrefixInput{Namespace: "ns", OldPrefix: "a/", NewPrefix: "b/"}
+			_, err := s.PreviewMovePrefix(ctx, in)
+			wantRefused(t, "preview", err, c.message)
+			_, err = s.MovePrefix(ctx, in)
+			wantRefused(t, "move", err, c.message)
+			if got := chunkTextsByFile(t, pool, "ns"); !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("chunks %v, want %v", got, c.want)
+			}
+			if got := liveSlugs(t, pool, "ns"); !reflect.DeepEqual(got, wantLive) {
+				t.Fatalf("live %v, want %v", got, wantLive)
+			}
+		})
+	}
+
+	// A raw file that moves is not one that stays. A move of "a/" to the
+	// root takes the raw "a/x" to "x", and the raw "a/a/x" and the note
+	// "a/a/y" onto keys under "a/" that the move empties.
+	t.Run("raw file that moves away", func(t *testing.T) {
+		pool := testutil.ScratchDB(t, slugCaseSchema)
+		s := newDeletedCopiesService(pool)
+		ctx := context.Background()
+		if _, err := pool.Exec(ctx, `
+            INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'a/a/y', 'note');
+            INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'a/x', 'shallow'), ('ns', 'a/y', 'raw y'), ('ns', 'a/a/x', 'deep'), ('ns', 'a/a/y', 'note');
+        `); err != nil {
+			t.Fatal(err)
+		}
+		in := MovePrefixInput{Namespace: "ns", OldPrefix: "a/", NewPrefix: ""}
+		if _, err := s.PreviewMovePrefix(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.MovePrefix(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+		want := map[string][]string{"x": {"shallow"}, "y": {"raw y"}, "a/x": {"deep"}, "a/y": {"note"}}
+		if got := chunkTextsByFile(t, pool, "ns"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("chunks %v, want %v", got, want)
+		}
+	})
+}
+
+// Under the ICU collation "en-US", a raw file that does not move can share a
+// LOWER key with one that moves.
+func TestMovePrefixLandingOnARawFileThatStaysUnderICU(t *testing.T) {
+	// "aΣx" lowers to "aσx", so it is under the prefix "aσ", but "aΣ" alone
+	// lowers to "aς", so prefixCut drops it and it stays. "aσx" (the same
+	// key, another spelling) moves to "x", and "aσaσx" moves to "aσx", onto
+	// the key of "aΣx". The file that stays is told from the one that moves
+	// by its exact name.
+	t.Run("one key, one spelling stays", func(t *testing.T) {
+		pool := testutil.ScratchDBICU(t, "en-US", slugCaseSchema)
+		s := newDeletedCopiesService(pool)
+		ctx := context.Background()
+		if _, err := pool.Exec(ctx, `
+            INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'aΣx', 'stays'), ('ns', 'aσx', 'shallow'), ('ns', 'aσaσx', 'deep');
+        `); err != nil {
+			t.Fatal(err)
+		}
+		const message = `Cannot move prefix "aσ" to "": the raw chunk file "aσaσx" would move to "aσx", onto the raw chunk file "aΣx", which does not move.`
+		in := MovePrefixInput{Namespace: "ns", OldPrefix: "aσ", NewPrefix: ""}
+		_, err := s.PreviewMovePrefix(ctx, in)
+		wantRefused(t, "preview", err, message)
+		_, err = s.MovePrefix(ctx, in)
+		wantRefused(t, "move", err, message)
+		want := map[string][]string{"aΣx": {"stays"}, "aσx": {"shallow"}, "aσaσx": {"deep"}}
+		if got := chunkTextsByFile(t, pool, "ns"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("chunks %v, want %v", got, want)
+		}
+	})
+
+	// "a/Σ" and "a/ς" moved from "a/" to "b" both become the key "bς", which
+	// a raw file holds. The two notes hold each other in place (an incoming
+	// conflict), so neither lands on it, and the check must not refuse.
+	t.Run("notes held by an incoming conflict", func(t *testing.T) {
+		pool := testutil.ScratchDBICU(t, "en-US", slugCaseSchema)
+		s := newDeletedCopiesService(pool)
+		ctx := context.Background()
+		if _, err := pool.Exec(ctx, `
+            INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'a/Σ', 'capital'), ('ns', 'a/ς', 'final');
+            INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'a/Σ', 'capital'), ('ns', 'a/ς', 'final'), ('ns', 'bς', 'stays');
+        `); err != nil {
+			t.Fatal(err)
+		}
+		in := MovePrefixInput{Namespace: "ns", OldPrefix: "a/", NewPrefix: "b"}
+		preview, err := s.PreviewMovePrefix(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if preview.WouldMove != 2 || len(preview.Conflicts) != 2 {
+			t.Fatalf("preview %+v", preview)
+		}
+		moved, err := s.MovePrefix(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if moved != (PrefixMoved{Skipped: 2}) {
+			t.Fatalf("moved %+v", moved)
+		}
+		want := map[string][]string{"a/Σ": {"capital"}, "a/ς": {"final"}, "bς": {"stays"}}
+		if got := chunkTextsByFile(t, pool, "ns"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("chunks %v, want %v", got, want)
+		}
+	})
+}
+
 // Under the ICU collation "en-US", "bΣ" and "bς" both lower to "bς". A raw
 // file must not move onto a moved note with that key, and two raw files
 // must not merge into one.
