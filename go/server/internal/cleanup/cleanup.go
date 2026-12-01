@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -800,8 +801,15 @@ func (j *Job) RetireConversations(ctx context.Context) (logger.Fields, error) {
 
 // retireStage runs one retention UPDATE and deletes the chunks of the rows
 // it returns, in one transaction. With credit, the rows' sizes are credited
-// back to their namespaces, one usage update per namespace in first-seen
+// back to their namespaces, one usage update per namespace, in namespace
 // order.
+//
+// The order is the one a note Move to another namespace uses for its two
+// usage rows (notes.moveUsage), and the usage rows come last here as there
+// (notes.moveFolderLockClass has the order). In the order the UPDATE
+// returned its rows, a Move a → b could hold a's row and wait for b's while
+// this stage held b's and waited for a's, and Postgres would end one of the
+// two with a deadlock error.
 func (j *Job) retireStage(ctx context.Context, sql string, days float64, credit bool) (int, error) {
 	tx, err := j.DB.Begin(ctx)
 	if err != nil {
@@ -859,6 +867,9 @@ func (j *Job) retireStage(ctx context.Context, sql string, days float64, credit 
 			return 0, err
 		}
 	}
+	// Go string order (bytes), as moveUsage compares, not the database
+	// collation.
+	slices.SortFunc(credits, func(a, b *usage) int { return strings.Compare(a.namespace, b.namespace) })
 	for _, u := range credits {
 		if _, err := tx.Exec(ctx, usageSQL, u.namespace, -u.count, -u.nbytes); err != nil {
 			return 0, err
