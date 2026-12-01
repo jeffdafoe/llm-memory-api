@@ -32,7 +32,7 @@ When a session starts from a continuation summary, treat operational details in 
 
 ## Architecture
 
-- **API server**: `go/server/` — Go. Entry point `cmd/memory-api` (also the `staleness-check` and `create-user` subcommands); the HTTP handler chain is in `internal/server`, and each area has its own package under `internal/` (notes, mail, chat, discussion, admin, ...)
+- **API server**: `go/server/` — Go. Entry point `cmd/memory-api` (also the `staleness-check`, `create-user` and `recount-usage` subcommands); the HTTP handler chain is in `internal/server`, and each area has its own package under `internal/` (notes, mail, chat, discussion, admin, ...)
 - **MCP endpoint**: `go/server/internal/mcp` — Streamable HTTP MCP endpoint, all agents connect here
 - **Auth**: HMAC OAuth tokens (primary), session tokens and API keys. No JWTs. See `go/server/internal/auth`.
 - **Admin UI**: `node/api/public/admin/` — Vue 3 composables; Vite compiles the templates at build time (`node/api/vite.config.js`), and CI publishes the build. nginx serves it. Globals in `core.js`, features in separate modules.

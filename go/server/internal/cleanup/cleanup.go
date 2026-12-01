@@ -378,7 +378,7 @@ func (j *Job) retireNote(ctx context.Context, rule decayRule, row decayRow) (nam
 	err = tx.QueryRow(ctx,
 		`UPDATE documents d SET deleted_at = NOW()
          WHERE d.id = $`+strconv.Itoa(len(args))+` AND d.deleted_at IS NULL AND (`+rule.where+`)
-         RETURNING d.namespace, d.slug, LENGTH(d.content) AS content_length`,
+         RETURNING d.namespace, d.slug, octet_length(d.content) AS content_length`,
 		args...).Scan(&namespace, &slug, &length)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// The key the lock read, which the lock still holds.
@@ -771,7 +771,7 @@ func (j *Job) RetireConversations(ctx context.Context) (logger.Fields, error) {
                         THEN (metadata->>'session_date')::date END,
                    created_at::date
                ) < (NOW() - INTERVAL '1 day' * $1)::date
-         RETURNING namespace, slug, LENGTH(content) AS content_length`, windows.SoftAfterDays, true)
+         RETURNING namespace, slug, octet_length(content) AS content_length`, windows.SoftAfterDays, true)
 	if err != nil {
 		return nil, err
 	}

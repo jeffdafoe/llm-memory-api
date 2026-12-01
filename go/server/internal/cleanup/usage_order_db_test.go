@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/notes"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
@@ -175,9 +176,11 @@ func waitDone(t *testing.T, done <-chan struct{}, what string) {
 // them with "deadlock detected". In namespace order the move commits and
 // then retention does.
 func TestRetentionAndAMoveTakeTheUsageRowsInOneOrder(t *testing.T) {
-	// Move reads the target namespace's actor (LLM-1083).
+	// Move reads the target namespace's actor (LLM-1083) and its storage
+	// quota (LLM-1084).
 	pool := testutil.ScratchDB(t, retireSchema+`;
-CREATE TABLE actors (id integer PRIMARY KEY, name text UNIQUE NOT NULL)`)
+CREATE TABLE actors (id integer PRIMARY KEY, name text UNIQUE NOT NULL);
+CREATE TABLE agent_configuration (actor_id integer, storage_quota bigint)`)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	exec(t, pool, `
@@ -208,7 +211,7 @@ CREATE TABLE actors (id integer PRIMARY KEY, name text UNIQUE NOT NULL)`)
 		}
 	}()
 
-	mover := &notes.Service{DB: &pauseUsageDB{DB: pool, pause: func(tx pgx.Tx, namespace string) {
+	mover := &notes.Service{Config: config.NewStore(), DB: &pauseUsageDB{DB: pool, pause: func(tx pgx.Tx, namespace string) {
 		if namespace != "b" {
 			return
 		}

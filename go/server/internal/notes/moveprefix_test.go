@@ -100,7 +100,8 @@ func TestMovePrefixMovesEverythingInOneTransaction(t *testing.T) {
 
 // The notes named for overwrite are locked after the sources, and a
 // conflict is an overwrite only at a locked note. The overwritten note is
-// soft-deleted by id.
+// soft-deleted by id, and credited to the usage counters after the move's
+// other statements.
 func TestMovePrefixOverwritesListedConflictsAndSkipsTheRest(t *testing.T) {
 	mock := testutil.NewMock(t)
 	mock.MatchExpectationsInOrder(true)
@@ -117,11 +118,14 @@ func TestMovePrefixOverwritesListedConflictsAndSkipsTheRest(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "title", "source_id"}).AddRow(10, "b/keep", &keepTitle, 1).AddRow(20, "b/over", &overTitle, 2))
 	expectNoIncoming(mock, []int{1, 2, 3}, []string{"b/keep", "b/over", "b/z"})
 	expectNoStationaryRaw(mock, "ns", []string{"a/over", "a/z"}, []string{"b/over", "b/z"}, []string{}, []string{})
-	mock.ExpectExec(`UPDATE documents SET deleted_at = NOW\(\)\s+WHERE id = ANY\(\$1\)`).WithArgs([]int{20}).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+	mock.ExpectQuery(`UPDATE documents SET deleted_at = NOW\(\)\s+WHERE id = ANY\(\$1\) AND deleted_at IS NULL\s+RETURNING octet_length\(content\)`).WithArgs([]int{20}).
+		WillReturnRows(pgxmock.NewRows([]string{"octet_length"}).AddRow(6))
 	mock.ExpectExec(`DELETE FROM memory_chunks`).WithArgs("ns", []string{"b/over"}).WillReturnResult(pgxmock.NewResult("DELETE", 1))
 	mock.ExpectExec(`SET source_file = x.dest`).WithArgs("ns", []string{"a/over", "a/z"}, []string{"b/over", "b/z"}, []string{}, []string{}).WillReturnResult(pgxmock.NewResult("UPDATE", 2))
 	mock.ExpectExec(`SET slug = m.new_slug, updated_at`).WithArgs([]int{2, 3}, []string{"b/over", "b/z"}).WillReturnResult(pgxmock.NewResult("UPDATE", 2))
 	mock.ExpectExec(`UPDATE note_synchronization src`).WithArgs("ns", []string{"a/over", "a/z"}, []string{"b/over", "b/z"}).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+	// The overwritten note leaves the counters, last (LLM-1084).
+	mock.ExpectExec(`INSERT INTO namespace_usage`).WithArgs("ns", -1, -6).WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	mock.ExpectCommit()
 
 	s := &Service{DB: mock}

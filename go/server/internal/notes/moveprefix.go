@@ -80,9 +80,12 @@ import (
 //  6. namespace_usage rows, last. Every usage write happens inside the
 //     transaction that changes the documents, after its document and chunk
 //     writes, as the last row lock: Save, Delete, Restore and Edit
-//     (addUsage), a Move to another namespace (moveUsage), the decay retire
+//     (addUsage, chargeUsage), a Move to another namespace (moveUsage), a
+//     folder move that overwrites notes (MovePrefix), the decay retire
 //     (cleanup.Job.retireNote) and conversation retention
-//     (cleanup.Job.retireStage). A write with two or more usage rows takes
+//     (cleanup.Job.retireStage). The usage recount (RecountUsage) takes the
+//     folder-move lock shared and then one usage row, and no documents row
+//     lock. A write with two or more usage rows takes
 //     them in namespace order (Go string order, strings.Compare): Move's two
 //     rows, and retention's one row per namespace it retired notes in. The
 //     other usage writes take one row. After its first usage row a write
@@ -395,12 +398,30 @@ func (s *Service) MovePrefix(ctx context.Context, in MovePrefixInput) (PrefixMov
 
 	// The overwritten notes are soft-deleted by id, with their chunks (which
 	// match a note's slug without case). The slugs are the ones read under
-	// the lock.
+	// the lock. Each one leaves the namespace's usage counters as a delete
+	// does: the rows this UPDATE returns (live ones only, sized under its
+	// row lock) are credited after every other statement of the move.
+	creditCount, creditBytes := 0, 0
 	if len(overwriteIDs) > 0 {
-		if _, err := tx.Exec(ctx, `
+		rows, err := tx.Query(ctx, `
                 UPDATE documents SET deleted_at = NOW()
-                WHERE id = ANY($1)
-            `, overwriteIDs); err != nil {
+                WHERE id = ANY($1) AND deleted_at IS NULL
+                RETURNING octet_length(content)
+            `, overwriteIDs)
+		if err != nil {
+			return PrefixMoved{}, err
+		}
+		for rows.Next() {
+			var size int
+			if err := rows.Scan(&size); err != nil {
+				rows.Close()
+				return PrefixMoved{}, err
+			}
+			creditCount++
+			creditBytes += size
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
 			return PrefixMoved{}, err
 		}
 		if _, err := tx.Exec(ctx, `
@@ -488,6 +509,15 @@ func (s *Service) MovePrefix(ctx context.Context, in MovePrefixInput) (PrefixMov
               )
         `, in.Namespace, oldSlugs, newSlugs); err != nil {
 		return PrefixMoved{}, err
+	}
+
+	// The overwritten notes' credit, as the last row lock (the order in
+	// moveFolderLockClass). The renames change no size and stay in the
+	// namespace, so they move no usage.
+	if creditCount > 0 {
+		if err := addUsage(ctx, tx, in.Namespace, -creditCount, -creditBytes); err != nil {
+			return PrefixMoved{}, err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {

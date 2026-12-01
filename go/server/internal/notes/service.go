@@ -2,7 +2,8 @@
 // edit and move notes (Node's services/documents.js). Every write keeps the
 // note's search chunks (memory package) and the namespace usage counters in
 // step. The usage counters change inside the transaction of the write that
-// changes the note (addUsage, moveUsage).
+// changes the note (addUsage, chargeUsage, moveUsage), in bytes, and the
+// storage quota is a hard cap checked there (chargeUsage).
 package notes
 
 import (
@@ -11,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -126,10 +128,16 @@ func (s *Service) recordFailure(code, namespace, slug string, fn func(ctx contex
 // namespace $1. Each counter stops at zero: a delta that would take it
 // below zero is lost, not kept for later. A namespace with no row gets one
 // with the deltas, each at least zero, so a credit to a namespace whose row
-// is missing gives a row at zero, not a negative one; DO UPDATE adds the raw
-// deltas. The casts give the parameters the column types (integer, bigint):
-// next to the literal 0 in GREATEST, Postgres would otherwise type $3 as
-// integer, and a byte delta past 2^31 - 1 would fail.
+// is missing gives a row at zero, not a negative one; DO UPDATE adds the
+// raw deltas. The casts give the parameters the column types (integer,
+// bigint): next to the literal 0 in GREATEST, Postgres would otherwise type
+// $3 as integer, and a byte delta past 2^31 - 1 would fail.
+//
+// The bytes are octet_length(content), the stored size in bytes, in every
+// writer and in the recount (RecountUsage): the storage quota is in bytes.
+// Every writer reads the size in the statement that locks the note's row,
+// so a write that commits between a read and the write cannot make a delta
+// wrong.
 const usageSQL = `
         INSERT INTO namespace_usage (namespace, note_count, total_bytes, updated_at)
         VALUES ($1, GREATEST(0, $2::integer), GREATEST(0, $3::bigint), NOW())
@@ -140,7 +148,9 @@ const usageSQL = `
     `
 
 // addUsage adds countDelta notes and bytesDelta bytes to namespace's usage
-// counters, inside tx, the transaction that changes the note.
+// counters, inside tx, the transaction that changes the note. It checks no
+// quota: it is for the writes that do not grow the namespace (chargeUsage
+// is for the others).
 //
 // Each write of a note charges or credits its namespace in its own
 // transaction, after its document and chunk writes, as the last row lock it
@@ -166,9 +176,52 @@ func addUsage(ctx context.Context, tx pgx.Tx, namespace string, countDelta, byte
 	return err
 }
 
-// moveUsage moves note id's count and bytes from namespace from to
-// namespace to, inside tx, the transaction of a Move that changes the
-// note's namespace.
+// chargeUsage is addUsage for a write that can grow the namespace (Save,
+// Edit, Restore, and the target of a Move). When bytesDelta is positive and
+// the namespace's total after it passes the storage quota, it returns the
+// 413 and the caller's transaction rolls back, so nothing of the write
+// lands. A write that does not grow (bytesDelta 0 or less) is never
+// refused, also when the namespace is over its quota already.
+//
+// The quota is a hard cap. The total it compares is the one addUsage just
+// wrote, read back while this transaction holds the usage row's lock,
+// which every write of the namespace takes as its last row lock: two
+// writes that each fit but together do not cannot both pass, because the
+// second sees the first one's total. A check before the transaction could
+// not stop that.
+//
+// The limit itself is read before the usage row is locked, so the lock is
+// not held during that read. A write already in flight when an admin
+// changes the quota keeps the limit it read.
+func (s *Service) chargeUsage(ctx context.Context, tx pgx.Tx, namespace string, countDelta, bytesDelta int) error {
+	if bytesDelta <= 0 {
+		return addUsage(ctx, tx, namespace, countDelta, bytesDelta)
+	}
+	quota, err := s.quotaBytes(ctx, tx, namespace)
+	if err != nil {
+		return err
+	}
+	if err := addUsage(ctx, tx, namespace, countDelta, bytesDelta); err != nil {
+		return err
+	}
+	var total int64
+	if err := tx.QueryRow(ctx, "SELECT total_bytes FROM namespace_usage WHERE namespace = $1", namespace).Scan(&total); err != nil {
+		return err
+	}
+	if quota > 0 && total > quota {
+		const mb = 1024 * 1024
+		current := total - int64(bytesDelta)
+		return apierr.New(http.StatusRequestEntityTooLarge,
+			"Storage quota exceeded ("+jsutil.ToFixed(float64(current)/mb, 1)+" MB / "+jsutil.ToFixed(float64(quota)/mb, 1)+" MB limit)")
+	}
+	return nil
+}
+
+// moveUsage moves a note of size bytes from namespace from to namespace
+// to, inside tx, the transaction of a Move that changes the note's
+// namespace. The target's charge is checked against its quota
+// (chargeUsage); a refused charge fails the move, and its transaction rolls
+// back the note, its chunks and the source's credit with it.
 //
 // It runs in the move's transaction, not in the background after the
 // commit, so the target is charged when the note becomes visible there.
@@ -178,80 +231,59 @@ func addUsage(ctx context.Context, tx pgx.Tx, namespace string, countDelta, byte
 // charge after it left the target counting a note it does not hold. A
 // failure here fails the move, as a failed credit fails the decay retire.
 //
-// The size is read here, under the row lock of the move's UPDATE, so it is
-// the size of the content that moves, even when a save changed the note
-// after Move first read it.
+// The size comes from the move's UPDATE, under its row lock, so it is the
+// size of the content that moves, even when a save changed the note after
+// Move first read it.
 //
 // The two rows are updated in namespace order, so two moves in opposite
 // directions lock them in the same order and cannot deadlock on them. Move
 // takes the namespace folder-move locks before any row lock, and these
 // rows come last (notes.moveFolderLockClass has the order).
-func moveUsage(ctx context.Context, tx pgx.Tx, id int, from, to string) error {
-	var length *int
-	if err := tx.QueryRow(ctx, "SELECT LENGTH(content) FROM documents WHERE id = $1", id).Scan(&length); err != nil {
-		return err
-	}
-	size := 0
-	if length != nil {
-		size = *length
-	}
-	type delta struct {
-		namespace    string
-		count, bytes int
-	}
-	deltas := []delta{{from, -1, -size}, {to, 1, size}}
+func (s *Service) moveUsage(ctx context.Context, tx pgx.Tx, size int, from, to string) error {
 	if strings.Compare(to, from) < 0 {
-		deltas[0], deltas[1] = deltas[1], deltas[0]
-	}
-	for _, d := range deltas {
-		if err := addUsage(ctx, tx, d.namespace, d.count, d.bytes); err != nil {
+		if err := s.chargeUsage(ctx, tx, to, 1, size); err != nil {
 			return err
 		}
+		return addUsage(ctx, tx, from, -1, -size)
 	}
-	return nil
+	if err := addUsage(ctx, tx, from, -1, -size); err != nil {
+		return err
+	}
+	return s.chargeUsage(ctx, tx, to, 1, size)
 }
 
-// checkQuota returns the 413 message when adding bytes to the namespace
-// would pass its storage quota, else "". The quota is the agent's
-// agent_configuration.storage_quota when set, else default_storage_quota;
-// a missing, unparseable or non-positive quota means none.
-func (s *Service) checkQuota(ctx context.Context, namespace string, additional int) (string, error) {
-	var current int64
-	err := s.DB.QueryRow(ctx, "SELECT total_bytes FROM namespace_usage WHERE namespace = $1", namespace).Scan(&current)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return "", err
-	}
-
-	var quota float64
+// quotaBytes is the namespace's storage quota in bytes, 0 for none: the
+// agent's agent_configuration.storage_quota when set, else
+// default_storage_quota. A missing, unparseable or non-positive quota means
+// none. tx is the write's transaction.
+func (s *Service) quotaBytes(ctx context.Context, tx pgx.Tx, namespace string) (int64, error) {
 	var agentQuota *int64
-	err = s.DB.QueryRow(ctx, `SELECT agc.storage_quota
+	err := tx.QueryRow(ctx, `SELECT agc.storage_quota
          FROM agent_configuration agc
          JOIN actors ac ON ac.id = agc.actor_id
          WHERE ac.name = $1`, namespace).Scan(&agentQuota)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return "", err
+		return 0, err
 	}
 	if agentQuota != nil {
-		quota = float64(*agentQuota)
-	} else {
-		v, ok := s.Config.Lookup("default_storage_quota")
-		if !ok {
-			return "", nil
+		if *agentQuota <= 0 {
+			return 0, nil
 		}
-		n, parsed := jsutil.ParseInt(v)
-		if !parsed {
-			return "", nil
-		}
-		quota = n
+		return *agentQuota, nil
 	}
-	if quota <= 0 {
-		return "", nil
+	v, ok := s.Config.Lookup("default_storage_quota")
+	if !ok {
+		return 0, nil
 	}
-	if float64(current)+float64(additional) > quota {
-		const mb = 1024 * 1024
-		return "Storage quota exceeded (" + jsutil.ToFixed(float64(current)/mb, 1) + " MB / " + jsutil.ToFixed(quota/mb, 1) + " MB limit)", nil
+	n, parsed := jsutil.ParseInt(v)
+	if !parsed || n <= 0 {
+		return 0, nil
 	}
-	return "", nil
+	// A configured quota past the int64 range is no limit in practice.
+	if n >= math.MaxInt64 {
+		return 0, nil
+	}
+	return int64(n), nil
 }
 
 func (s *Service) maxNoteBytes() (int, error) {
@@ -312,16 +344,24 @@ type SavedNote struct {
 const savedColumns = "id, namespace, slug, title, created_by_actor_id, created_at, updated_at, metadata, extension"
 
 func scanSaved(row pgx.Row) (SavedNote, error) {
+	return scanSavedBytes(row)
+}
+
+// scanSavedBytes is scanSaved for a row of savedColumns followed by more
+// columns (a note's octet_length), which it scans into extra.
+func scanSavedBytes(row pgx.Row, extra ...any) (SavedNote, error) {
 	var n SavedNote
 	var created, updated *time.Time
 	var meta []byte
-	err := row.Scan(&n.ID, &n.Namespace, &n.Slug, &n.Title, &n.CreatedByActorID, &created, &updated, &meta, &n.Extension)
+	dest := []any{&n.ID, &n.Namespace, &n.Slug, &n.Title, &n.CreatedByActorID, &created, &updated, &meta, &n.Extension}
+	dest = append(dest, extra...)
+	err := row.Scan(dest...)
 	n.CreatedAt, n.UpdatedAt, n.Metadata = jsTime(created), jsTime(updated), meta
 	return n, err
 }
 
 // Save creates a note, or with Upsert overwrites the live one at its slug.
-// The usage counters move in its transaction (addUsage). Afterwards, in the
+// The usage counters move in its transaction (chargeUsage). Afterwards, in the
 // background: the note is indexed for search, and enrichment runs when it
 // is turned on.
 func (s *Service) Save(ctx context.Context, in SaveInput) (SavedNote, error) {
@@ -380,39 +420,20 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int, owners me
 
 	// The live note an upsert overwrites, by id: matching (namespace,
 	// LOWER(slug)) in the UPDATE would also revive a soft-deleted row at the
-	// same slug, and two live rows break the partial unique index.
-	var existingID, existingLength int
+	// same slug, and two live rows break the partial unique index. This read
+	// only chooses between update and insert; the old size is read again
+	// under the row lock below.
+	var existingID int
 	existing := false
 	if in.Upsert {
-		var length *int
 		err := s.DB.QueryRow(ctx,
-			"SELECT id, LENGTH(content) AS content_length FROM documents WHERE namespace = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NULL",
-			in.Namespace, slug).Scan(&existingID, &length)
+			"SELECT id FROM documents WHERE namespace = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NULL",
+			in.Namespace, slug).Scan(&existingID)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return SavedNote{}, err
 		}
 		if err == nil {
 			existing = true
-			if length != nil {
-				existingLength = *length
-			}
-		}
-	}
-
-	// content.length in Node: UTF-16 code units, compared with Postgres
-	// LENGTH (characters). Kept as it was.
-	contentLength := jsutil.UTF16Len(in.Content)
-	additional := contentLength
-	if existing {
-		additional = contentLength - existingLength
-	}
-	if additional > 0 {
-		msg, err := s.checkQuota(ctx, in.Namespace, additional)
-		if err != nil {
-			return SavedNote{}, err
-		}
-		if msg != "" {
-			return SavedNote{}, apierr.New(http.StatusRequestEntityTooLarge, msg)
 		}
 	}
 
@@ -453,8 +474,40 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int, owners me
 		return SavedNote{}, err
 	}
 
+	// retry starts the save again from the lookup, which then finds the note
+	// at the slug, or none (an insert). The rollback comes first: the next
+	// attempt takes the lock on its own connection, and could queue behind a
+	// folder move that waits for this one.
+	retry := func() (SavedNote, error) {
+		if attempt == maxSaveAttempts {
+			return SavedNote{}, apierr.New(http.StatusConflict,
+				`Note at slug "`+slug+`" was moved or deleted during the save; save it again.`)
+		}
+		tx.Rollback(context.WithoutCancel(ctx))
+		return s.save(ctx, in, attempt+1, owners)
+	}
+
 	var doc SavedNote
+	// newBytes and oldBytes are the stored sizes of the note after and
+	// before the write (usageSQL), read by Postgres under the row's lock.
+	var newBytes, oldBytes int
 	if existing {
+		// The lookup above ran before the lock, so the note it found may
+		// have been moved (to another namespace too) or deleted since. This
+		// locks the note only while it is still live at this slug in this
+		// namespace, the one whose lock this save holds, and reads its size
+		// under that lock: a write that changed the note after the lookup
+		// has committed, and the size is the one this save replaces.
+		err = tx.QueryRow(ctx, `
+            SELECT octet_length(content) FROM documents
+            WHERE id = $1 AND namespace = $2 AND LOWER(slug) = LOWER($3) AND deleted_at IS NULL
+            FOR UPDATE`, existingID, in.Namespace, slug).Scan(&oldBytes)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return retry()
+		}
+		if err != nil {
+			return SavedNote{}, err
+		}
 		sets := ""
 		params := []any{in.Title, in.Content, existingID, kind, in.Namespace, slug}
 		// Explicit casts: the optional parameters have no other type
@@ -467,36 +520,25 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int, owners me
 			params = append(params, *extension)
 			sets += fmt.Sprintf(", extension = $%d::varchar", len(params))
 		}
-		// The lookup above ran before the lock, so the note it found may
-		// have been moved (to another namespace too) or deleted since. The
-		// guard writes only a note that is still live at this slug in this
-		// namespace, the one whose lock this save holds.
-		doc, err = scanSaved(tx.QueryRow(ctx, `
+		// The same guard as the lock above; the row is locked, so the
+		// UPDATE finds it.
+		doc, err = scanSavedBytes(tx.QueryRow(ctx, `
             UPDATE documents
             SET title = $1, content = $2, deleted_at = NULL, updated_at = NOW(), kind = $4`+sets+`
             WHERE id = $3 AND namespace = $5 AND LOWER(slug) = LOWER($6) AND deleted_at IS NULL
-            RETURNING `+savedColumns, params...))
+            RETURNING `+savedColumns+`, octet_length(content)`, params...), &newBytes)
 		if errors.Is(err, pgx.ErrNoRows) {
-			if attempt == maxSaveAttempts {
-				return SavedNote{}, apierr.New(http.StatusConflict,
-					`Note at slug "`+slug+`" was moved or deleted during the save; save it again.`)
-			}
-			// Start again from the lookup, which now finds the note at the
-			// slug, or none (an insert). The rollback comes first: the
-			// next attempt takes the lock on its own connection, and could
-			// queue behind a folder move that waits for this one.
-			tx.Rollback(context.WithoutCancel(ctx))
-			return s.save(ctx, in, attempt+1, owners)
+			return retry()
 		}
 		if err != nil {
 			return SavedNote{}, err
 		}
 	} else {
-		doc, err = scanSaved(tx.QueryRow(ctx, `
+		doc, err = scanSavedBytes(tx.QueryRow(ctx, `
                 INSERT INTO documents (namespace, slug, title, content, created_by_actor_id, kind, metadata, extension)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                RETURNING `+savedColumns,
-			in.Namespace, slug, in.Title, in.Content, createdByID, kind, metadata, extension))
+                RETURNING `+savedColumns+`, octet_length(content)`,
+			in.Namespace, slug, in.Title, in.Content, createdByID, kind, metadata, extension), &newBytes)
 		if err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -510,11 +552,11 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int, owners me
 			return SavedNote{}, err
 		}
 	}
-	countDelta, bytesDelta := 1, contentLength
+	countDelta := 1
 	if existing {
-		countDelta, bytesDelta = 0, contentLength-existingLength
+		countDelta = 0
 	}
-	if err := addUsage(ctx, tx, in.Namespace, countDelta, bytesDelta); err != nil {
+	if err := s.chargeUsage(ctx, tx, in.Namespace, countDelta, newBytes-oldBytes); err != nil {
 		return SavedNote{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -805,7 +847,7 @@ func (s *Service) Delete(ctx context.Context, namespace, slug string, expectedUp
         UPDATE documents
         SET deleted_at = NOW()
         WHERE namespace = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NULL`+versionClause+`
-        RETURNING id, LENGTH(content) AS content_length
+        RETURNING id, octet_length(content) AS content_length
     `, params...).Scan(&id, &length)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if expectedUpdatedAt != nil {
@@ -848,18 +890,23 @@ type Restored struct {
 	Title     *string `json:"title"`
 }
 
+// purgedError is Restore's 410 for a retention tombstone.
+func purgedError(slug, purgedAt string) error {
+	return apierr.New(http.StatusGone,
+		"Note content was purged by retention on "+purgedAt+" and cannot be restored: "+slug)
+}
+
 // Restore clears deleted_at on a soft-deleted note. Its chunks were removed
 // at delete; a later save re-indexes it. A retention tombstone (content
 // purged, metadata.purged_at set) is 410: restoring it would bring back an
 // empty note.
 func (s *Service) Restore(ctx context.Context, namespace, slug string) (Restored, error) {
 	var id int
-	var length *int
 	var purgedAt *string
 	err := s.DB.QueryRow(ctx,
-		`SELECT id, LENGTH(content) AS content_length, metadata->>'purged_at' AS purged_at
+		`SELECT id, metadata->>'purged_at' AS purged_at
          FROM documents WHERE namespace = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NOT NULL`,
-		namespace, slug).Scan(&id, &length, &purgedAt)
+		namespace, slug).Scan(&id, &purgedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Restored{}, apierr.New(http.StatusNotFound, "No deleted note found: "+slug)
 	}
@@ -867,20 +914,7 @@ func (s *Service) Restore(ctx context.Context, namespace, slug string) (Restored
 		return Restored{}, err
 	}
 	if purgedAt != nil && *purgedAt != "" {
-		return Restored{}, apierr.New(http.StatusGone,
-			"Note content was purged by retention on "+*purgedAt+" and cannot be restored: "+slug)
-	}
-
-	bytes := 0
-	if length != nil {
-		bytes = *length
-	}
-	msg, err := s.checkQuota(ctx, namespace, bytes)
-	if err != nil {
-		return Restored{}, err
-	}
-	if msg != "" {
-		return Restored{}, apierr.New(http.StatusRequestEntityTooLarge, msg)
+		return Restored{}, purgedError(slug, *purgedAt)
 	}
 
 	// A restore makes a note live at its slug, as a save does, so it holds
@@ -894,16 +928,36 @@ func (s *Service) Restore(ctx context.Context, namespace, slug string) (Restored
 		return Restored{}, err
 	}
 	var r Restored
+	var bytes int
 	// The read above ran before the lock. The guard restores the row only
-	// if it is still a deleted note at this slug in this namespace; a
-	// concurrent restore that won makes this one a 404.
+	// if it is still a deleted note at this slug in this namespace, and its
+	// content was not purged since (the same test as above: an empty
+	// purged_at is no purge). The retention purge empties the content of a
+	// deleted note; without the purge test a purge between the read and
+	// this UPDATE would bring back an empty note. The size is the restored
+	// content's, read under this UPDATE's row lock.
 	err = tx.QueryRow(ctx, `
         UPDATE documents d
         SET deleted_at = NULL
         WHERE d.id = $1 AND d.namespace = $2 AND LOWER(d.slug) = LOWER($3) AND d.deleted_at IS NOT NULL
-        RETURNING d.id, d.namespace, d.slug, d.title
-    `, id, namespace, slug).Scan(&r.ID, &r.Namespace, &r.Slug, &r.Title)
+          AND COALESCE(d.metadata->>'purged_at', '') = ''
+        RETURNING d.id, d.namespace, d.slug, d.title, octet_length(d.content)
+    `, id, namespace, slug).Scan(&r.ID, &r.Namespace, &r.Slug, &r.Title, &bytes)
 	if errors.Is(err, pgx.ErrNoRows) {
+		// The note the read found changed before the lock. A purge of it
+		// is a 410 as above; anything else (a concurrent restore that won,
+		// a move, a hard delete) is the 404 a restore gave before.
+		var purged *string
+		err := tx.QueryRow(ctx, `
+            SELECT metadata->>'purged_at' FROM documents
+            WHERE id = $1 AND namespace = $2 AND LOWER(slug) = LOWER($3) AND deleted_at IS NOT NULL`,
+			id, namespace, slug).Scan(&purged)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return Restored{}, err
+		}
+		if err == nil && purged != nil && *purged != "" {
+			return Restored{}, purgedError(slug, *purged)
+		}
 		return Restored{}, apierr.New(http.StatusNotFound, "No deleted note found: "+slug)
 	}
 	if err != nil {
@@ -916,7 +970,7 @@ func (s *Service) Restore(ctx context.Context, namespace, slug string) (Restored
 		}
 		return Restored{}, err
 	}
-	if err := addUsage(ctx, tx, namespace, 1, bytes); err != nil {
+	if err := s.chargeUsage(ctx, tx, namespace, 1, bytes); err != nil {
 		return Restored{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -941,8 +995,9 @@ type changedNote struct {
 // scanChanged reads the first row of an UPDATE ... RETURNING that may touch
 // several rows (the WHERE does not exclude soft-deleted rows at the slug, as
 // in Node). ok is false when it touched none. created_by is resolved by the
-// caller, at the point Node resolved it.
-func scanChanged(rows pgx.Rows) (changedNote, bool, error) {
+// caller, at the point Node resolved it. Columns after the note's seven
+// (sizes for the usage counters) are scanned into extra.
+func scanChanged(rows pgx.Rows, extra ...any) (changedNote, bool, error) {
 	var n changedNote
 	found := false
 	for rows.Next() {
@@ -950,7 +1005,9 @@ func scanChanged(rows pgx.Rows) (changedNote, bool, error) {
 			continue
 		}
 		var created, updated *time.Time
-		if err := rows.Scan(&n.ID, &n.Namespace, &n.Slug, &n.Title, &n.CreatedByActorID, &created, &updated); err != nil {
+		dest := []any{&n.ID, &n.Namespace, &n.Slug, &n.Title, &n.CreatedByActorID, &created, &updated}
+		dest = append(dest, extra...)
+		if err := rows.Scan(dest...); err != nil {
 			rows.Close()
 			return changedNote{}, false, err
 		}
@@ -1066,18 +1123,7 @@ func (s *Service) edit(ctx context.Context, in EditInput, attempt, noteID, repla
 		return Edited{}, apierr.New(http.StatusInternalServerError,
 			"Edit would exceed maximum note size ("+kb(len(updated))+"KB / "+kb(maxBytes)+"KB limit)")
 	}
-	delta := jsutil.UTF16Len(updated) - jsutil.UTF16Len(content)
-	if delta > 0 {
-		msg, err := s.checkQuota(ctx, in.Namespace, delta)
-		if err != nil {
-			return Edited{}, err
-		}
-		if msg != "" {
-			return Edited{}, apierr.New(http.StatusRequestEntityTooLarge, msg)
-		}
-	}
-
-	// The update and its usage delta are one transaction (addUsage).
+	// The update and its usage delta are one transaction (chargeUsage).
 	// Rollback after Commit is a no-op; the uncancelled context lets it run
 	// if ctx is cancelled mid-edit.
 	tx, err := s.DB.Begin(ctx)
@@ -1105,17 +1151,24 @@ func (s *Service) edit(ctx context.Context, in EditInput, attempt, noteID, repla
 	// the transaction's start, so a read that stamped the row after this
 	// transaction began holds a later time; GREATEST keeps that one and
 	// never moves the stamp back (it skips a NULL).
+	//
+	// The usage delta is the stored size after the edit minus the size of
+	// the content the edit was built from ($5). The guard makes that the
+	// size the row held: d.content = $5 under the default (deterministic)
+	// collation holds only for the same bytes.
 	rows, err := tx.Query(ctx, `
         UPDATE documents d
         SET content = $1, updated_at = NOW(), last_accessed = GREATEST(d.last_accessed, NOW())
         WHERE d.id = $4 AND d.content = $5
           AND d.namespace = $2 AND LOWER(d.slug) = LOWER($3) AND d.deleted_at IS NULL
-        RETURNING d.id, d.namespace, d.slug, d.title, d.created_by_actor_id, d.created_at, d.updated_at
+        RETURNING d.id, d.namespace, d.slug, d.title, d.created_by_actor_id, d.created_at, d.updated_at,
+                  octet_length(d.content), octet_length($5::text)
     `, updated, in.Namespace, in.Slug, doc.ID, content)
 	if err != nil {
 		return Edited{}, err
 	}
-	note, found, err := scanChanged(rows)
+	var newBytes, oldBytes int
+	note, found, err := scanChanged(rows, &newBytes, &oldBytes)
 	if err != nil {
 		return Edited{}, err
 	}
@@ -1129,7 +1182,7 @@ func (s *Service) edit(ctx context.Context, in EditInput, attempt, noteID, repla
 		tx.Rollback(context.WithoutCancel(ctx))
 		return s.edit(ctx, in, attempt+1, doc.ID, replaced)
 	}
-	if err := addUsage(ctx, tx, in.Namespace, 0, delta); err != nil {
+	if err := s.chargeUsage(ctx, tx, in.Namespace, 0, newBytes-oldBytes); err != nil {
 		return Edited{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -1237,12 +1290,13 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
         UPDATE documents
         SET slug = $1, namespace = $2, updated_at = NOW(), kind = $4
         WHERE id = $3 AND deleted_at IS NULL AND namespace = $5 AND LOWER(slug) = LOWER($6)
-        RETURNING id, namespace, slug, title, created_by_actor_id, created_at, updated_at
+        RETURNING id, namespace, slug, title, created_by_actor_id, created_at, updated_at, octet_length(content)
     `, in.NewSlug, target, sourceID, SlugToKind(in.NewSlug), in.Namespace, in.Slug)
 	if err != nil {
 		return nil, err
 	}
-	note, found, err := scanChanged(rows)
+	var size int
+	note, found, err := scanChanged(rows, &size)
 	if err != nil {
 		return nil, err
 	}
@@ -1255,7 +1309,7 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 		return nil, err
 	}
 	if target != in.Namespace {
-		if err := moveUsage(ctx, tx, sourceID, in.Namespace, target); err != nil {
+		if err := s.moveUsage(ctx, tx, size, in.Namespace, target); err != nil {
 			return nil, err
 		}
 	}

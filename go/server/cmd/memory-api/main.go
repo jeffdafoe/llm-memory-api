@@ -59,6 +59,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "create-user" {
 		os.Exit(createUserCommand(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "recount-usage" {
+		os.Exit(recountUsageCommand(os.Args[2:]))
+	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "memory-api:", err)
 		os.Exit(1)
