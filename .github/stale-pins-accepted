@@ -1,0 +1,11 @@
+# Findings of .github/scripts/stale-pins.sh that someone decided to live with
+# for now (LLM-1093). One entry per line:
+#
+#   <finding ID> | <review date YYYY-MM-DD> | <reason>
+#
+# The ID is the one the report prints after each finding. Until the review
+# date, the finding is listed as accepted and does not keep the stale-pins
+# issue open. After it, the finding comes back. An entry that matches no
+# finding is reported, so remove an entry once its pin is upgraded.
+
+go-major github.com/yuin/goldmark/v2 | 2027-06-01 | v1 still gets bug and security fixes while v2 is the latest major, and upstream calls v2 early. The privacy page (go/server/internal/privacy) depends on goldmark leaving raw HTML out and dropping javascript: links, so a move to v2 needs tests for both first.
