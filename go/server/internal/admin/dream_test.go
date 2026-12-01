@@ -34,7 +34,7 @@ func newDreamRoutes(t *testing.T) (*DreamRoutes, pgxmock.PgxPoolIface) {
 	}, mock
 }
 
-const dreamAgentsByName = `SELECT a.name, agc.dream_mode FROM actors a
+const dreamAgentsByName = `SELECT a.id, a.name, agc.dream_mode FROM actors a
               JOIN agent_configuration agc ON agc.actor_id = a.id
               WHERE a.name = $1 AND agc.dream_mode IN ('sim', 'companion')`
 
@@ -66,7 +66,7 @@ func TestConsolidatePeopleRefusals(t *testing.T) {
 		grants(mock, 2, c.grants...)
 		if c.agentQuery {
 			mock.ExpectQuery(regexp.QuoteMeta(dreamAgentsByName)).WithArgs("nobody").
-				WillReturnRows(pgxmock.NewRows([]string{"name", "dream_mode"}))
+				WillReturnRows(pgxmock.NewRows([]string{"id", "name", "dream_mode"}))
 		}
 		rec := httptest.NewRecorder()
 		err := rt.consolidatePeople(rec, request(c.body))
@@ -93,7 +93,7 @@ func TestConsolidatePeopleNoPeopleAgent(t *testing.T) {
 	grants(mock, 2, "*", "*")
 	mock.ExpectQuery(regexp.QuoteMeta(`WHERE agc.dream_mode IN ('sim', 'companion')
               ORDER BY a.name`)).
-		WillReturnRows(pgxmock.NewRows([]string{"name", "dream_mode"}).AddRow("a", "companion").AddRow("b", "sim"))
+		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "dream_mode"}).AddRow(3, "a", "companion").AddRow(4, "b", "sim"))
 	for range 2 {
 		mock.ExpectQuery(regexp.QuoteMeta("WHERE ac.expertise @> jsonb_build_array($1::text)")).WithArgs(pgxmock.AnyArg()).
 			WillReturnRows(pgxmock.NewRows([]string{"id", "name", "created_by", "provider", "model", "api_key"}))

@@ -91,6 +91,12 @@ func (rt *Routes) save(w http.ResponseWriter, r *http.Request) error {
 	if err := rt.access(r, in.Namespace, permissions.Write); err != nil {
 		return err
 	}
+	// In its own namespace the caller's actor id, read when the request was
+	// authenticated, is the namespace's actor (SaveInput.NamespaceActorID).
+	// Another namespace's actor is read by the save.
+	if a := httpapi.ActorOf(r); a.ID != 0 && a.Name == in.Namespace {
+		in.NamespaceActorID = a.ID
+	}
 	doc, err := rt.Service.Save(r.Context(), in)
 	if err != nil {
 		return err

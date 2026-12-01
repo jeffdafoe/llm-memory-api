@@ -346,13 +346,16 @@ func (rt *Routes) applyWelcomeNoteTemplate(ctx context.Context, actorID int, act
 		return false, err
 	}
 	// Node passed the new actor's id where saveNote takes a creator name, so
-	// the creator is looked up by that number as a name.
+	// the creator is looked up by that number as a name. NamespaceActorID is
+	// the same id: an actor delete that commits before the save refuses it
+	// (notes.SaveInput.NamespaceActorID).
 	_, err = rt.Notes.Save(ctx, notes.SaveInput{
-		Namespace: actorName,
-		Title:     jsutil.ReplaceAll(header.Get("title", "Getting Started"), "{agent}", actorName),
-		Content:   jsutil.ReplaceAll(body, "{agent}", actorName),
-		Slug:      header.Get("slug", "instructions/getting-started"),
-		CreatedBy: strconv.Itoa(actorID),
+		Namespace:        actorName,
+		Title:            jsutil.ReplaceAll(header.Get("title", "Getting Started"), "{agent}", actorName),
+		Content:          jsutil.ReplaceAll(body, "{agent}", actorName),
+		Slug:             header.Get("slug", "instructions/getting-started"),
+		CreatedBy:        strconv.Itoa(actorID),
+		NamespaceActorID: actorID,
 	})
 	if err != nil {
 		return false, err

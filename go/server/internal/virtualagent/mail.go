@@ -363,7 +363,7 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 		}
 	})
 	db.BackgroundUnbounded(func(ctx context.Context) {
-		if err := s.LogTranscript(ctx, agent.Name, system, userMessage, response, &usage, "mail",
+		if err := s.LogTranscript(ctx, agent, system, userMessage, response, &usage, "mail",
 			TranscriptMeta{RequestingAgent: fromAgent, Model: model}); err != nil {
 			s.logVA("transcript-log-failed", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "error", Value: err.Error()}})
 		}

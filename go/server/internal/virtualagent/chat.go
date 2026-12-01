@@ -503,7 +503,7 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 	}
 	goDetached(func(bg context.Context) {
 		meta := TranscriptMeta{RequestingAgent: d.FromAgent, Model: *agent.Model}
-		if err := s.LogTranscript(bg, agent.Name, systemPrompt, loggedUserMessage, loggedResponse, &usage, "chat", meta); err != nil {
+		if err := s.LogTranscript(bg, agent, systemPrompt, loggedUserMessage, loggedResponse, &usage, "chat", meta); err != nil {
 			s.logVA("transcript-log-failed", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "error", Value: err.Error()}})
 		}
 	})

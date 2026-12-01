@@ -174,13 +174,20 @@ func (s *Server) saveNote(ctx context.Context, args *jsutil.Object, c caller) (s
 	title, _ := str(args, "title")
 	content, _ := str(args, "content")
 	slug, _ := str(args, "slug")
-	doc, err := s.Notes.Save(ctx, notes.SaveInput{
+	in := notes.SaveInput{
 		Namespace: targetNs,
 		Title:     sanitize.Content(title),
 		Content:   sanitize.Content(content),
 		Slug:      sanitize.Identifier(slug),
 		CreatedBy: c.agent,
-	})
+	}
+	// In its own namespace the caller's actor id, read when the request was
+	// authenticated, is the namespace's actor (notes.SaveInput.NamespaceActorID).
+	// Another namespace's actor is read by the save.
+	if targetNs == c.agent {
+		in.NamespaceActorID = c.actorID
+	}
+	doc, err := s.Notes.Save(ctx, in)
 	if err != nil {
 		// The service's message also offers upsert:true, which only the REST
 		// route accepts. MCP save_note is insert-only.

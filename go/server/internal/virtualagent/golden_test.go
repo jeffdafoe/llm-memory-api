@@ -1115,7 +1115,7 @@ func TestTranscriptMatchesNode(t *testing.T) {
 				}
 			}
 			user, _ := args[2].(string)
-			err := s.LogTranscript(context.Background(), args[0].(string), systemFrom(args[1]), user, args[3], usage, args[5].(string), meta)
+			err := s.LogTranscript(context.Background(), &Agent{Name: args[0].(string)}, systemFrom(args[1]), user, args[3], usage, args[5].(string), meta)
 			got := outcome{}
 			if err != nil {
 				got = errText(err)

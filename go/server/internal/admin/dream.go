@@ -100,15 +100,21 @@ func (rt *DreamRoutes) consolidatePeople(w http.ResponseWriter, r *http.Request)
 	}
 	dryRun := f.Truthy("dry_run")
 
-	type agentRow struct{ name, mode string }
+	// id is passed to each people save, so a save after an actor delete
+	// that commits during the model calls is refused
+	// (notes.SaveInput.NamespaceActorID).
+	type agentRow struct {
+		id         int
+		name, mode string
+	}
 	var agents []agentRow
-	query := `SELECT a.name, agc.dream_mode FROM actors a
+	query := `SELECT a.id, a.name, agc.dream_mode FROM actors a
               JOIN agent_configuration agc ON agc.actor_id = a.id
               WHERE agc.dream_mode IN ('sim', 'companion')
               ORDER BY a.name`
 	var args []any
 	if agentFilter != "" {
-		query = `SELECT a.name, agc.dream_mode FROM actors a
+		query = `SELECT a.id, a.name, agc.dream_mode FROM actors a
               JOIN agent_configuration agc ON agc.actor_id = a.id
               WHERE a.name = $1 AND agc.dream_mode IN ('sim', 'companion')`
 		args = []any{agentFilter}
@@ -119,7 +125,7 @@ func (rt *DreamRoutes) consolidatePeople(w http.ResponseWriter, r *http.Request)
 	}
 	for rows.Next() {
 		var a agentRow
-		if err := rows.Scan(&a.name, &a.mode); err != nil {
+		if err := rows.Scan(&a.id, &a.name, &a.mode); err != nil {
 			rows.Close()
 			return err
 		}
@@ -168,7 +174,7 @@ func (rt *DreamRoutes) consolidatePeople(w http.ResponseWriter, r *http.Request)
 			}
 			slug := strings.TrimPrefix(n.Slug, peoplePrefix)
 			display := personDisplay(n.Title, slug)
-			res, err := rt.Dream.RunPersonContextUpdate(ctx, a.name, peopleAgent, slug, display, "", today, dream.PersonOptions{DryRun: dryRun})
+			res, err := rt.Dream.RunPersonContextUpdate(ctx, a.name, peopleAgent, slug, display, "", today, dream.PersonOptions{DryRun: dryRun, NamespaceActorID: a.id})
 			if err != nil {
 				results = append(results, consolidatePersonError{a.name, display, slug, httpapi.ErrorMessage(err)})
 				continue

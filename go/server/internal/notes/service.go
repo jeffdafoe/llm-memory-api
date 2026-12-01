@@ -325,6 +325,26 @@ type SaveInput struct {
 	Extension     string
 	// Upsert overwrites the live note at the slug instead of a 409.
 	Upsert bool
+	// NamespaceActorID is the id of the actor whose namespace Namespace is,
+	// as the caller read it when it decided to write: the agent row a job
+	// loaded, the session's own actor writing its own namespace, an actor
+	// the caller just created. 0 means not given, and Save reads the
+	// namespace's actor itself, after its own checks.
+	//
+	// Why: Save refuses a write whose namespace actor changed since that
+	// read (memory.CheckNamespaceOwners, under the folder-move lock), which
+	// keeps the admin actor delete's erasure (GDPR Art. 17) from being
+	// undone. That covers only a read that came before the delete's commit.
+	// A caller that decides long before it calls Save (the dream reads the
+	// agent, then waits minutes for the model) would otherwise have Save
+	// read after the commit, see a name no actor holds, and write the note
+	// and its usage row back into the erased namespace.
+	//
+	// It must be the id of the actor that holds Namespace, not of whoever
+	// writes: Save refuses with 409 NAMESPACE_DELETED when this id does not
+	// hold Namespace under the lock. A caller that writes into another
+	// actor's namespace, or into one no actor holds, leaves it 0.
+	NamespaceActorID int
 }
 
 // SavedNote is the save response.
@@ -405,16 +425,21 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int, owners me
 			`The namespace is already implicit — use "` + slug[len(in.Namespace)+1:] + `" instead.`)
 	}
 
-	// The namespace's actor, read once, after the checks above and before
-	// anything else reads the database, and checked again under the
-	// folder-move lock (memory.CheckNamespaceOwners): a save cannot bring
-	// back a note and its usage row in a namespace the admin actor delete
-	// erased while the save ran. A retry of the upsert checks against this
-	// first read, not a new one that could come after the delete.
+	// The namespace's actor, checked again under the folder-move lock
+	// (memory.CheckNamespaceOwners): a save cannot bring back a note and its
+	// usage row in a namespace the admin actor delete erased while the save
+	// ran. It is the caller's id when given (in.NamespaceActorID says why),
+	// else read once here, after the checks above and before anything else
+	// reads the database. A retry of the upsert checks against this first
+	// value, not a new read that could come after the delete.
 	if owners == nil {
-		owners, err = memory.ReadNamespaceOwners(ctx, s.DB, in.Namespace)
-		if err != nil {
-			return SavedNote{}, err
+		if in.NamespaceActorID != 0 {
+			owners = memory.NamespaceOwners{in.Namespace: in.NamespaceActorID}
+		} else {
+			owners, err = memory.ReadNamespaceOwners(ctx, s.DB, in.Namespace)
+			if err != nil {
+				return SavedNote{}, err
+			}
 		}
 	}
 

@@ -236,8 +236,12 @@ func (s *Service) Distill(ctx context.Context, in DistillInput) (logger.Fields, 
 	}
 	content := "Day: " + day + " — " + actorName + "\n\n" + strings.Join(text, "\n") + "\n"
 
+	// actorID is the agent as read at the top, before the events were
+	// narrated: an actor delete that commits meanwhile refuses the save
+	// (notes.SaveInput.NamespaceActorID).
 	if _, err := s.Notes.Save(ctx, notes.SaveInput{
 		Namespace: in.Agent, Title: title, Content: content, Slug: slug, CreatedBy: in.Agent, Upsert: true,
+		NamespaceActorID: actorID,
 	}); err != nil {
 		return nil, err
 	}

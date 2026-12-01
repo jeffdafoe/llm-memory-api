@@ -793,7 +793,7 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 	}
 	goDetached(func(bg context.Context) {
 		meta := TranscriptMeta{DiscussionID: p.discussionID.String(), Model: model}
-		if err := s.LogTranscript(bg, agent.Name, systemPrompt, userMessage, response, &usage, "discussion", meta); err != nil {
+		if err := s.LogTranscript(bg, agent, systemPrompt, userMessage, response, &usage, "discussion", meta); err != nil {
 			s.logVA("transcript-log-failed", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "error", Value: err.Error()}})
 		}
 	})
