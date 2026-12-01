@@ -437,8 +437,8 @@ func expectSoul(mock pgxmock.PgxPoolIface, content *string) {
 		return
 	}
 	q.WillReturnRows(pgxmock.NewRows(cols).AddRow(1, "agent-a", "context/soul", (*string)(nil), *content, (*string)(nil), (*time.Time)(nil), (*time.Time)(nil), []byte(nil), (*string)(nil)))
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE documents SET last_accessed = NOW()")).
-		WithArgs("agent-a", "context/soul").
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE documents SET last_accessed = GREATEST(last_accessed, NOW()) WHERE id = $1")).
+		WithArgs(1).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 }
 
