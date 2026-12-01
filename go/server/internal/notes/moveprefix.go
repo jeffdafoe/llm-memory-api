@@ -12,10 +12,43 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 )
 
-// moveFolderLockClass is the first key of the two-key advisory lock that
-// serializes the prefix moves of one namespace (the second key is a hash of
-// the namespace). Keys follow <ticket number>001 and are never reused.
-const moveFolderLockClass = 1047001
+// moveFolderLockClass is the first key of the two-key advisory lock of a
+// namespace's folder moves (the second key is hashtext of the namespace).
+// Keys follow <ticket number>001 and are never reused. The value lives in
+// the memory package, which the ingest needs it in and which cannot import
+// this one.
+//
+// The rule. MovePrefix holds the lock exclusive, so one folder move runs at
+// a time per namespace. Every write that can make a note live at a slug, or
+// put chunks at a source file, holds it shared until it commits
+// (memory.LockNamespacesShared): Save, Restore, Move (both namespaces) and
+// the ingest (memory ingestOnce, which Ingest and IngestDocument run). A
+// folder move checks where its raw chunk files land and then moves them;
+// with the lock, no such write can land between the two. The admin actor
+// delete takes it too, for each namespace it empties: it deletes chunks
+// before documents, the reverse of a folder move, and could deadlock with
+// one. Writes that only remove notes or chunks (Delete, memory Delete and
+// Cleanup, the retention jobs, the admin reindex's delete) and writes that change no slug, liveness or chunk key
+// (Edit's update, last_accessed, metadata, the re-embed) do not take it.
+//
+// The lock order, in each transaction:
+//  1. the folder-move lock (several namespaces in the order of their keys);
+//     only rows a folder move never locks (the actor delete's actors rows)
+//     come before it;
+//  2. documents rows (UPDATE, FOR UPDATE) and, in the ingest, the agent's
+//     agent_configuration row (FOR SHARE);
+//  3. the ingest's per-file lock (memory ingestLockClass);
+//  4. memory_chunks rows.
+//
+// No transaction waits for the folder-move lock while it holds a lock a
+// folder move can wait for, and no caller holds a transaction open while
+// it calls one of these writes (Save's re-index runs after its commit), so
+// a folder move and a write cannot deadlock: whichever gets the namespace
+// lock first runs to its commit. A write that found its row before the
+// lock checks it again under the lock: the ingest re-reads the note's
+// namespace and starts again when it changed, Save's upsert and Restore
+// write only a row still at their namespace and slug.
+const moveFolderLockClass = memory.MoveFolderLockClass
 
 // PrefixConflict is a live note at a destination slug of a prefix move.
 // id is that note and sourceID the note that would move onto it; neither is
@@ -293,10 +326,10 @@ func (s *Service) MovePrefix(ctx context.Context, in MovePrefixInput) (PrefixMov
 	// statement, before any note's slug changes. A moved note's chunks
 	// (matched without case) take its exact new slug; the raw chunk files
 	// read above (matched by exact name) take the destination read with
-	// them, unless a note was saved at the file since: the raw read is an
-	// earlier statement, and note saves do not take the move lock, so the
-	// chunks are checked again here. A skipped note's chunks have their
-	// live note and stay. unnest
+	// them, unless a live note sits at the file. Saves and restores wait for
+	// the move lock, so none lands at the file during this move; the check
+	// stays as a guard. A skipped note's chunks have their live note and
+	// stay. unnest
 	// of two arrays pairs them up row by row: (old, new).
 	if _, err := tx.Exec(ctx, `
             UPDATE memory_chunks mc

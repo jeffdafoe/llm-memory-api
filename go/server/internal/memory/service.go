@@ -107,6 +107,9 @@ func (s *Service) Ingest(ctx context.Context, namespace, sourceFile, content str
 //     slug, or is prepared again there when the move changed how it is
 //     indexed (into or out of a conversations/ path, or into a context/
 //     path that is not indexed, where nothing is written).
+//   - A note that moved to another namespace during the embedding is
+//     prepared again there, so the namespace whose folder-move lock the
+//     write holds is the one it writes to.
 func (s *Service) IngestDocument(ctx context.Context, documentID int, namespace, slug, content string) (IngestResult, error) {
 	for attempt := 1; ; attempt++ {
 		res, retry, err := s.ingestOnce(ctx, namespace, slug, content, documentID)
@@ -202,8 +205,8 @@ func isSimNamespace(ctx context.Context, q rowQuerier, namespace string, lock bo
 
 // ingestOnce is one prepare-and-write, guarded by the documents row
 // documentID when that is not 0. retry reports a guarded note whose move
-// during the embedding changed its indexing policy: nothing was written,
-// and the caller prepares again.
+// during the embedding changed its indexing policy or its namespace:
+// nothing was written, and the caller prepares again.
 func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content string, documentID int) (res IngestResult, retry bool, err error) {
 	// A note saved under context/ is not indexed (except a sim NPC's
 	// impressions), so there is nothing to prepare and no row to check. A
@@ -288,8 +291,19 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 	if err != nil {
 		return IngestResult{}, false, err
 	}
-	defer tx.Rollback(ctx)
+	// The uncancelled context lets the rollback run when ctx is cancelled
+	// while this waits for a lock below.
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	// The folder-move lock, shared, before any other lock (the order is at
+	// notes.moveFolderLockClass). A folder move checks where its raw chunk
+	// files land and then moves them; chunks written between the two would
+	// be merged with the moved ones. With the lock this ingest waits for a
+	// running move, and a move waits for this ingest to commit.
+	if err := LockNamespacesShared(ctx, tx, namespace); err != nil {
+		return IngestResult{}, false, err
+	}
 	if documentID != 0 {
+		lockedNamespace := namespace
 		// FOR UPDATE holds the row until commit: a delete, move or edit of
 		// the note waits for these chunks to land, and then does its own
 		// chunk work after them. Under READ COMMITTED the row is re-read
@@ -304,6 +318,14 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 		}
 		if err != nil {
 			return IngestResult{}, false, err
+		}
+		// The note moved to another namespace after the read before the
+		// embedding. The lock above is on the old namespace, and the new
+		// one cannot be locked now, after the row lock, without breaking
+		// the lock order. Prepare again; the deferred Rollback releases
+		// both locks first.
+		if namespace != lockedNamespace {
+			return IngestResult{}, true, nil
 		}
 	}
 	// The final policy check, in the writing transaction, with the agent row

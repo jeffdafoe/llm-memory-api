@@ -9,6 +9,7 @@ import (
 	"github.com/pashagolub/pgxmock/v6"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 )
 
 func TestValidAdminPerm(t *testing.T) {
@@ -162,6 +163,13 @@ func TestDeleteForgetsTokens(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows([]string{"name"}).AddRow("agent-x"))
 	mock.ExpectQuery("WHERE a.created_by = \\$1 AND ac.virtual = true\\s+FOR UPDATE OF a").WithArgs(5).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(6, "x-va"))
+	// The folder-move lock of both namespaces, by key (memory.LockNamespacesShared).
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT DISTINCT hashtext(n) FROM unnest($1::text[]) AS n")).WithArgs([]string{"agent-x", "x-va"}).
+		WillReturnRows(pgxmock.NewRows([]string{"hashtext"}).AddRow(int32(20)).AddRow(int32(-10)))
+	for _, key := range []int32{-10, 20} {
+		mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock_shared($1, $2::int)")).WithArgs(memory.MoveFolderLockClass, key).
+			WillReturnResult(pgxmock.NewResult("SELECT", 1))
+	}
 	for _, id := range []int{5, 6} {
 		for _, sql := range actorDeleteSteps {
 			mock.ExpectExec(regexp.QuoteMeta(sql)).WithArgs(id).WillReturnResult(pgxmock.NewResult("DELETE", 0))
