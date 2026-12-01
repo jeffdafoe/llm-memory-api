@@ -238,7 +238,7 @@ jobs:
       # Dependabot's github-actions updates keep this pin current.
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         with:
-          cosign-release: 'v3.1.4'
+          cosign-release: 'v3.1.6'
 
       # The build's commit is its tag's suffix. OTHER is the previous build's
       # commit, for the substitution test.
