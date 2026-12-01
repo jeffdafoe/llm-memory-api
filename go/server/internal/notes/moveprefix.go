@@ -25,29 +25,44 @@ import (
 // the ingest (memory ingestOnce, which Ingest and IngestDocument run). A
 // folder move checks where its raw chunk files land and then moves them;
 // with the lock, no such write can land between the two. The admin actor
-// delete takes it too, for each namespace it empties: it deletes chunks
-// before documents, the reverse of a folder move, and could deadlock with
-// one. Writes that only remove notes or chunks (Delete, memory Delete and
-// Cleanup, the retention jobs, the admin reindex's delete) and writes that change no slug, liveness or chunk key
-// (Edit's update, last_accessed, metadata, the re-embed) do not take it.
+// delete holds it exclusive (memory.LockNamespacesExclusive) for each
+// namespace it empties, so it runs alone in them: it deletes chunks before
+// documents, the reverse of a folder move and of the ingest, and with the
+// lock shared it could deadlock with an ingest of a note there. Writes that
+// only remove notes or chunks (Delete, memory Delete and Cleanup, the
+// retention jobs, the admin reindex's delete) and writes that change no
+// slug, liveness or chunk key (Edit's update, last_accessed, metadata, the
+// re-embed) do not take it.
 //
 // The lock order, in each transaction:
 //  1. the folder-move lock (several namespaces in the order of their keys);
-//     only rows a folder move never locks (the actor delete's actors rows)
-//     come before it;
-//  2. documents rows (UPDATE, FOR UPDATE) and, in the ingest, the agent's
+//     nothing comes before it;
+//  2. the actor delete's actors rows (FOR UPDATE). A save waits for them
+//     while it holds the lock shared: the foreign-key check of
+//     created_by_actor_id waits for a locked actors row;
+//  3. documents rows (UPDATE, FOR UPDATE) and, in the ingest, the agent's
 //     agent_configuration row (FOR SHARE);
-//  3. the ingest's per-file lock (memory ingestLockClass);
-//  4. memory_chunks rows.
+//  4. the ingest's per-file lock (memory ingestLockClass);
+//  5. memory_chunks rows.
 //
-// No transaction waits for the folder-move lock while it holds a lock a
-// folder move can wait for, and no caller holds a transaction open while
-// it calls one of these writes (Save's re-index runs after its commit), so
-// a folder move and a write cannot deadlock: whichever gets the namespace
-// lock first runs to its commit. A write that found its row before the
-// lock checks it again under the lock: the ingest re-reads the note's
-// namespace and starts again when it changed, Save's upsert and Restore
-// write only a row still at their namespace and slug.
+// The actor delete then deletes its namespaces' chunks before their
+// documents, against 3 and 5; it can, because its exclusive lock keeps out
+// every write that takes the folder-move lock. It reads the namespaces before
+// the lock without a row lock, and starts again when the actor's virtual
+// agents changed before it locked their rows.
+//
+// No transaction takes the folder-move lock after any other lock, and no
+// caller holds a transaction open while it calls one of these writes
+// (Save's re-index runs after its commit), so an exclusive holder and a
+// write cannot deadlock over the rows of a locked namespace: whichever gets
+// the namespace lock first runs to its commit. The rule does not cover rows
+// outside the locked namespaces: the actor delete also clears
+// created_by_actor_id on documents in other namespaces, whose locks it
+// does not take, and can deadlock there with a writer that locks those
+// rows in another order (another actor delete, for one). A write that found its row before the lock checks it again
+// under the lock: the ingest re-reads the note's namespace and starts again
+// when it changed, Save's upsert and Restore write only a row still at
+// their namespace and slug.
 const moveFolderLockClass = memory.MoveFolderLockClass
 
 // PrefixConflict is a live note at a destination slug of a prefix move.
