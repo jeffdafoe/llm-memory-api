@@ -58,14 +58,21 @@ import (
 // caller holds a transaction open while it calls one of these writes
 // (Save's re-index runs after its commit), so an exclusive holder and a
 // write cannot deadlock over the rows of a locked namespace: whichever gets
-// the namespace lock first runs to its commit. The rule does not cover rows
-// outside the locked namespaces: the actor delete also clears
-// created_by_actor_id on documents in other namespaces, whose locks it
-// does not take, and can deadlock there with a writer that locks those
-// rows in another order (another actor delete, for one). A write that found its row before the lock checks it again
-// under the lock: the ingest re-reads the note's namespace and starts again
-// when it changed, Save's upsert and Restore write only a row still at
-// their namespace and slug.
+// the namespace lock first runs to its commit. A write that found its row
+// before the lock checks it again under the lock: the ingest re-reads the
+// note's namespace and starts again when it changed, Save's upsert and
+// Restore write only a row still at their namespace and slug.
+//
+// The order does not cover the actor delete's other rows. It also clears
+// created_by_actor_id on documents in namespaces whose locks it does not
+// take, and removes the actor's rows in many other tables (chat, mail,
+// discussions, permissions, logs), which other writers lock in their own
+// orders: another actor delete, a document creation or a write that names
+// the actor, a purge job over many actors. Such a pair can deadlock. The
+// delete does not order itself against them; it runs again instead
+// (admin.actorsDelete): an attempt that fails with "deadlock detected", or
+// with a foreign-key error from a row another actor added during the
+// attempt, is rolled back whole and run again, up to three attempts in all.
 const moveFolderLockClass = memory.MoveFolderLockClass
 
 // PrefixConflict is a live note at a destination slug of a prefix move.

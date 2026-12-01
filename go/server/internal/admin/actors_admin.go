@@ -3,10 +3,13 @@ package admin
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
@@ -364,6 +367,9 @@ func deleteSignupRecords(ctx context.Context, tx pgx.Tx, name string) error {
 // actorsDelete is POST /admin/actors/delete: deletes an actor, the virtual
 // agents it created, and everything that belongs to them, in one
 // transaction. Not oneself; only an actor one created, unless superadmin.
+// An attempt that deadlocks or meets a late dependent is rolled back and run
+// again (retryDeadlock and the reasons with it); after the last one the
+// answer is a 409.
 func (rt *Routes) actorsDelete(w http.ResponseWriter, r *http.Request) error {
 	f, ok := httpapi.BodyFields(r)
 	if !ok {
@@ -389,27 +395,58 @@ func (rt *Routes) actorsDelete(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	ctx := r.Context()
+	// The deadline bounds the attempts and the pauses between them, not the
+	// rollback of a failed attempt (deleteActorOnce bounds that itself). A
+	// deadline that ends an attempt or a pause takes the error path, not the
+	// 409. WithTimeout returns a child context; cancel releases its timer.
+	ctx, cancel := context.WithTimeout(r.Context(), actorDeleteDeadline)
+	defer cancel()
 	var res actorDeleted
 	for attempt := 1; ; attempt++ {
-		var found, retry bool
-		res, found, retry, err = rt.deleteActorOnce(ctx, actorID)
+		var found, changed bool
+		res, found, changed, err = rt.deleteActorOnce(ctx, actorID)
+		reason := ""
 		if err != nil {
-			return err
-		}
-		if !found {
+			reason = actorDeleteRetryReason(err)
+			if reason == "" {
+				return err
+			}
+		} else if !found {
 			httpapi.WriteError(w, http.StatusNotFound, "NOT_FOUND", "Actor not found")
 			return nil
+		} else if changed {
+			reason = retryVirtualAgentsChanged
 		}
-		if !retry {
+		if reason == "" {
 			break
 		}
-		// The bound only stops a delete that keeps losing the race with new
-		// virtual agents from looping; one retry covers a single creation.
+		fields := logger.Fields{
+			{Key: "actor_id", Value: actorID},
+			{Key: "attempt", Value: attempt},
+			{Key: "reason", Value: reason},
+		}
+		if err != nil {
+			fields = append(fields, logger.Field{Key: "error", Value: err.Error()})
+			// The table and constraint tell a late dependent from a missing
+			// step, which fails the same way on every attempt.
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) {
+				fields = append(fields,
+					logger.Field{Key: "table", Value: pgErr.TableName},
+					logger.Field{Key: "constraint", Value: pgErr.ConstraintName})
+			}
+		}
+		// The bound stops a delete that keeps losing from looping. The
+		// attempt that failed was rolled back whole, so nothing is left
+		// half done.
 		if attempt == maxActorDeleteAttempts {
-			httpapi.WriteError(w, http.StatusConflict, "CONFLICT",
-				"The actor's virtual agents changed during the delete; delete it again.")
+			rt.LogAdmin("actor_delete_gave_up", fields)
+			httpapi.WriteError(w, http.StatusConflict, "CONFLICT", actorDeleteConflictMessages[reason])
 			return nil
+		}
+		rt.LogAdmin("actor_delete_retry", fields)
+		if err := pauseBeforeRetry(ctx, actorDeleteBackoff()); err != nil {
+			return err
 		}
 	}
 	name, ids, vaNames := res.name, res.ids, res.vaNames
@@ -438,8 +475,101 @@ func (rt *Routes) actorsDelete(w http.ResponseWriter, r *http.Request) error {
 	}{"Actor deleted", deleted{name, vaNames}})
 }
 
-// maxActorDeleteAttempts bounds deleteActorOnce's retries in actorsDelete.
-const maxActorDeleteAttempts = 3
+// maxActorDeleteAttempts bounds deleteActorOnce's attempts in actorsDelete,
+// and actorDeleteDeadline the time they and the pauses between them take.
+// The rollback of a failed attempt has its own short bound
+// (actorDeleteRollbackTimeout), which can run past the deadline.
+const (
+	maxActorDeleteAttempts     = 3
+	actorDeleteDeadline        = 30 * time.Second
+	actorDeleteRollbackTimeout = 5 * time.Second
+)
+
+// The reasons an attempt of the actor delete is run again, as logged.
+//
+// The delete keeps one lock order (notes.moveFolderLockClass), but it removes
+// rows of many tables that other writers lock in their own orders: two
+// deletes of actors that wrote to each other, a save or a mail that names
+// the actor, a purge job over many actors. Such a pair can deadlock, and
+// Postgres then rolls one of them back (LLM-1078, LLM-1079). This handler
+// acts only when Postgres picks this delete: it runs it again. When Postgres
+// picks the other writer, that writer gets the error: another actor delete
+// runs again the same way, a write that names this actor would fail anyway
+// once the delete commits, and a job runs again on its next pass.
+//
+// A late dependent is a row another actor added after the delete removed
+// that table's rows, pointing at a row the delete removes later: a join to
+// one of the actor's discussions, for one. The foreign key then fails the
+// delete's later DELETE (23503); the next attempt removes the new row too.
+// Only the foreign keys in lateDependentConstraints count: any other 23503
+// means a step is missing or wrong, and fails the request as an error.
+const (
+	retryDeadlock             = "deadlock"
+	retryLateDependent        = "late_dependent"
+	retryVirtualAgentsChanged = "virtual_agents_changed"
+)
+
+// actorDeleteConflictMessages is the 409's message after the last attempt,
+// by reason.
+var actorDeleteConflictMessages = map[string]string{
+	retryDeadlock:             "The delete kept deadlocking with other writes to the actor's data; delete it again.",
+	retryLateDependent:        "Rows that point at the actor's data blocked the delete on every attempt; delete it again.",
+	retryVirtualAgentsChanged: "The actor's virtual agents changed during the delete; delete it again.",
+}
+
+// actorDeleteRetryReason is the reason to run an attempt that failed with err
+// again, or "" when err is not one to retry.
+func actorDeleteRetryReason(err error) string {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return ""
+	}
+	switch pgErr.Code {
+	case "40P01":
+		return retryDeadlock
+	case "23503":
+		if lateDependentConstraints[pgErr.ConstraintName] {
+			return retryLateDependent
+		}
+	}
+	return ""
+}
+
+// lateDependentConstraints are the foreign keys a late dependent can fail:
+// those of a child row that another actor can still add after the delete
+// removed that table's rows and before it removes the parent. Every other
+// child of the delete's rows points at an actors row the delete holds FOR
+// UPDATE, so its foreign-key check waits for the commit and then fails.
+var lateDependentConstraints = map[string]bool{
+	"discussion_ballots_vote_id_fkey":            true, // a ballot on a vote it removes
+	"discussion_votes_discussion_id_fkey":        true, // a vote in a discussion it removes
+	"discussion_participants_discussion_id_fkey": true, // a join to such a discussion
+	"chat_message_texts_discussion_id_fkey":      true, // a message in such a discussion
+	"chat_messages_message_text_id_fkey":         true, // a delivery of a text it removes
+}
+
+// actorDeleteBackoff is the pause before the next attempt: 100 to 500 ms, at
+// random, so two deletes that deadlocked with each other do not meet again
+// in step.
+func actorDeleteBackoff() time.Duration {
+	return 100*time.Millisecond + rand.N(400*time.Millisecond)
+}
+
+// pauseBeforeRetry waits d, or less when ctx ends first; it then returns
+// ctx's error.
+func pauseBeforeRetry(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 // actorDeleted is what one committed actor delete removed: the actor's
 // name, every deleted actor id (the actor first) and its virtual agents'
@@ -451,16 +581,25 @@ type actorDeleted struct {
 }
 
 // deleteActorOnce deletes the actor, its virtual agents and everything that
-// belongs to them in one transaction. found is false when the actor no
-// longer exists. retry reports that the actor's virtual agents changed
-// between the unlocked read of their namespaces and the row locks; nothing
-// was written, and the caller runs it again.
+// belongs to them in one transaction. Each call reads everything it acts on
+// again: the actor, its virtual agents and their namespaces. found is false
+// when the actor no longer exists. retry reports that the actor's virtual
+// agents changed between the unlocked read of their namespaces and the row
+// locks; nothing was written, and the caller runs it again.
 func (rt *Routes) deleteActorOnce(ctx context.Context, actorID int) (res actorDeleted, found, retry bool, err error) {
 	tx, err := rt.DB.Begin(ctx)
 	if err != nil {
 		return res, false, false, err
 	}
-	defer tx.Rollback(ctx)
+	// The rollback runs even when ctx has ended (the deadline), on a context
+	// of its own with a short bound, so a stalled rollback cannot hold the
+	// request. After a commit it is a no-op; when it fails, pgx closes the
+	// connection instead of returning it to the pool.
+	defer func() {
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), actorDeleteRollbackTimeout)
+		defer cancel()
+		tx.Rollback(rbCtx)
+	}()
 
 	// The namespaces this delete empties (each actor's namespace is its
 	// name), read without a lock: they are needed before any row lock.
