@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
 )
@@ -122,12 +123,12 @@ func seedMoveUsage(t *testing.T, pool *pgxpool.Pool) {
 // its chunk delete (the note has no chunks); the cleanup package's
 // TestDecayRetiresAMovedNoteAtItsNewKey runs the real writer after a move.
 func TestMoveChargesTheTargetBeforeARetireThere(t *testing.T) {
-	pool := testutil.ScratchDB(t, deletedCopiesSchema)
+	pool := testutil.ScratchDB(t, moveUsageSchema)
 	ctx := testContext(t)
 	seedMoveUsage(t, pool)
 	gate := newUsageGate(pool)
 	defer gate.Open()
-	s := &Service{DB: gate}
+	s := &Service{Config: config.NewStore(), DB: gate}
 
 	if _, err := s.Move(ctx, MoveInput{Namespace: "src", Slug: "notes/a", NewSlug: "notes/b", NewNamespace: "dst"}); err != nil {
 		t.Fatal(err)
@@ -157,12 +158,12 @@ func TestMoveChargesTheTargetBeforeARetireThere(t *testing.T) {
 // The same with a delete_note of the moved note. Delete's credit is in
 // its own transaction, after the move's charge, so it takes dst back to 0.
 func TestMoveChargesTheTargetBeforeADeleteThere(t *testing.T) {
-	pool := testutil.ScratchDB(t, deletedCopiesSchema)
+	pool := testutil.ScratchDB(t, moveUsageSchema)
 	ctx := testContext(t)
 	seedMoveUsage(t, pool)
 	gate := newUsageGate(pool)
 	defer gate.Open()
-	s := &Service{DB: gate}
+	s := &Service{Config: config.NewStore(), DB: gate}
 
 	if _, err := s.Move(ctx, MoveInput{Namespace: "src", Slug: "notes/a", NewSlug: "notes/b", NewNamespace: "dst"}); err != nil {
 		t.Fatal(err)
@@ -174,6 +175,11 @@ func TestMoveChargesTheTargetBeforeADeleteThere(t *testing.T) {
 	wantUsage(t, pool, "after the delete", map[string][2]int64{"src": {0, 0}, "dst": {0, 0}})
 	noLateUsage(t, gate)
 }
+
+// moveUsageSchema adds the storage quota a Move into another namespace
+// reads (chargeUsage) to the deleted-copies schema.
+const moveUsageSchema = deletedCopiesSchema + `
+CREATE TABLE agent_configuration (actor_id integer, storage_quota bigint);`
 
 // usageHookDB calls hook before each namespace_usage write made inside a
 // transaction, with the transaction, the write's number in this DB (from
@@ -254,7 +260,7 @@ func waitBlockedBy(t *testing.T, pool *pgxpool.Pool, waiter, holder int, done <-
 // for a, the first would then wait for b, and Postgres would end one of
 // them with a deadlock error.
 func TestOppositeMovesTakeTheUsageRowsInOneOrder(t *testing.T) {
-	pool := testutil.ScratchDB(t, deletedCopiesSchema)
+	pool := testutil.ScratchDB(t, moveUsageSchema)
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content) VALUES ('a', 'notes/x', 'xx'), ('b', 'notes/y', 'yyy');
@@ -283,7 +289,7 @@ func TestOppositeMovesTakeTheUsageRowsInOneOrder(t *testing.T) {
 		}
 	}()
 
-	first := &Service{DB: &usageHookDB{DB: pool, hook: func(tx pgx.Tx, _ int, namespace string) error {
+	first := &Service{Config: config.NewStore(), DB: &usageHookDB{DB: pool, hook: func(tx pgx.Tx, _ int, namespace string) error {
 		if namespace == "b" {
 			firstPID, firstPIDErr = backendPID(tx)
 			close(reached)
@@ -291,7 +297,7 @@ func TestOppositeMovesTakeTheUsageRowsInOneOrder(t *testing.T) {
 		}
 		return nil
 	}}}
-	second := &Service{DB: &usageHookDB{DB: pool, hook: func(tx pgx.Tx, n int, _ string) error {
+	second := &Service{Config: config.NewStore(), DB: &usageHookDB{DB: pool, hook: func(tx pgx.Tx, n int, _ string) error {
 		if n == 1 {
 			secondPID, secondPIDErr = backendPID(tx)
 			close(secondStarted)
@@ -365,7 +371,7 @@ func chunkKeys(ctx context.Context, q querier) ([]string, error) {
 // failure the whole move is rolled back: the note and its chunk are at the
 // source again and neither counter changed.
 func TestMoveRollsBackWhenAUsageWriteFails(t *testing.T) {
-	pool := testutil.ScratchDB(t, deletedCopiesSchema)
+	pool := testutil.ScratchDB(t, moveUsageSchema)
 	ctx := testContext(t)
 	seedMoveUsage(t, pool)
 	if _, err := pool.Exec(ctx, "INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('src', 'notes/a', 'hello')"); err != nil {
@@ -373,7 +379,7 @@ func TestMoveRollsBackWhenAUsageWriteFails(t *testing.T) {
 	}
 	failSecond := errors.New("injected usage failure")
 	var inside []string
-	s := &Service{DB: &usageHookDB{DB: pool, hook: func(tx pgx.Tx, n int, _ string) error {
+	s := &Service{Config: config.NewStore(), DB: &usageHookDB{DB: pool, hook: func(tx pgx.Tx, n int, _ string) error {
 		if n != 2 {
 			return nil
 		}

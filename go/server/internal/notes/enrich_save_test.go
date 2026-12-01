@@ -49,17 +49,20 @@ func upsertSaving(t *testing.T, meta string, enricher Enricher) (*Service, pgxmo
 	// under the folder-move lock (LLM-1083).
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT name, id FROM actors WHERE name = ANY($1::text[])")).WithArgs([]string{"agent-a"}).
 		WillReturnRows(pgxmock.NewRows([]string{"name", "id"}).AddRow("agent-a", 3))
-	mock.ExpectQuery("AS content_length FROM documents").WithArgs("agent-a", "context/x").
-		WillReturnRows(pgxmock.NewRows([]string{"id", "content_length"}).AddRow(7, func() *int { n := 4; return &n }()))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT id FROM documents WHERE namespace = $1")).WithArgs("agent-a", "context/x").
+		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(7))
 	now := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
 	mock.ExpectBegin()
 	mock.ExpectExec(regexp.QuoteMeta(namespaceLockSQL)).WithArgs(moveFolderLockClass, "agent-a").
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name FROM actors WHERE id = ANY($1::int[])")).WithArgs([]int{3}).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(3, "agent-a"))
+	// The old size, read under the row lock (LLM-1084).
+	mock.ExpectQuery("SELECT octet_length\\(content\\) FROM documents").WithArgs(7, "agent-a", "context/x").
+		WillReturnRows(pgxmock.NewRows([]string{"octet_length"}).AddRow(4))
 	mock.ExpectQuery("UPDATE documents").WithArgs("T", "body", 7, "context", "agent-a", "context/x").
-		WillReturnRows(pgxmock.NewRows([]string{"id", "namespace", "slug", "title", "created_by_actor_id", "created_at", "updated_at", "metadata", "extension"}).
-			AddRow(7, "agent-a", "context/x", "T", (*int)(nil), &now, &now, []byte(meta), (*string)(nil)))
+		WillReturnRows(pgxmock.NewRows([]string{"id", "namespace", "slug", "title", "created_by_actor_id", "created_at", "updated_at", "metadata", "extension", "octet_length"}).
+			AddRow(7, "agent-a", "context/x", "T", (*int)(nil), &now, &now, []byte(meta), (*string)(nil), 4))
 	mock.ExpectExec("INSERT INTO namespace_usage").WithArgs("agent-a", 0, 0).WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	mock.ExpectCommit()
 	store := config.NewStore()
