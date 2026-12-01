@@ -602,6 +602,11 @@ func (s *Service) Search(ctx context.Context, in SearchInput) (SearchResults, er
 // A recalled memory is reinforced: the stamp feeds the access boost and
 // resets the decay age. It never delays or fails the search; a failure is
 // recorded in system_errors so a broken stamp is visible.
+//
+// GREATEST keeps a newer stamp: NOW() is the time the statement began, and
+// when it waits for the row lock of another write that stamps the row (an
+// edit, a read, another search), that write's later time is on the row
+// when the wait ends.
 func (s *Service) stampLastAccessed(results []SearchResult) {
 	namespaces := make([]string, len(results))
 	files := make([]string, len(results))
@@ -612,7 +617,7 @@ func (s *Service) stampLastAccessed(results []SearchResult) {
 	db.Background(func(ctx context.Context) {
 		_, err := s.DB.Exec(ctx,
 			`UPDATE documents d
-         SET last_accessed = NOW()
+         SET last_accessed = GREATEST(d.last_accessed, NOW())
          FROM (SELECT unnest($1::text[]) AS ns, unnest($2::text[]) AS sf) t
          WHERE d.namespace = t.ns AND LOWER(d.slug) = LOWER(t.sf) AND d.deleted_at IS NULL`,
 			namespaces, files)
