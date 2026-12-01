@@ -10,6 +10,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 )
 
@@ -437,6 +438,17 @@ func (rt *Routes) actorsDelete(w http.ResponseWriter, r *http.Request) error {
 	}
 	ids = append(ids, vaIDs...)
 	names = append(names, vaNames...)
+
+	// The folder-move lock of each namespace below, shared, before the
+	// first row a folder move also locks (the note_synchronization rows in
+	// actorDeleteSteps, then each namespace's chunks and documents). This
+	// transaction deletes chunks before documents, and a folder move locks
+	// its notes before it moves their chunks, so without the lock the two
+	// could each hold rows the other waits for. The actors rows locked
+	// above are rows a folder move never touches.
+	if err := memory.LockNamespacesShared(ctx, tx, names...); err != nil {
+		return err
+	}
 
 	for _, id := range ids {
 		for _, sql := range actorDeleteSteps {
