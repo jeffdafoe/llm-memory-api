@@ -144,8 +144,11 @@ const maxTranscriptContext = 100000
 // agent's namespace (conversations/<local date>-<time>-<random>). Agents
 // with dream_mode none, sim or sim-shared are skipped: nothing reads their
 // transcripts, and sim payloads are tool-use JSON a dream cannot use (the
-// sim distiller writes their daily note instead).
-func (s *Service) LogTranscript(ctx context.Context, agentName string, system providers.SystemPrompt, userMessage string, response any, usage *providers.Usage, triggerType string, meta TranscriptMeta) error {
+// sim distiller writes their daily note instead). The save checks the
+// agent's id as the caller loaded it before the model call, so an actor
+// delete that commits meanwhile refuses it (notes.SaveInput.NamespaceActorID).
+func (s *Service) LogTranscript(ctx context.Context, agent *Agent, system providers.SystemPrompt, userMessage string, response any, usage *providers.Usage, triggerType string, meta TranscriptMeta) error {
+	agentName := agent.Name
 	var mode string
 	err := s.DB.QueryRow(ctx,
 		`SELECT agc.dream_mode FROM agent_configuration agc
@@ -204,7 +207,10 @@ func (s *Service) LogTranscript(ctx context.Context, agentName string, system pr
 	content := "## Metadata\n" + strings.Join(lines, "\n") + "\n\n## System Prompt\n\n" + systemText +
 		"\n\n## User Message\n\n" + userText + "\n\n## Response\n\n" + responseText
 	title := triggerType + " — " + datePart + " " + timePart
-	_, err = s.Notes.Save(ctx, notes.SaveInput{Namespace: agentName, Title: title, Content: content, Slug: slug, CreatedBy: agentName})
+	_, err = s.Notes.Save(ctx, notes.SaveInput{
+		Namespace: agentName, Title: title, Content: content, Slug: slug, CreatedBy: agentName,
+		NamespaceActorID: agent.ActorID,
+	})
 	return err
 }
 
@@ -258,7 +264,8 @@ func buildExtractionPrompt(interactionType, contextHint string) string {
 // be worth it (virtual_agent_learning_min_tokens, estimated at four
 // characters a token), the agent is asked for the facts it learned, and
 // its answer is saved as learnings/<UTC date>-<time> in its namespace. NONE,
-// an empty answer and a truncated answer save nothing.
+// an empty answer and a truncated answer save nothing. The save checks a's
+// id, as LogTranscript's does.
 func (s *Service) ExtractLearnings(ctx context.Context, a *Agent, system providers.SystemPrompt, userMessage string, response any, interactionType, contextHint string) error {
 	enabled, err := s.isLearningEnabled(a)
 	if err != nil || !enabled {
@@ -307,7 +314,10 @@ func (s *Service) ExtractLearnings(ctx context.Context, a *Agent, system provide
 	stamp := s.now().UTC().Format("20060102-150405")
 	slug := "learnings/" + stamp
 	title := "Learning " + stamp + " (" + interactionType + ")"
-	if _, err := s.Notes.Save(ctx, notes.SaveInput{Namespace: a.Name, Title: title, Content: text, Slug: slug, CreatedBy: a.Name}); err != nil {
+	if _, err := s.Notes.Save(ctx, notes.SaveInput{
+		Namespace: a.Name, Title: title, Content: text, Slug: slug, CreatedBy: a.Name,
+		NamespaceActorID: a.ActorID,
+	}); err != nil {
 		return err
 	}
 	s.logVA("learning-saved", logger.Fields{{Key: "agent", Value: a.Name}, {Key: "slug", Value: slug}, {Key: "interactionType", Value: interactionType}, {Key: "length", Value: jsutil.UTF16Len(text)}})

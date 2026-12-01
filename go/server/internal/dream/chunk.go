@@ -91,6 +91,10 @@ type PersonOptions struct {
 	Ledger    []string
 	// DryRun skips the write.
 	DryRun bool
+	// NamespaceActorID is the agent's actor id as the caller read it before
+	// the model call, passed to the note save (notes.SaveInput says why); 0
+	// lets the save read it.
+	NamespaceActorID int
 }
 
 // PersonResult is runPersonContextUpdate's answer. UpdatedFile is the
@@ -175,6 +179,7 @@ func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName, peopleAgent
 		if _, err := j.Notes.Save(ctx, notes.SaveInput{
 			Namespace: agentName, Title: "People — " + display, Content: updated,
 			Slug: peopleSlug, CreatedBy: peopleAgent, Upsert: true,
+			NamespaceActorID: opts.NamespaceActorID,
 		}); err != nil {
 			return PersonResult{}, err
 		}
@@ -384,9 +389,14 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 	title := dreamTitle(content)
 
 	// Dated by the chunk, so catching up several days gives one note each.
+	// The save checks the agent's id as runAgents read it, before the model
+	// calls, so an actor delete that commits meanwhile refuses it
+	// (notes.SaveInput.NamespaceActorID). The soul, people and learnings
+	// saves below do the same.
 	slug := slugPrefix + "dreams/" + chunkDate + "-" + slugify(title)
 	if _, err := j.Notes.Save(ctx, notes.SaveInput{
 		Namespace: agent.name, Title: title + " (" + chunkDate + ")", Content: content, Slug: slug, CreatedBy: names.dream,
+		NamespaceActorID: agent.actorID,
 	}); err != nil {
 		return nil, err
 	}
@@ -526,6 +536,7 @@ func (j *Job) soulPass(ctx context.Context, agent *agentRow, soulAgent, chunkDat
 	}
 	if _, err := j.Notes.Save(ctx, notes.SaveInput{
 		Namespace: agent.name, Title: "Soul", Content: trimmed, Slug: "context/soul", CreatedBy: soulAgent, Upsert: true,
+		NamespaceActorID: agent.actorID,
 	}); err != nil {
 		return err
 	}
@@ -544,7 +555,7 @@ func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent, filt
 		}
 		res, err := j.RunPersonContextUpdate(ctx, agent.name, peopleAgent, s.slug, s.display,
 			strings.Join(s.said, "\n"), chunkDate,
-			PersonOptions{SlugPrefix: slugPrefix, SelfLabel: selfName, Ledger: s.ledger})
+			PersonOptions{SlugPrefix: slugPrefix, SelfLabel: selfName, Ledger: s.ledger, NamespaceActorID: agent.actorID})
 		if err != nil {
 			j.log("chunk-people-error", logger.Fields{
 				{Key: "agent", Value: agent.name}, {Key: "chunkDate", Value: chunkDate},
@@ -596,6 +607,7 @@ func (j *Job) learningsPass(ctx context.Context, agent *agentRow, learningsAgent
 		if _, err := j.Notes.Save(ctx, notes.SaveInput{
 			Namespace: agent.name, Title: "Learnings — " + chunkDate, Content: trimmed,
 			Slug: slug, CreatedBy: learningsAgent, Upsert: true,
+			NamespaceActorID: agent.actorID,
 		}); err != nil {
 			return err
 		}

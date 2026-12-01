@@ -228,7 +228,7 @@ func (rt *Routes) memorySync(w http.ResponseWriter, r *http.Request) error {
 		response.Set("memory", result)
 	}
 	if conversations := member(body, "conversations"); conversations != jsutil.Undefined && conversations != nil {
-		response.Set("conversations", rt.syncConversations(ctx, agent, conversations))
+		response.Set("conversations", rt.syncConversations(ctx, httpapi.StateOf(r).ActorID, agent, conversations))
 	}
 	return writeObject(w, response)
 }
@@ -293,6 +293,10 @@ func (rt *Routes) syncMemory(ctx context.Context, actorID int, agent string, mem
 		}
 	}
 
+	// The namespace is the session's own, so each save checks the session's
+	// actor id, read when the request was authenticated: an actor delete
+	// that commits during the sync refuses the rest of its saves
+	// (notes.SaveInput.NamespaceActorID).
 	namespace := agent
 	if err := rt.Namespaces.RequireAccess(ctx, actorID, agent, namespace, permissions.Read); err != nil {
 		return nil, "", err
@@ -402,6 +406,7 @@ func (rt *Routes) syncMemory(ctx context.Context, actorID int, agent string, mem
 			doc, err := rt.Notes.Save(ctx, notes.SaveInput{
 				Namespace: namespace, Title: extractTitle(local.content, filename), Content: local.content,
 				Slug: memoryPrefix + filename, CreatedBy: agent,
+				NamespaceActorID: actorID,
 			})
 			if err != nil {
 				return nil, "", err
@@ -425,6 +430,7 @@ func (rt *Routes) syncMemory(ctx context.Context, actorID int, agent string, mem
 				doc, err := rt.Notes.Save(ctx, notes.SaveInput{
 					Namespace: namespace, Title: extractTitle(local.content, filename), Content: local.content,
 					Slug: memoryPrefix + filename, CreatedBy: agent, Upsert: true,
+					NamespaceActorID: actorID,
 				})
 				if err != nil {
 					return nil, "", err
@@ -488,9 +494,9 @@ var sessionIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-
 // syncConversations runs the conversations half. Any error ends it: the
 // members set so far stay, error says what failed, and the memory half's
 // result is kept.
-func (rt *Routes) syncConversations(ctx context.Context, agent string, conversations any) *jsutil.Object {
+func (rt *Routes) syncConversations(ctx context.Context, actorID int, agent string, conversations any) *jsutil.Object {
 	result := jsutil.NewObject()
-	if err := rt.conversations(ctx, agent, conversations, result); err != nil {
+	if err := rt.conversations(ctx, actorID, agent, conversations, result); err != nil {
 		message := httpapi.ErrorMessage(err)
 		result.Set("error", "Conversation sync failed: "+message)
 		rt.Log.LogError("agent", "conversation-sync", logger.ErrorOpts{
@@ -513,7 +519,9 @@ func normalizeFileSize(v any) (float64, error) {
 	return n, nil
 }
 
-func (rt *Routes) conversations(ctx context.Context, agent string, conversations any, result *jsutil.Object) error {
+// actorID is the session's actor, whose namespace agent is (syncMemory says
+// why the saves check it).
+func (rt *Routes) conversations(ctx context.Context, actorID int, agent string, conversations any, result *jsutil.Object) error {
 	value, err := rt.Config.Get("conversation_retention_days")
 	if err != nil {
 		return err
@@ -653,7 +661,7 @@ func (rt *Routes) conversations(ctx context.Context, agent string, conversations
 			uploadError("Missing required fields: content, session_id, date")
 			continue
 		}
-		if err := rt.saveConversation(ctx, agent, content, sessionID, date, member(upload, "metadata")); err != nil {
+		if err := rt.saveConversation(ctx, actorID, agent, content, sessionID, date, member(upload, "metadata")); err != nil {
 			message := httpapi.ErrorMessage(err)
 			uploadError(message)
 			// The route answers 200 with the error in the body, so the
@@ -676,7 +684,7 @@ func (rt *Routes) conversations(ctx context.Context, agent string, conversations
 // The slug is the server's and a later sync resends a grown log, so it is
 // always an upsert. Fields that are not strings are refused (go-server
 // note, Known differences).
-func (rt *Routes) saveConversation(ctx context.Context, agent string, contentValue, sessionValue, dateValue, metadata any) error {
+func (rt *Routes) saveConversation(ctx context.Context, actorID int, agent string, contentValue, sessionValue, dateValue, metadata any) error {
 	date, isString := dateValue.(string)
 	if !isString {
 		return httpapi.NotString("date")
@@ -694,13 +702,14 @@ func (rt *Routes) saveConversation(ctx context.Context, agent string, contentVal
 		meta = []byte(jsutil.Marshal(metadata))
 	}
 	_, err := rt.Notes.Save(ctx, notes.SaveInput{
-		Namespace: agent,
-		Title:     "Conversation " + date + " (" + sliceUTF16(sessionID, 8) + ")",
-		Content:   content,
-		Slug:      "conversations/" + date + "-" + sessionID,
-		CreatedBy: agent,
-		Metadata:  meta,
-		Upsert:    true,
+		Namespace:        agent,
+		Title:            "Conversation " + date + " (" + sliceUTF16(sessionID, 8) + ")",
+		Content:          content,
+		Slug:             "conversations/" + date + "-" + sessionID,
+		CreatedBy:        agent,
+		Metadata:         meta,
+		Upsert:           true,
+		NamespaceActorID: actorID,
 	})
 	return err
 }

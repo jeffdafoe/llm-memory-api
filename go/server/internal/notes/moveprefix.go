@@ -52,6 +52,17 @@ import (
 // approval and generation (the issuer's own name, by its session id), and
 // the auto-approved access request (its invite's issuer, the "system"
 // actor).
+// Save takes the id from its caller when the caller gives one
+// (SaveInput.NamespaceActorID) and reads it itself only when not. Callers
+// that decide to write long before they save give the id they read then:
+// the dream and the people consolidation (the agent row, before the model
+// calls), a virtual agent's transcript and learnings (the agent row it
+// loaded before its model call), the sim distill (the agent row read before
+// it narrates the day), the memory sync and an agent's REST or MCP save
+// into its own namespace (the session's actor), and the welcome note after
+// registration or an admin create (the new actor). Without that, a save
+// that reads after the delete's commit sees a name no actor holds and
+// writes; with it, the save is held to the read its caller made.
 // Under the shared lock the delete has either not started, and then waits
 // for the write and removes its row, or has committed, and the check
 // refuses. A name no actor held at the read is not checked: such a

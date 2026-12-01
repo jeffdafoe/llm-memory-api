@@ -608,8 +608,11 @@ func (rt *Routes) saveGettingStarted(ctx context.Context, agentName, phrase, api
 	slug := front.Get("slug", "instructions/getting-started")
 	// Node passed the new actor's id where saveNote takes a creator name, so
 	// the creator is looked up by that number as a name.
+	// actorID is the new agent's: an actor delete that commits before the
+	// save refuses it (notes.SaveInput.NamespaceActorID).
 	_, err = rt.Notes.Save(ctx, notes.SaveInput{
 		Namespace: agentName, Title: title, Content: noteBody, Slug: slug, CreatedBy: strconv.Itoa(actorID),
+		NamespaceActorID: actorID,
 	})
 	return err
 }
