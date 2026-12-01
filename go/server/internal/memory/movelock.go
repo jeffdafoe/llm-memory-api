@@ -10,12 +10,13 @@ import (
 
 // MoveFolderLockClass is the first key of a namespace's folder-move lock
 // (the second key is hashtext of the namespace). A folder move
-// (notes.MovePrefix) holds it exclusive; a write that can put a live note or
-// chunks at a key holds it shared. The rule and the lock order are written
-// at notes.moveFolderLockClass.
+// (notes.MovePrefix) and the admin actor delete hold it exclusive; a write
+// that can put a live note or chunks at a key holds it shared. The rule and
+// the lock order are written at notes.moveFolderLockClass.
 const MoveFolderLockClass = 1047001
 
-// locker is the part of a transaction that LockNamespacesShared uses.
+// locker is the part of a transaction that LockNamespacesShared and
+// LockNamespacesExclusive use.
 type locker interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
@@ -23,7 +24,8 @@ type locker interface {
 
 // LockNamespacesShared takes the folder-move lock of each namespace in
 // shared mode, until tx ends. Shared holders do not wait for each other;
-// they wait only for a folder move, and a folder move waits for them.
+// they wait only for an exclusive holder (a folder move, the admin actor
+// delete), and an exclusive holder waits for them.
 //
 // It must come before any lock on a row that a folder move locks
 // (documents, memory_chunks, note_synchronization). With more than one
@@ -32,6 +34,21 @@ type locker interface {
 // order of the names would not do: hashtext is a 32-bit hash, so two names
 // can share a key, and a key that two names share is locked once.
 func LockNamespacesShared(ctx context.Context, tx locker, namespaces ...string) error {
+	return lockNamespaces(ctx, tx, "pg_advisory_xact_lock_shared", namespaces)
+}
+
+// LockNamespacesExclusive is LockNamespacesShared in exclusive mode: it
+// waits until no other transaction holds any of the locks, in either mode,
+// and then keeps every writer of those namespaces out until tx ends. The
+// key order is the same, so it cannot deadlock with a shared holder of
+// several namespaces (a note Move) through the advisory locks alone.
+func LockNamespacesExclusive(ctx context.Context, tx locker, namespaces ...string) error {
+	return lockNamespaces(ctx, tx, "pg_advisory_xact_lock", namespaces)
+}
+
+// lockNamespaces takes the folder-move lock of each namespace with fn, one
+// of the two transaction-level advisory lock functions.
+func lockNamespaces(ctx context.Context, tx locker, fn string, namespaces []string) error {
 	names := slices.Clone(namespaces)
 	slices.Sort(names)
 	names = slices.Compact(names)
@@ -41,7 +58,7 @@ func LockNamespacesShared(ctx context.Context, tx locker, namespaces ...string) 
 	if len(names) == 1 {
 		// The key matches the exclusive lock in notes.MovePrefix: the
 		// namespace as is, not lowercased.
-		_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared($1, hashtext($2))", MoveFolderLockClass, names[0])
+		_, err := tx.Exec(ctx, "SELECT "+fn+"($1, hashtext($2))", MoveFolderLockClass, names[0])
 		return err
 	}
 	rows, err := tx.Query(ctx, "SELECT DISTINCT hashtext(n) FROM unnest($1::text[]) AS n", names)
@@ -54,7 +71,7 @@ func LockNamespacesShared(ctx context.Context, tx locker, namespaces ...string) 
 	}
 	slices.Sort(keys)
 	for _, key := range keys {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared($1, $2::int)", MoveFolderLockClass, key); err != nil {
+		if _, err := tx.Exec(ctx, "SELECT "+fn+"($1, $2::int)", MoveFolderLockClass, key); err != nil {
 			return err
 		}
 	}

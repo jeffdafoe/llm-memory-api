@@ -159,17 +159,20 @@ func TestDeleteForgetsTokens(t *testing.T) {
 	actorRow(mock, 5, "agent-x")
 	grants(mock, 2, "*", "*")
 	mock.ExpectBegin()
+	// The namespaces, read without a lock, then the folder-move lock of
+	// both, exclusive, by key (memory.LockNamespacesExclusive).
+	mock.ExpectQuery("SELECT name FROM actors WHERE id = \\$1\\s+UNION ALL").WithArgs(5).
+		WillReturnRows(pgxmock.NewRows([]string{"name"}).AddRow("agent-x").AddRow("x-va"))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT DISTINCT hashtext(n) FROM unnest($1::text[]) AS n")).WithArgs([]string{"agent-x", "x-va"}).
+		WillReturnRows(pgxmock.NewRows([]string{"hashtext"}).AddRow(int32(20)).AddRow(int32(-10)))
+	for _, key := range []int32{-10, 20} {
+		mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock($1, $2::int)")).WithArgs(memory.MoveFolderLockClass, key).
+			WillReturnResult(pgxmock.NewResult("SELECT", 1))
+	}
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT name FROM actors WHERE id = $1 FOR UPDATE")).WithArgs(5).
 		WillReturnRows(pgxmock.NewRows([]string{"name"}).AddRow("agent-x"))
 	mock.ExpectQuery("WHERE a.created_by = \\$1 AND ac.virtual = true\\s+FOR UPDATE OF a").WithArgs(5).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(6, "x-va"))
-	// The folder-move lock of both namespaces, by key (memory.LockNamespacesShared).
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT DISTINCT hashtext(n) FROM unnest($1::text[]) AS n")).WithArgs([]string{"agent-x", "x-va"}).
-		WillReturnRows(pgxmock.NewRows([]string{"hashtext"}).AddRow(int32(20)).AddRow(int32(-10)))
-	for _, key := range []int32{-10, 20} {
-		mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock_shared($1, $2::int)")).WithArgs(memory.MoveFolderLockClass, key).
-			WillReturnResult(pgxmock.NewResult("SELECT", 1))
-	}
 	for _, id := range []int{5, 6} {
 		for _, sql := range actorDeleteSteps {
 			mock.ExpectExec(regexp.QuoteMeta(sql)).WithArgs(id).WillReturnResult(pgxmock.NewResult("DELETE", 0))
@@ -214,6 +217,35 @@ func TestDeleteForgetsTokens(t *testing.T) {
 	if len(tokens.actors) != 2 || tokens.actors[0] != 5 || tokens.actors[1] != 6 {
 		t.Fatalf("forgot %v", tokens.actors)
 	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A virtual agent that each attempt finds under the row lock but not in its
+// unlocked read: after maxActorDeleteAttempts the delete answers 409 and
+// writes nothing.
+func TestDeleteGivesUpWhenVirtualAgentsKeepChanging(t *testing.T) {
+	rt, mock, _ := newRoutes(t, nil)
+	actorRow(mock, 5, "agent-x")
+	grants(mock, 2, "*", "*")
+	for range maxActorDeleteAttempts {
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT name FROM actors WHERE id = \\$1\\s+UNION ALL").WithArgs(5).
+			WillReturnRows(pgxmock.NewRows([]string{"name"}).AddRow("agent-x"))
+		mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock($1, hashtext($2))")).WithArgs(memory.MoveFolderLockClass, "agent-x").
+			WillReturnResult(pgxmock.NewResult("SELECT", 1))
+		mock.ExpectQuery(regexp.QuoteMeta("SELECT name FROM actors WHERE id = $1 FOR UPDATE")).WithArgs(5).
+			WillReturnRows(pgxmock.NewRows([]string{"name"}).AddRow("agent-x"))
+		mock.ExpectQuery("WHERE a.created_by = \\$1 AND ac.virtual = true\\s+FOR UPDATE OF a").WithArgs(5).
+			WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(6, "x-va"))
+		mock.ExpectRollback()
+	}
+	rec := httptest.NewRecorder()
+	if err := rt.actorsDelete(rec, request(`{"actor_id":5}`)); err != nil {
+		t.Fatal(err)
+	}
+	check(t, "changing", rec, 409, errorBody("CONFLICT", "The actor's virtual agents changed during the delete; delete it again."))
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
 	}
