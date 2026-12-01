@@ -70,10 +70,16 @@ func (rt *ContentRoutes) sharesCreate(w http.ResponseWriter, r *http.Request) er
 	// depends on the namespace, and checked again under the folder-move
 	// lock below. A delete that commits between the two cannot erase the
 	// caller's grant on the namespace and leave this share to be written.
+	// In the caller's own namespace the actor is the caller's session id
+	// (targetActor).
 	ctx := r.Context()
-	owners, err := memory.ReadNamespaceOwners(ctx, rt.DB, owner)
+	ownerID, err := rt.targetActor(r, owner)
 	if err != nil {
 		return err
+	}
+	owners := memory.NamespaceOwners{}
+	if ownerID != 0 {
+		owners[owner] = ownerID
 	}
 	if err := rt.requireAccess(r, owner, permissions.Write); err != nil {
 		return err
@@ -106,6 +112,13 @@ func (rt *ContentRoutes) sharesCreate(w http.ResponseWriter, r *http.Request) er
 		return err
 	}
 	if err := memory.CheckNamespaceOwners(ctx, tx, owners); err != nil {
+		return err
+	}
+	// The caller's write access to the owner namespace, checked again in
+	// this transaction under the lock (permissions.RecheckAccess): a grant
+	// the delete removed after the access check above refuses the share.
+	id, name := caller(r)
+	if err := permissions.RecheckAccess(ctx, tx, &permissions.Writer{ActorID: id, ActorName: name}, owner, permissions.Write); err != nil {
 		return err
 	}
 	var existing []pgjson.Row

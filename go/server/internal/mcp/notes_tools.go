@@ -168,24 +168,40 @@ func (s *Server) saveNote(ctx context.Context, args *jsutil.Object, c caller) (s
 	if err := permissions.ValidateNamespace(targetNs); err != nil {
 		return "", err
 	}
+	// The namespace's actor (notes.SaveInput.NamespaceActorID), before the
+	// access check that depends on the namespace: in its own namespace the
+	// caller's actor id, read when the request was authenticated; another
+	// namespace's actor is read now (memory.ReadTargetActor says why).
+	var namespaceActorID int
+	if targetNs == c.agent {
+		namespaceActorID = c.actorID
+	} else {
+		id, err := memory.ReadTargetActor(ctx, s.DB, targetNs)
+		if err != nil {
+			return "", err
+		}
+		namespaceActorID = id
+	}
 	if err := s.noteAccess(ctx, c, targetNs, args, permissions.Write); err != nil {
 		return "", err
 	}
 	title, _ := str(args, "title")
 	content, _ := str(args, "content")
 	slug, _ := str(args, "slug")
-	in := notes.SaveInput{
-		Namespace: targetNs,
-		Title:     sanitize.Content(title),
-		Content:   sanitize.Content(content),
-		Slug:      sanitize.Identifier(slug),
-		CreatedBy: c.agent,
+	// The save checks the caller's access again under the folder-move lock,
+	// with the slug noteAccess used for a note share.
+	writer := &permissions.Writer{ActorID: c.actorID, ActorName: c.agent}
+	if v, isString := str(args, "slug"); isString {
+		writer.ShareSlug = &v
 	}
-	// In its own namespace the caller's actor id, read when the request was
-	// authenticated, is the namespace's actor (notes.SaveInput.NamespaceActorID).
-	// Another namespace's actor is read by the save.
-	if targetNs == c.agent {
-		in.NamespaceActorID = c.actorID
+	in := notes.SaveInput{
+		Namespace:        targetNs,
+		Title:            sanitize.Content(title),
+		Content:          sanitize.Content(content),
+		Slug:             sanitize.Identifier(slug),
+		CreatedBy:        c.agent,
+		NamespaceActorID: namespaceActorID,
+		Writer:           writer,
 	}
 	doc, err := s.Notes.Save(ctx, in)
 	if err != nil {
@@ -402,6 +418,19 @@ func (s *Server) moveNote(ctx context.Context, args *jsutil.Object, c caller) (s
 			return "", err
 		}
 	}
+	// The target's actor, before the access checks (see saveNote); the move
+	// checks it, and the caller's access to the target, again under the
+	// folder-move lock.
+	var targetActorID int
+	if targetNs == c.agent {
+		targetActorID = c.actorID
+	} else {
+		id, err := memory.ReadTargetActor(ctx, s.DB, targetNs)
+		if err != nil {
+			return "", err
+		}
+		targetActorID = id
+	}
 	// Write on the source (to remove) and on the target (to create).
 	if err := s.Namespaces.RequireAccess(ctx, c.actorID, c.agent, sourceNs, permissions.Write); err != nil {
 		return "", err
@@ -415,10 +444,12 @@ func (s *Server) moveNote(ctx context.Context, args *jsutil.Object, c caller) (s
 	newSlug, _ := str(args, "new_slug")
 	newNamespace, _ := str(args, "new_namespace")
 	moved, err := s.Notes.Move(ctx, notes.MoveInput{
-		Namespace:    sourceNs,
-		Slug:         sanitize.Identifier(slug),
-		NewSlug:      sanitize.Identifier(newSlug),
-		NewNamespace: newNamespace,
+		Namespace:     sourceNs,
+		Slug:          sanitize.Identifier(slug),
+		NewSlug:       sanitize.Identifier(newSlug),
+		NewNamespace:  newNamespace,
+		TargetActorID: targetActorID,
+		Writer:        &permissions.Writer{ActorID: c.actorID, ActorName: c.agent},
 	})
 	if err != nil {
 		return "", err

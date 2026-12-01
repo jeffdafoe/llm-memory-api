@@ -23,6 +23,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/dockind"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/syserrors"
 )
 
@@ -94,7 +95,27 @@ type IngestResult struct {
 // the namespace's actor before the slow embedding and checks it again
 // under the folder-move lock.
 func (s *Service) Ingest(ctx context.Context, namespace, sourceFile, content string) (IngestResult, error) {
-	res, _, err := s.ingestOnce(ctx, namespace, sourceFile, content, 0)
+	return s.IngestFor(ctx, namespace, sourceFile, content, IngestFence{})
+}
+
+// IngestFence is what a route that ingests for a request read before its
+// access check, for the erasure fence (CheckNamespaceOwners).
+type IngestFence struct {
+	// NamespaceActorID is the namespace's actor as the route read it
+	// before its access check (ReadNamespaceOwners), as
+	// notes.SaveInput.NamespaceActorID is for a note save. 0: the ingest
+	// reads it itself.
+	NamespaceActorID int
+	// Writer is the actor the route ingests for; the ingest checks its
+	// write access again under the folder-move lock
+	// (permissions.RecheckAccess). nil checks nothing.
+	Writer *permissions.Writer
+}
+
+// IngestFor is Ingest for a route that read the namespace's actor before
+// its access check and writes with its caller's access.
+func (s *Service) IngestFor(ctx context.Context, namespace, sourceFile, content string, fence IngestFence) (IngestResult, error) {
+	res, _, err := s.ingestOnce(ctx, namespace, sourceFile, content, 0, fence)
 	return res, err
 }
 
@@ -118,7 +139,7 @@ func (s *Service) Ingest(ctx context.Context, namespace, sourceFile, content str
 //     write holds is the one it writes to.
 func (s *Service) IngestDocument(ctx context.Context, documentID int, namespace, slug, content string) (IngestResult, error) {
 	for attempt := 1; ; attempt++ {
-		res, retry, err := s.ingestOnce(ctx, namespace, slug, content, documentID)
+		res, retry, err := s.ingestOnce(ctx, namespace, slug, content, documentID, IngestFence{})
 		if err != nil || !retry {
 			return res, err
 		}
@@ -213,7 +234,7 @@ func isSimNamespace(ctx context.Context, q rowQuerier, namespace string, lock bo
 // documentID when that is not 0. retry reports a guarded note whose move
 // during the embedding changed its indexing policy or its namespace:
 // nothing was written, and the caller prepares again.
-func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content string, documentID int) (res IngestResult, retry bool, err error) {
+func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content string, documentID int, fence IngestFence) (res IngestResult, retry bool, err error) {
 	// A note saved under context/ is not indexed (except a sim NPC's
 	// impressions), so there is nothing to prepare and no row to check. A
 	// move never re-indexes a note (Move carries the chunks it has), so one
@@ -231,11 +252,16 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 	// lock (CheckNamespaceOwners). A note's re-index needs no check: it
 	// re-reads the note's documents row under the lock, and the actor
 	// delete removes that row. Its owners stay nil, which checks nothing.
+	// The route's id, when it gives one, is used instead of a read here.
 	var owners NamespaceOwners
 	if documentID == 0 {
-		owners, err = ReadNamespaceOwners(ctx, s.DB, namespace)
-		if err != nil {
-			return IngestResult{}, false, err
+		if fence.NamespaceActorID != 0 {
+			owners = NamespaceOwners{namespace: fence.NamespaceActorID}
+		} else {
+			owners, err = ReadNamespaceOwners(ctx, s.DB, namespace)
+			if err != nil {
+				return IngestResult{}, false, err
+			}
 		}
 	}
 	if documentID != 0 {
@@ -321,6 +347,9 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 		return IngestResult{}, false, err
 	}
 	if err := CheckNamespaceOwners(ctx, tx, owners); err != nil {
+		return IngestResult{}, false, err
+	}
+	if err := permissions.RecheckAccess(ctx, tx, fence.Writer, namespace, permissions.Write); err != nil {
 		return IngestResult{}, false, err
 	}
 	if documentID != 0 {

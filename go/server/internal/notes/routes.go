@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 )
 
@@ -88,14 +89,26 @@ func (rt *Routes) save(w http.ResponseWriter, r *http.Request) error {
 	// Only a JSON true turns upsert on.
 	in.Upsert = string(f.Raw("upsert")) == "true"
 
-	if err := rt.access(r, in.Namespace, permissions.Write); err != nil {
+	if err := permissions.ValidateNamespace(in.Namespace); err != nil {
 		return err
 	}
-	// In its own namespace the caller's actor id, read when the request was
-	// authenticated, is the namespace's actor (SaveInput.NamespaceActorID).
-	// Another namespace's actor is read by the save.
-	if a := httpapi.ActorOf(r); a.ID != 0 && a.Name == in.Namespace {
+	// The namespace's actor (SaveInput.NamespaceActorID), before the access
+	// check that depends on the namespace: in its own namespace the
+	// caller's actor id, read when the request was authenticated; another
+	// namespace's actor is read now (memory.ReadTargetActor says why). The
+	// save checks it, and the caller's access (SaveInput.Writer), again
+	// under the folder-move lock.
+	a := httpapi.ActorOf(r)
+	if a.ID != 0 && a.Name == in.Namespace {
 		in.NamespaceActorID = a.ID
+	} else {
+		if in.NamespaceActorID, err = memory.ReadTargetActor(r.Context(), rt.Service.DB, in.Namespace); err != nil {
+			return err
+		}
+	}
+	in.Writer = &permissions.Writer{ActorID: a.ID, ActorName: a.Name}
+	if err := rt.access(r, in.Namespace, permissions.Write); err != nil {
+		return err
 	}
 	doc, err := rt.Service.Save(r.Context(), in)
 	if err != nil {
@@ -266,8 +279,23 @@ func (rt *Routes) move(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	// Write on the source (to remove) and on the target (to create).
+	// The target's actor, before the access checks (see save); the move
+	// checks it, and the caller's access to the target, again under the
+	// folder-move lock.
 	a := httpapi.ActorOf(r)
+	target := in.NewNamespace
+	if target == "" {
+		target = in.Namespace
+	}
+	if a.ID != 0 && a.Name == target {
+		in.TargetActorID = a.ID
+	} else {
+		if in.TargetActorID, err = memory.ReadTargetActor(r.Context(), rt.Service.DB, target); err != nil {
+			return err
+		}
+	}
+	in.Writer = &permissions.Writer{ActorID: a.ID, ActorName: a.Name}
+	// Write on the source (to remove) and on the target (to create).
 	if err := rt.Namespaces.RequireAccess(r.Context(), a.ID, a.Name, in.Namespace, permissions.Write); err != nil {
 		return err
 	}

@@ -27,6 +27,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/events"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/pgbind"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/syserrors"
 )
@@ -328,8 +329,9 @@ type SaveInput struct {
 	// NamespaceActorID is the id of the actor whose namespace Namespace is,
 	// as the caller read it when it decided to write: the agent row a job
 	// loaded, the session's own actor writing its own namespace, an actor
-	// the caller just created. 0 means not given, and Save reads the
-	// namespace's actor itself, after its own checks.
+	// the caller just created, or the target's actor a route read before
+	// its access check (memory.ReadNamespaceOwners). 0 means not given, and
+	// Save reads the namespace's actor itself, after its own checks.
 	//
 	// Why: Save refuses a write whose namespace actor changed since that
 	// read (memory.CheckNamespaceOwners, under the folder-move lock), which
@@ -342,9 +344,14 @@ type SaveInput struct {
 	//
 	// It must be the id of the actor that holds Namespace, not of whoever
 	// writes: Save refuses with 409 NAMESPACE_DELETED when this id does not
-	// hold Namespace under the lock. A caller that writes into another
-	// actor's namespace, or into one no actor holds, leaves it 0.
+	// hold Namespace under the lock. A caller that writes into a namespace
+	// no actor holds leaves it 0.
 	NamespaceActorID int
+	// Writer is the actor a route writes for when it writes with that
+	// actor's access, as its access check saw it. Save checks that access
+	// again under the folder-move lock (permissions.RecheckAccess). nil
+	// (a background job, a write with no request) checks nothing.
+	Writer *permissions.Writer
 }
 
 // SavedNote is the save response.
@@ -496,6 +503,9 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int, owners me
 		return SavedNote{}, err
 	}
 	if err := memory.CheckNamespaceOwners(ctx, tx, owners); err != nil {
+		return SavedNote{}, err
+	}
+	if err := permissions.RecheckAccess(ctx, tx, in.Writer, in.Namespace, permissions.Write); err != nil {
 		return SavedNote{}, err
 	}
 
@@ -1241,6 +1251,15 @@ type MoveInput struct {
 	NewSlug          string
 	NewSlugNotString bool
 	NewNamespace     string
+	// TargetActorID is the id of the actor whose namespace the target is,
+	// as a route read it before its access check, as
+	// SaveInput.NamespaceActorID is for a save (it says why). 0 means not
+	// given, and Move reads the target's actor itself.
+	TargetActorID int
+	// Writer is the actor a route moves the note for, as
+	// SaveInput.Writer is for a save. Move checks its write access to the
+	// target and the source again under the folder-move locks.
+	Writer *permissions.Writer
 }
 
 // Move renames a note (and optionally moves it to another namespace),
@@ -1254,12 +1273,19 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 	if target == "" {
 		target = in.Namespace
 	}
-	// The target's actor, checked again under the lock (see Save). The
-	// source needs no check: the UPDATE below moves only a note still live
-	// there, and the actor delete removes every note of its namespaces.
-	owners, err := memory.ReadNamespaceOwners(ctx, s.DB, target)
-	if err != nil {
-		return nil, err
+	// The target's actor, checked again under the lock (see Save): the
+	// caller's id when given, else read here. The source needs no check:
+	// the UPDATE below moves only a note still live there, and the actor
+	// delete removes every note of its namespaces.
+	var owners memory.NamespaceOwners
+	var err error
+	if in.TargetActorID != 0 {
+		owners = memory.NamespaceOwners{target: in.TargetActorID}
+	} else {
+		owners, err = memory.ReadNamespaceOwners(ctx, s.DB, target)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var sourceID int
@@ -1311,6 +1337,18 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 	}
 	if err := memory.CheckNamespaceOwners(ctx, tx, owners); err != nil {
 		return nil, err
+	}
+	// Both namespaces, as the route checked write on both: the note and
+	// its chunks land in the target and leave the source. Both locks are
+	// held, so the check of each sees the delete of its actor either not
+	// started or committed.
+	if err := permissions.RecheckAccess(ctx, tx, in.Writer, target, permissions.Write); err != nil {
+		return nil, err
+	}
+	if target != in.Namespace {
+		if err := permissions.RecheckAccess(ctx, tx, in.Writer, in.Namespace, permissions.Write); err != nil {
+			return nil, err
+		}
 	}
 
 	// Only the live row (sourceID). Soft-deleted copies stay at the old slug

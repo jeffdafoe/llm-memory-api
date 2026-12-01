@@ -215,6 +215,16 @@ func (rt *ContentRoutes) notesSave(w http.ResponseWriter, r *http.Request) error
 	if err := permissions.ValidateNamespace(in.Namespace); err != nil {
 		return err
 	}
+	// The namespace's actor, before the access check that depends on the
+	// namespace (targetActor). The save checks the actor, and the caller's
+	// access with the slug noteAccess uses for a note share, again under
+	// the folder-move lock.
+	if in.NamespaceActorID, err = rt.targetActor(r, in.Namespace); err != nil {
+		return err
+	}
+	id, name := caller(r)
+	slug := in.Slug
+	in.Writer = &permissions.Writer{ActorID: id, ActorName: name, ShareSlug: &slug}
 	if ok, err := rt.noteAccess(w, r, in.Namespace, in.Slug, permissions.Write); !ok {
 		return err
 	}
@@ -289,6 +299,18 @@ func (rt *ContentRoutes) notesMove(w http.ResponseWriter, r *http.Request) error
 			return err
 		}
 	}
+	target := in.NewNamespace
+	if target == "" {
+		target = in.Namespace
+	}
+	// The target's actor, before the access checks (see notesSave); the
+	// move checks it, and the caller's access to the target, again under
+	// the folder-move lock.
+	if in.TargetActorID, err = rt.targetActor(r, target); err != nil {
+		return err
+	}
+	id, name := caller(r)
+	in.Writer = &permissions.Writer{ActorID: id, ActorName: name}
 	if err := rt.requireAccess(r, in.Namespace, permissions.Write); err != nil {
 		return err
 	}
@@ -300,10 +322,6 @@ func (rt *ContentRoutes) notesMove(w http.ResponseWriter, r *http.Request) error
 	doc, err := rt.Notes.Move(r.Context(), in)
 	if err != nil {
 		return err
-	}
-	target := in.NewNamespace
-	if target == "" {
-		target = in.Namespace
 	}
 	rt.LogAdmin("note_move", logger.Fields{
 		{Key: "namespace", Value: in.Namespace}, {Key: "slug", Value: in.Slug}, {Key: "new_slug", Value: in.NewSlug},

@@ -55,10 +55,25 @@ func (rt *Routes) ingest(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	a := httpapi.ActorOf(r)
+	// The namespace's actor, before the access check that depends on the
+	// namespace (ReadTargetActor says why): in its own namespace the
+	// caller's id, read when the request was authenticated, else read now.
+	// The ingest checks it, and the caller's access, again under the
+	// folder-move lock.
+	fence := IngestFence{Writer: &permissions.Writer{ActorID: a.ID, ActorName: a.Name}}
+	if a.ID != 0 && a.Name == namespace {
+		fence.NamespaceActorID = a.ID
+	} else {
+		id, err := ReadTargetActor(r.Context(), rt.Service.DB, namespace)
+		if err != nil {
+			return err
+		}
+		fence.NamespaceActorID = id
+	}
 	if err := rt.Namespaces.RequireAccess(r.Context(), a.ID, a.Name, namespace, permissions.Write); err != nil {
 		return err
 	}
-	res, err := rt.Service.Ingest(r.Context(), namespace, sourceFile, content)
+	res, err := rt.Service.IngestFor(r.Context(), namespace, sourceFile, content, fence)
 	if err != nil {
 		return err
 	}
