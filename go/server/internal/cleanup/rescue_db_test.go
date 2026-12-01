@@ -1,0 +1,350 @@
+package cleanup
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/notes"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
+)
+
+// These run a request between the decay cleanup's candidate query and the
+// retire, on the notes and memory services, and check that the retire
+// re-checks the decay condition on the note as the request left it: a
+// request that made the note young again keeps it live, with its chunks and
+// its usage. testutil.ScratchDB says when they run.
+
+// rescueSchema is retireSchema plus what the notes service's read, edit and
+// restore and the memory service's keyword search also use: actors (a
+// note's created_by), agent_configuration (the storage quota), and the tsv
+// column the keyword search matches, filled by a trigger as in production.
+// The <=> operator is a stand-in for pgvector's; the search here never gets
+// a query vector, so it does not run.
+const rescueSchema = retireSchema + `
+CREATE TABLE actors (id serial PRIMARY KEY, name text NOT NULL);
+CREATE TABLE agent_configuration (actor_id integer PRIMARY KEY, storage_quota bigint);
+ALTER TABLE memory_chunks ADD COLUMN tsv tsvector;
+CREATE FUNCTION memory_chunks_tsv_trigger() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	NEW.tsv := to_tsvector('english', NEW.chunk_text);
+	RETURN NEW;
+END $$;
+CREATE TRIGGER trg_memory_chunks_tsv BEFORE INSERT OR UPDATE OF chunk_text ON memory_chunks
+	FOR EACH ROW EXECUTE FUNCTION memory_chunks_tsv_trigger();
+CREATE FUNCTION fake_cosine_distance(text, text) RETURNS double precision
+	LANGUAGE sql IMMUTABLE STRICT AS 'SELECT 0.5::double precision';
+CREATE OPERATOR <=> (LEFTARG = text, RIGHTARG = text, FUNCTION = fake_cosine_distance);`
+
+// noEmbeddings fails every embeddings request, as a provider outage does:
+// search falls back to its keyword search, and a re-index writes its chunks
+// without embeddings. Neither needs a vector column then.
+type noEmbeddings struct{}
+
+func (noEmbeddings) Embed(context.Context, []string) ([][]float64, error) {
+	return nil, errors.New("embeddings are off in this test")
+}
+
+// memoryStore is the config the memory service's search and ingest read.
+// The search decay is off, so it ranks without it; the cleanup's own decay
+// config is decayNotesOnly.
+func memoryStore() *config.Store {
+	store := config.NewStore()
+	for k, v := range map[string]string{
+		"search_pool_multiplier": "3", "search_filename_boost": "0.15", "search_bm25_boost": "0.1",
+		"search_min_similarity": "0", "search_access_boost_max": "0", "search_access_boost_window_days": "0",
+		"search_conversation_weight": "0.7", "search_dream_weight": "1", "embedding_timeout_seconds": "1",
+		"note_maximum_size": "512000",
+	} {
+		store.Set(k, v)
+	}
+	for _, k := range []string{"task", "learning", "note", "reference", "instruction", "conversation", "dream",
+		"semantic", "episodic", "procedural", "reflective"} {
+		store.Set("search_decay_halflife_"+k, "0")
+	}
+	return store
+}
+
+// waitFor polls cond until it holds, or fails the test after 5 seconds. The
+// services do part of a request's work after it returns, on another
+// goroutine (the last_accessed stamp, the re-index, the chunk delete, the
+// usage counters); the retire must not start before that work lands, or the
+// test would check a race and not the retire.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// stamped reports whether the seeded note's last_accessed is set.
+func stamped(t *testing.T, pool *pgxpool.Pool) bool {
+	t.Helper()
+	var set bool
+	if err := pool.QueryRow(context.Background(), "SELECT last_accessed IS NOT NULL FROM documents WHERE slug = 'notes/old'").Scan(&set); err != nil {
+		t.Fatal(err)
+	}
+	return set
+}
+
+// noteState is everything the retire could change: the live notes, every
+// chunk and every namespace's usage counters.
+type noteState struct {
+	live   []string
+	chunks map[string][]string
+	usage  map[string][2]int64
+}
+
+func stateOf(t *testing.T, pool *pgxpool.Pool) noteState {
+	t.Helper()
+	s := noteState{live: liveNotes(t, pool), chunks: chunksByFile(t, pool), usage: map[string][2]int64{}}
+	for _, namespace := range []string{"ns", "other"} {
+		s.usage[namespace] = usageOf(context.Background(), t, pool, namespace)
+	}
+	return s
+}
+
+// A candidate that a request made young again between the candidate query
+// and the retire is not retired: the retire's UPDATE re-checks the decay
+// condition on the row as the request left it. The note stays live where
+// the request left it, with its chunks and its usage, and the run neither
+// counts it nor logs it as deleted. Before the re-check, each of these
+// notes was retired.
+func TestDecayRescuesANoteTouchedSinceTheCandidateQuery(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		// touch runs the request on the services and waits for its
+		// background work.
+		touch   func(t *testing.T, pool *pgxpool.Pool, s *notes.Service, m *memory.Service)
+		wantLog string // the decay-rescued line's key
+		// wantChunks is where the note's chunks are after the touch; the
+		// retire must leave them there.
+		wantChunks string
+		wantUsage  map[string][2]int64
+	}{
+		{
+			// An edit sets updated_at. The notes service's edit also reads
+			// the note (which stamps last_accessed) and re-indexes it; the
+			// test waits for both.
+			name: "edit",
+			touch: func(t *testing.T, pool *pgxpool.Pool, s *notes.Service, _ *memory.Service) {
+				newText := "new text"
+				if _, err := s.Edit(context.Background(), notes.EditInput{Namespace: "ns", Slug: "notes/old", OldString: "old text", NewString: &newText}); err != nil {
+					t.Fatal(err)
+				}
+				waitFor(t, "the re-index", func() bool {
+					chunks := chunksByFile(t, pool)["ns/notes/old"]
+					return len(chunks) > 0 && !reflect.DeepEqual(chunks, []string{"note one", "note two"})
+				})
+				waitFor(t, "the last_accessed stamp", func() bool { return stamped(t, pool) })
+			},
+			wantLog:    `{"namespace":"ns","slug":"notes/old"}`,
+			wantChunks: "ns/notes/old",
+			wantUsage:  map[string][2]int64{"ns": {1, 8}},
+		},
+		{
+			// A search that returns the note stamps its last_accessed.
+			name: "read through search",
+			touch: func(t *testing.T, pool *pgxpool.Pool, _ *notes.Service, m *memory.Service) {
+				found, err := m.Search(context.Background(), memory.SearchInput{Query: "note", Namespace: "ns", Limit: 10})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(found.Results) == 0 || found.Results[0].SourceFile != "notes/old" {
+					t.Fatalf("the search did not return the note: %+v", found.Results)
+				}
+				waitFor(t, "the last_accessed stamp", func() bool { return stamped(t, pool) })
+			},
+			wantLog:    `{"namespace":"ns","slug":"notes/old"}`,
+			wantChunks: "ns/notes/old",
+			wantUsage:  map[string][2]int64{"ns": {1, 8}},
+		},
+		{
+			// A move sets updated_at. The rescued note is logged at its new
+			// key.
+			name: "move_note",
+			touch: func(t *testing.T, pool *pgxpool.Pool, s *notes.Service, _ *memory.Service) {
+				if _, err := s.Move(context.Background(), notes.MoveInput{Namespace: "ns", Slug: "notes/old", NewSlug: "notes/new"}); err != nil {
+					t.Fatal(err)
+				}
+				movedChunks(t, pool, "ns/notes/new")
+			},
+			wantLog:    `{"namespace":"ns","slug":"notes/new"}`,
+			wantChunks: "ns/notes/new",
+			wantUsage:  map[string][2]int64{"ns": {1, 8}},
+		},
+		{
+			name: "move_note to another namespace",
+			touch: func(t *testing.T, pool *pgxpool.Pool, s *notes.Service, _ *memory.Service) {
+				if _, err := s.Move(context.Background(), notes.MoveInput{Namespace: "ns", Slug: "notes/old", NewSlug: "notes/new", NewNamespace: "other"}); err != nil {
+					t.Fatal(err)
+				}
+				movedChunks(t, pool, "other/notes/new")
+				waitUsage(t, pool, "other", [2]int64{1, 8})
+				waitUsage(t, pool, "ns", [2]int64{0, 0})
+			},
+			wantLog:    `{"namespace":"other","slug":"notes/new"}`,
+			wantChunks: "other/notes/new",
+			wantUsage:  map[string][2]int64{"ns": {0, 0}, "other": {1, 8}},
+		},
+		{
+			name: "move_folder",
+			touch: func(t *testing.T, pool *pgxpool.Pool, s *notes.Service, _ *memory.Service) {
+				if _, err := s.MovePrefix(context.Background(), notes.MovePrefixInput{Namespace: "ns", OldPrefix: "notes/", NewPrefix: "archive/"}); err != nil {
+					t.Fatal(err)
+				}
+				movedChunks(t, pool, "ns/archive/old")
+			},
+			wantLog:    `{"namespace":"ns","slug":"archive/old"}`,
+			wantChunks: "ns/archive/old",
+			wantUsage:  map[string][2]int64{"ns": {1, 8}},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pool := testutil.ScratchDB(t, rescueSchema)
+			exec(t, pool, retireSeed+`
+                INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('ns', 1, 8);`)
+			var id int
+			if err := pool.QueryRow(context.Background(), "SELECT id FROM documents").Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			m := &memory.Service{DB: pool, Config: memoryStore(), Embedder: noEmbeddings{}}
+			s := &notes.Service{DB: pool, Config: memoryStore(), Memory: m}
+			rec := &recorder{}
+			var before noteState
+			j := &Job{DB: &hookDB{DB: pool, between: func() {
+				c.touch(t, pool, s, m)
+				before = stateOf(t, pool)
+			}}, Config: storeOf(decayNotesOnly), Log: rec}
+
+			result, err := j.RunDecayCleanup(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got := result[0]; got.Key != "deleted" || got.Value != 0 {
+				t.Errorf("result %v, want deleted 0", result)
+			}
+			if got := decayDeleted(t, rec); got != nil {
+				t.Errorf("decay-deleted %v, want none", got)
+			}
+			if got := decayRescued(t, rec); !reflect.DeepEqual(got, []string{c.wantLog}) {
+				t.Errorf("decay-rescued %v, want %v", got, c.wantLog)
+			}
+			var live bool
+			if err := pool.QueryRow(context.Background(), "SELECT deleted_at IS NULL FROM documents WHERE id = $1", id).Scan(&live); err != nil {
+				t.Fatal(err)
+			}
+			if !live {
+				t.Error("the note was retired")
+			}
+			after := stateOf(t, pool)
+			if !reflect.DeepEqual(after, before) {
+				t.Errorf("the retire changed the state\n got %+v\nwant %+v", after, before)
+			}
+			if len(after.chunks[c.wantChunks]) == 0 {
+				t.Errorf("no chunks at %s: %v", c.wantChunks, after.chunks)
+			}
+			for namespace, want := range c.wantUsage {
+				if got := after.usage[namespace]; got != want {
+					t.Errorf("usage of %s %v, want %v", namespace, got, want)
+				}
+			}
+		})
+	}
+}
+
+// A candidate nobody touched between the candidate query and the retire is
+// still retired: the re-check runs at the retire's NOW(), later than the
+// candidate query's, so the note is only older. Its chunks are deleted and
+// its size credited back.
+func TestDecayRetiresAnUntouchedCandidate(t *testing.T) {
+	pool := testutil.ScratchDB(t, rescueSchema)
+	exec(t, pool, retireSeed+`
+        INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('ns', 1, 8);`)
+	rec := &recorder{}
+	j := &Job{DB: pool, Config: storeOf(decayNotesOnly), Log: rec}
+
+	result, err := j.RunDecayCleanup(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := result[0]; got.Key != "deleted" || got.Value != 1 {
+		t.Errorf("result %v, want deleted 1", result)
+	}
+	if got := decayDeleted(t, rec); !reflect.DeepEqual(got, []string{`{"namespace":"ns","slug":"notes/old"}`}) {
+		t.Errorf("decay-deleted %v", got)
+	}
+	if got := decayRescued(t, rec); got != nil {
+		t.Errorf("decay-rescued %v, want none", got)
+	}
+	want := noteState{chunks: map[string][]string{}, usage: map[string][2]int64{"ns": {0, 0}, "other": {0, 0}}}
+	if got := stateOf(t, pool); !reflect.DeepEqual(got, want) {
+		t.Errorf("state %+v, want %+v", got, want)
+	}
+}
+
+// A note deleted and restored between the candidate query and the retire is
+// retired. The restore clears deleted_at on the same row and leaves
+// created_at, updated_at and last_accessed as they were, so the note still
+// meets the decay condition, as it would at the next run. Its chunks went
+// at the delete and a restore does not re-index, so the retire deletes none;
+// the restore's usage is credited back.
+func TestDecayRetiresANoteRestoredSinceTheCandidateQuery(t *testing.T) {
+	pool := testutil.ScratchDB(t, rescueSchema)
+	exec(t, pool, retireSeed+`
+        INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('ns', 1, 8);`)
+	m := &memory.Service{DB: pool, Config: memoryStore(), Embedder: noEmbeddings{}}
+	s := &notes.Service{DB: pool, Config: memoryStore(), Memory: m}
+	rec := &recorder{}
+	j := &Job{DB: &hookDB{DB: pool, between: func() {
+		if _, err := s.Delete(context.Background(), "ns", "notes/old", nil); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "the delete's chunk delete", func() bool { return len(chunksByFile(t, pool)) == 0 })
+		waitUsage(t, pool, "ns", [2]int64{0, 0})
+		if _, err := s.Restore(context.Background(), "ns", "notes/old"); err != nil {
+			t.Fatal(err)
+		}
+		waitUsage(t, pool, "ns", [2]int64{1, 8})
+	}}, Config: storeOf(decayNotesOnly), Log: rec}
+
+	result, err := j.RunDecayCleanup(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := result[0]; got.Key != "deleted" || got.Value != 1 {
+		t.Errorf("result %v, want deleted 1", result)
+	}
+	if got := decayDeleted(t, rec); !reflect.DeepEqual(got, []string{`{"namespace":"ns","slug":"notes/old"}`}) {
+		t.Errorf("decay-deleted %v", got)
+	}
+	want := noteState{chunks: map[string][]string{}, usage: map[string][2]int64{"ns": {0, 0}, "other": {0, 0}}}
+	if got := stateOf(t, pool); !reflect.DeepEqual(got, want) {
+		t.Errorf("state %+v, want %+v", got, want)
+	}
+}
+
+// decayRescued is the namespace and slug of each decay-rescued log line.
+func decayRescued(t *testing.T, rec *recorder) []string {
+	t.Helper()
+	var out []string
+	for _, l := range rec.logs {
+		if l[1] == "decay-rescued" {
+			out = append(out, l[2])
+		}
+	}
+	return out
+}

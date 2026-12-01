@@ -57,7 +57,7 @@
      ]
     },
     {
-     "match": "UPDATE documents SET deleted_at = NOW() WHERE id = $1",
+     "match": "UPDATE documents d SET deleted_at = NOW()",
      "columns": [
       "namespace",
       "slug",
@@ -80,11 +80,19 @@
      "rowCount": 2
     },
     {
-     "match": "UPDATE documents SET deleted_at = NOW() WHERE id = $1",
+     "match": "UPDATE documents d SET deleted_at = NOW()",
      "columns": [
       "namespace",
       "slug",
       "content_length"
+     ],
+     "rows": []
+    },
+    {
+     "match": "SELECT namespace, slug FROM documents WHERE id = $1",
+     "columns": [
+      "namespace",
+      "slug"
      ],
      "rows": []
     },
@@ -199,8 +207,16 @@
      ]
     },
     {
-     "sql": "UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING namespace, slug, LENGTH(content) AS content_length",
+     "sql": "UPDATE documents d SET deleted_at = NOW() WHERE d.id = $9 AND d.deleted_at IS NULL AND ((d.kind = 'task' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $2::numeric) < $1) OR (d.kind = 'learning' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $3::numeric) < $1) OR (d.kind = 'note' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $4::numeric) < $1) OR (d.kind = 'conversation' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $5::numeric) < $1) OR (d.kind = 'dream' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $6::numeric) < $1) OR (LOWER(TRIM(d.metadata->>'cognitive_type')) = 'episodic' AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $7::numeric) < $1) OR (LOWER(TRIM(d.metadata->>'cognitive_type')) = 'reflective' AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $8::numeric) < $1)) RETURNING d.namespace, d.slug, LENGTH(d.content) AS content_length",
      "params": [
+      "0.05",
+      "60",
+      "90",
+      "180",
+      "30",
+      "30",
+      "90",
+      "180",
       "11"
      ]
     },
@@ -220,7 +236,21 @@
      ]
     },
     {
-     "sql": "UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING namespace, slug, LENGTH(content) AS content_length",
+     "sql": "UPDATE documents d SET deleted_at = NOW() WHERE d.id = $9 AND d.deleted_at IS NULL AND ((d.kind = 'task' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $2::numeric) < $1) OR (d.kind = 'learning' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $3::numeric) < $1) OR (d.kind = 'note' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $4::numeric) < $1) OR (d.kind = 'conversation' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $5::numeric) < $1) OR (d.kind = 'dream' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $6::numeric) < $1) OR (LOWER(TRIM(d.metadata->>'cognitive_type')) = 'episodic' AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $7::numeric) < $1) OR (LOWER(TRIM(d.metadata->>'cognitive_type')) = 'reflective' AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $8::numeric) < $1)) RETURNING d.namespace, d.slug, LENGTH(d.content) AS content_length",
+     "params": [
+      "0.05",
+      "60",
+      "90",
+      "180",
+      "30",
+      "30",
+      "90",
+      "180",
+      "12"
+     ]
+    },
+    {
+     "sql": "SELECT namespace, slug FROM documents WHERE id = $1 AND deleted_at IS NULL",
      "params": [
       "12"
      ]
@@ -996,11 +1026,11 @@
      ]
     },
     {
-     "match": "UPDATE documents SET deleted_at = NOW() WHERE id = $1",
+     "match": "UPDATE documents d SET deleted_at = NOW()",
      "error": "deadlock detected"
     },
     {
-     "match": "UPDATE documents SET deleted_at = NOW() WHERE id = $1",
+     "match": "UPDATE documents d SET deleted_at = NOW()",
      "columns": [
       "namespace",
       "slug",
@@ -1023,7 +1053,7 @@
      "error": "could not serialize access"
     },
     {
-     "match": "UPDATE documents SET deleted_at = NOW() WHERE id = $1",
+     "match": "UPDATE documents d SET deleted_at = NOW()",
      "columns": [
       "namespace",
       "slug",
@@ -1062,14 +1092,30 @@
      ]
     },
     {
-     "sql": "UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING namespace, slug, LENGTH(content) AS content_length",
+     "sql": "UPDATE documents d SET deleted_at = NOW() WHERE d.id = $9 AND d.deleted_at IS NULL AND ((d.kind = 'task' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $2::numeric) < $1) OR (d.kind = 'learning' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $3::numeric) < $1) OR (d.kind = 'note' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $4::numeric) < $1) OR (d.kind = 'conversation' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $5::numeric) < $1) OR (d.kind = 'dream' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $6::numeric) < $1) OR (LOWER(TRIM(d.metadata->>'cognitive_type')) = 'episodic' AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $7::numeric) < $1) OR (LOWER(TRIM(d.metadata->>'cognitive_type')) = 'reflective' AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $8::numeric) < $1)) RETURNING d.namespace, d.slug, LENGTH(d.content) AS content_length",
      "params": [
+      "0.05",
+      "60",
+      "90",
+      "180",
+      "30",
+      "30",
+      "90",
+      "180",
       "21"
      ]
     },
     {
-     "sql": "UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING namespace, slug, LENGTH(content) AS content_length",
+     "sql": "UPDATE documents d SET deleted_at = NOW() WHERE d.id = $9 AND d.deleted_at IS NULL AND ((d.kind = 'task' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $2::numeric) < $1) OR (d.kind = 'learning' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $3::numeric) < $1) OR (d.kind = 'note' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $4::numeric) < $1) OR (d.kind = 'conversation' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $5::numeric) < $1) OR (d.kind = 'dream' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $6::numeric) < $1) OR (LOWER(TRIM(d.metadata->>'cognitive_type')) = 'episodic' AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $7::numeric) < $1) OR (LOWER(TRIM(d.metadata->>'cognitive_type')) = 'reflective' AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $8::numeric) < $1)) RETURNING d.namespace, d.slug, LENGTH(d.content) AS content_length",
      "params": [
+      "0.05",
+      "60",
+      "90",
+      "180",
+      "30",
+      "30",
+      "90",
+      "180",
       "22"
      ]
     },
@@ -1089,8 +1135,16 @@
      ]
     },
     {
-     "sql": "UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING namespace, slug, LENGTH(content) AS content_length",
+     "sql": "UPDATE documents d SET deleted_at = NOW() WHERE d.id = $9 AND d.deleted_at IS NULL AND ((d.kind = 'task' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $2::numeric) < $1) OR (d.kind = 'learning' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $3::numeric) < $1) OR (d.kind = 'note' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $4::numeric) < $1) OR (d.kind = 'conversation' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $5::numeric) < $1) OR (d.kind = 'dream' AND (d.metadata->>'cognitive_type' IS NULL OR LOWER(TRIM(d.metadata->>'cognitive_type')) NOT IN ('episodic', 'reflective')) AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $6::numeric) < $1) OR (LOWER(TRIM(d.metadata->>'cognitive_type')) = 'episodic' AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $7::numeric) < $1) OR (LOWER(TRIM(d.metadata->>'cognitive_type')) = 'reflective' AND POWER(0.5, EXTRACT(EPOCH FROM (NOW() - GREATEST(d.created_at, COALESCE(d.updated_at, d.created_at), COALESCE(d.last_accessed, d.created_at)))) / 86400.0 / $8::numeric) < $1)) RETURNING d.namespace, d.slug, LENGTH(d.content) AS content_length",
      "params": [
+      "0.05",
+      "60",
+      "90",
+      "180",
+      "30",
+      "30",
+      "90",
+      "180",
       "23"
      ]
     },

@@ -226,39 +226,67 @@ func TestDecayNoteFailureRollsBackThatNoteOnly(t *testing.T) {
 	mock := testutil.NewMock(t)
 	mock.MatchExpectationsInOrder(true)
 	j := &Job{DB: mock, Config: storeOf(map[string]string{}), Log: &recorder{}}
+	// The rule's one parameter comes first and the id is $2, after it.
+	rule := decayRule{where: "d.kind = $1", params: []any{"note"}}
+	retire := regexp.QuoteMeta("UPDATE documents d SET deleted_at = NOW() WHERE d.id = $2 AND d.deleted_at IS NULL AND (d.kind = $1)")
+	live := regexp.QuoteMeta("SELECT namespace, slug FROM documents WHERE id = $1 AND deleted_at IS NULL")
 
 	mock.ExpectBegin()
-	mock.ExpectQuery("UPDATE documents SET deleted_at = NOW").WithArgs(int64(7)).
+	mock.ExpectQuery(retire).WithArgs("note", int64(7)).
 		WillReturnRows(pgxmock.NewRows([]string{"namespace", "slug", "content_length"}).AddRow("ns", "notes/a", int64Ptr(40)))
 	mock.ExpectExec("INSERT INTO namespace_usage").WithArgs("ns", -1, int64(-40)).WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	mock.ExpectExec(regexp.QuoteMeta(chunksSQL)).WithArgs("ns", "notes/a").WillReturnError(errors.New("disk full"))
 	mock.ExpectRollback()
-	if _, _, err := j.retireNote(context.Background(), decayRow{id: 7, namespace: "ns", slug: "notes/a"}); err == nil {
+	if _, _, _, err := j.retireNote(context.Background(), rule, decayRow{id: 7, namespace: "ns", slug: "notes/a"}); err == nil {
 		t.Fatal("no error")
 	}
 
-	// A request deleted note 8 first: no row, so no credit and no chunk
-	// delete, and the transaction ends with nothing written.
+	// A request deleted note 8 first: no row, and no live row either, so no
+	// credit and no chunk delete, and the transaction ends with nothing
+	// written.
 	mock.ExpectBegin()
-	mock.ExpectQuery("UPDATE documents SET deleted_at = NOW").WithArgs(int64(8)).
+	mock.ExpectQuery(retire).WithArgs("note", int64(8)).
 		WillReturnRows(pgxmock.NewRows([]string{"namespace", "slug", "content_length"}))
+	mock.ExpectQuery(live).WithArgs(int64(8)).WillReturnRows(pgxmock.NewRows([]string{"namespace", "slug"}))
 	mock.ExpectRollback()
-	namespace, slug, err := j.retireNote(context.Background(), decayRow{id: 8, namespace: "ns", slug: "notes/b"})
-	if err != nil || namespace != "ns" || slug != "notes/b" {
-		t.Fatalf("retired at %s/%s, err %v", namespace, slug, err)
+	namespace, slug, outcome, err := j.retireNote(context.Background(), rule, decayRow{id: 8, namespace: "ns", slug: "notes/b"})
+	if err != nil || namespace != "ns" || slug != "notes/b" || outcome != gone {
+		t.Fatalf("%v at %s/%s, err %v", outcome, namespace, slug, err)
 	}
 
 	// Note 9 was moved after the candidate query: the credit and the chunk
 	// delete follow the key the UPDATE returns.
 	mock.ExpectBegin()
-	mock.ExpectQuery("UPDATE documents SET deleted_at = NOW").WithArgs(int64(9)).
+	mock.ExpectQuery(retire).WithArgs("note", int64(9)).
 		WillReturnRows(pgxmock.NewRows([]string{"namespace", "slug", "content_length"}).AddRow("other", "notes/moved", int64Ptr(5)))
 	mock.ExpectExec("INSERT INTO namespace_usage").WithArgs("other", -1, int64(-5)).WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	mock.ExpectExec(regexp.QuoteMeta(chunksSQL)).WithArgs("other", "notes/moved").WillReturnResult(pgxmock.NewResult("DELETE", 2))
 	mock.ExpectCommit()
-	namespace, slug, err = j.retireNote(context.Background(), decayRow{id: 9, namespace: "ns", slug: "notes/c"})
-	if err != nil || namespace != "other" || slug != "notes/moved" {
-		t.Fatalf("retired at %s/%s, err %v", namespace, slug, err)
+	namespace, slug, outcome, err = j.retireNote(context.Background(), rule, decayRow{id: 9, namespace: "ns", slug: "notes/c"})
+	if err != nil || namespace != "other" || slug != "notes/moved" || outcome != retired {
+		t.Fatalf("%v at %s/%s, err %v", outcome, namespace, slug, err)
+	}
+
+	// Note 10 no longer meets the condition, but is live (at a new key):
+	// rescued, with nothing written.
+	mock.ExpectBegin()
+	mock.ExpectQuery(retire).WithArgs("note", int64(10)).
+		WillReturnRows(pgxmock.NewRows([]string{"namespace", "slug", "content_length"}))
+	mock.ExpectQuery(live).WithArgs(int64(10)).WillReturnRows(pgxmock.NewRows([]string{"namespace", "slug"}).AddRow("ns", "notes/kept"))
+	mock.ExpectRollback()
+	namespace, slug, outcome, err = j.retireNote(context.Background(), rule, decayRow{id: 10, namespace: "ns", slug: "notes/d"})
+	if err != nil || namespace != "ns" || slug != "notes/kept" || outcome != rescued {
+		t.Fatalf("%v at %s/%s, err %v", outcome, namespace, slug, err)
+	}
+
+	// The read that names the outcome fails: an error, nothing written.
+	mock.ExpectBegin()
+	mock.ExpectQuery(retire).WithArgs("note", int64(11)).
+		WillReturnRows(pgxmock.NewRows([]string{"namespace", "slug", "content_length"}))
+	mock.ExpectQuery(live).WithArgs(int64(11)).WillReturnError(errors.New("connection reset"))
+	mock.ExpectRollback()
+	if _, _, _, err := j.retireNote(context.Background(), rule, decayRow{id: 11, namespace: "ns", slug: "notes/e"}); err == nil || err.Error() != "connection reset" {
+		t.Fatalf("err %v", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
