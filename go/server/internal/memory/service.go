@@ -486,6 +486,11 @@ type SearchResult struct {
 	CreatedAt  *string  `json:"created_at"`
 	Similarity *Float   `json:"similarity"`
 	ChunkCount BigCount `json:"chunk_count"`
+	// docID is the id of the note the search scored, 0 for a raw ingest (no
+	// document row). Only the background last_accessed stamp reads it.
+	// encoding/json skips unexported fields, so the response keys stay as
+	// they are.
+	docID int
 }
 
 // SearchResults is the search response. Mode is SearchModeVector, or
@@ -574,8 +579,12 @@ func (s *Service) Search(ctx context.Context, in SearchInput) (SearchResults, er
 		var created *time.Time
 		var sim *float64
 		var count int64
-		if err := rows.Scan(&r.SourceFile, &r.Heading, &r.ChunkText, &r.Namespace, &created, &sim, &count); err != nil {
+		var docID *int
+		if err := rows.Scan(&r.SourceFile, &r.Heading, &r.ChunkText, &r.Namespace, &created, &sim, &count, &docID); err != nil {
 			return SearchResults{}, err
+		}
+		if docID != nil {
+			r.docID = *docID
 		}
 		if created != nil {
 			iso := jsutil.DateISO(*created)
@@ -603,24 +612,32 @@ func (s *Service) Search(ctx context.Context, in SearchInput) (SearchResults, er
 // resets the decay age. It never delays or fails the search; a failure is
 // recorded in system_errors so a broken stamp is visible.
 //
+// The stamp matches the ids the search read, not the slugs. It runs after
+// the search returns, and by then a returned note can be deleted and another
+// note saved at its slug; a match by slug would stamp that note, which the
+// search did not return. A deleted note is not stamped. A raw-ingest result
+// has no document row and is left out.
+//
 // GREATEST keeps a newer stamp: NOW() is the time the statement began, and
 // when it waits for the row lock of another write that stamps the row (an
 // edit, a read, another search), that write's later time is on the row
 // when the wait ends.
 func (s *Service) stampLastAccessed(results []SearchResult) {
-	namespaces := make([]string, len(results))
-	files := make([]string, len(results))
-	for i, r := range results {
-		namespaces[i] = r.Namespace
-		files[i] = r.SourceFile
+	var ids []int
+	for _, r := range results {
+		if r.docID != 0 {
+			ids = append(ids, r.docID)
+		}
+	}
+	if len(ids) == 0 {
+		return
 	}
 	db.Background(func(ctx context.Context) {
 		_, err := s.DB.Exec(ctx,
-			`UPDATE documents d
-         SET last_accessed = GREATEST(d.last_accessed, NOW())
-         FROM (SELECT unnest($1::text[]) AS ns, unnest($2::text[]) AS sf) t
-         WHERE d.namespace = t.ns AND LOWER(d.slug) = LOWER(t.sf) AND d.deleted_at IS NULL`,
-			namespaces, files)
+			`UPDATE documents
+         SET last_accessed = GREATEST(last_accessed, NOW())
+         WHERE id = ANY($1) AND deleted_at IS NULL`,
+			ids)
 		if err != nil && s.Errors != nil {
 			s.Errors.Record(ctx, "", "memory", "LAST_ACCESSED_STAMP_FAILED", map[string]string{"error": err.Error()})
 		}

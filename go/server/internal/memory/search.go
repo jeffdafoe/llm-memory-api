@@ -288,7 +288,11 @@ func buildScored(in SearchInput, cfg searchConfig, cleaned, vector string) (stri
 		rowFilter = "AND (" + match + ")"
 	}
 
-	score := `SELECT mc.source_file, mc.heading, mc.chunk_text, mc.namespace, d.created_at,
+	// d.id is the note the row was scored from (NULL for a raw ingest). It
+	// goes to the background last_accessed stamp, so the stamp lands on this
+	// note even if the slug holds a different note by the time it runs. It is
+	// not in the search's JSON.
+	score := `SELECT mc.source_file, mc.heading, mc.chunk_text, mc.namespace, d.created_at, d.id AS doc_id,
                    (` + base + ` + ` + filenameBoost + ` + ` + bm25Boost + ` + ` + accessBoost + `)
                    * ` + decay + ` * ` + kindWeight + ` AS similarity
             FROM memory_chunks mc
@@ -316,9 +320,9 @@ func buildScored(in SearchInput, cfg searchConfig, cleaned, vector string) (stri
 	}
 
 	sql := `
-        SELECT source_file, heading, chunk_text, namespace, created_at, similarity, chunk_count
+        SELECT source_file, heading, chunk_text, namespace, created_at, similarity, chunk_count, doc_id
         FROM (
-            SELECT source_file, heading, chunk_text, namespace, created_at, similarity,
+            SELECT source_file, heading, chunk_text, namespace, created_at, similarity, doc_id,
                    ROW_NUMBER() OVER (PARTITION BY namespace, source_file ORDER BY similarity DESC) AS rn,
                    COUNT(*) OVER (PARTITION BY namespace, source_file) AS chunk_count
             FROM (
