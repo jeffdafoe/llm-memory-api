@@ -87,12 +87,12 @@
      ]
     },
     {
-     "match": "INSERT INTO namespace_usage",
-     "rowCount": 1
-    },
-    {
      "match": "DELETE FROM memory_chunks",
      "rowCount": 2
+    },
+    {
+     "match": "INSERT INTO namespace_usage",
+     "rowCount": 1
     },
     {
      "match": "SELECT namespace, slug, deleted_at IS NULL FROM documents WHERE id = $1 FOR UPDATE",
@@ -240,18 +240,18 @@
      ]
     },
     {
-     "sql": "\n        INSERT INTO namespace_usage (namespace, note_count, total_bytes, updated_at)\n        VALUES ($1, $2, $3, NOW())\n        ON CONFLICT (namespace) DO UPDATE SET\n            note_count = GREATEST(0, namespace_usage.note_count + $2),\n            total_bytes = GREATEST(0, namespace_usage.total_bytes + $3),\n            updated_at = NOW()\n    ",
-     "params": [
-      "agent-a",
-      "-1",
-      "-120"
-     ]
-    },
-    {
      "sql": "DELETE FROM memory_chunks WHERE namespace = $1 AND LOWER(source_file) = LOWER($2)",
      "params": [
       "agent-a",
       "notes/old"
+     ]
+    },
+    {
+     "sql": "\n        INSERT INTO namespace_usage (namespace, note_count, total_bytes, updated_at)\n        VALUES ($1, GREATEST(0, $2::integer), GREATEST(0, $3::bigint), NOW())\n        ON CONFLICT (namespace) DO UPDATE SET\n            note_count = GREATEST(0, namespace_usage.note_count + $2),\n            total_bytes = GREATEST(0, namespace_usage.total_bytes + $3),\n            updated_at = NOW()\n    ",
+     "params": [
+      "agent-a",
+      "-1",
+      "-120"
      ]
     },
     {
@@ -294,7 +294,7 @@
      ]
     },
     {
-     "sql": "\n        INSERT INTO namespace_usage (namespace, note_count, total_bytes, updated_at)\n        VALUES ($1, $2, $3, NOW())\n        ON CONFLICT (namespace) DO UPDATE SET\n            note_count = GREATEST(0, namespace_usage.note_count + $2),\n            total_bytes = GREATEST(0, namespace_usage.total_bytes + $3),\n            updated_at = NOW()\n    ",
+     "sql": "\n        INSERT INTO namespace_usage (namespace, note_count, total_bytes, updated_at)\n        VALUES ($1, GREATEST(0, $2::integer), GREATEST(0, $3::bigint), NOW())\n        ON CONFLICT (namespace) DO UPDATE SET\n            note_count = GREATEST(0, namespace_usage.note_count + $2),\n            total_bytes = GREATEST(0, namespace_usage.total_bytes + $3),\n            updated_at = NOW()\n    ",
      "params": [
       "agent-a",
       "-2",
@@ -302,7 +302,7 @@
      ]
     },
     {
-     "sql": "\n        INSERT INTO namespace_usage (namespace, note_count, total_bytes, updated_at)\n        VALUES ($1, $2, $3, NOW())\n        ON CONFLICT (namespace) DO UPDATE SET\n            note_count = GREATEST(0, namespace_usage.note_count + $2),\n            total_bytes = GREATEST(0, namespace_usage.total_bytes + $3),\n            updated_at = NOW()\n    ",
+     "sql": "\n        INSERT INTO namespace_usage (namespace, note_count, total_bytes, updated_at)\n        VALUES ($1, GREATEST(0, $2::integer), GREATEST(0, $3::bigint), NOW())\n        ON CONFLICT (namespace) DO UPDATE SET\n            note_count = GREATEST(0, namespace_usage.note_count + $2),\n            total_bytes = GREATEST(0, namespace_usage.total_bytes + $3),\n            updated_at = NOW()\n    ",
      "params": [
       "agent-b",
       "-1",
@@ -1080,10 +1080,6 @@
      ]
     },
     {
-     "match": "INSERT INTO namespace_usage",
-     "rowCount": 1
-    },
-    {
      "match": "DELETE FROM memory_chunks",
      "error": "could not serialize access"
     },
@@ -1118,11 +1114,11 @@
      ]
     },
     {
-     "match": "INSERT INTO namespace_usage",
+     "match": "DELETE FROM memory_chunks",
      "rowCount": 1
     },
     {
-     "match": "DELETE FROM memory_chunks",
+     "match": "INSERT INTO namespace_usage",
      "rowCount": 1
     }
    ],
@@ -1182,14 +1178,6 @@
      ]
     },
     {
-     "sql": "\n        INSERT INTO namespace_usage (namespace, note_count, total_bytes, updated_at)\n        VALUES ($1, $2, $3, NOW())\n        ON CONFLICT (namespace) DO UPDATE SET\n            note_count = GREATEST(0, namespace_usage.note_count + $2),\n            total_bytes = GREATEST(0, namespace_usage.total_bytes + $3),\n            updated_at = NOW()\n    ",
-     "params": [
-      "agent-a",
-      "-1",
-      "-5"
-     ]
-    },
-    {
      "sql": "DELETE FROM memory_chunks WHERE namespace = $1 AND LOWER(source_file) = LOWER($2)",
      "params": [
       "agent-a",
@@ -1217,18 +1205,18 @@
      ]
     },
     {
-     "sql": "\n        INSERT INTO namespace_usage (namespace, note_count, total_bytes, updated_at)\n        VALUES ($1, $2, $3, NOW())\n        ON CONFLICT (namespace) DO UPDATE SET\n            note_count = GREATEST(0, namespace_usage.note_count + $2),\n            total_bytes = GREATEST(0, namespace_usage.total_bytes + $3),\n            updated_at = NOW()\n    ",
-     "params": [
-      "agent-a",
-      "-1",
-      "0"
-     ]
-    },
-    {
      "sql": "DELETE FROM memory_chunks WHERE namespace = $1 AND LOWER(source_file) = LOWER($2)",
      "params": [
       "agent-a",
       "notes/c"
+     ]
+    },
+    {
+     "sql": "\n        INSERT INTO namespace_usage (namespace, note_count, total_bytes, updated_at)\n        VALUES ($1, GREATEST(0, $2::integer), GREATEST(0, $3::bigint), NOW())\n        ON CONFLICT (namespace) DO UPDATE SET\n            note_count = GREATEST(0, namespace_usage.note_count + $2),\n            total_bytes = GREATEST(0, namespace_usage.total_bytes + $3),\n            updated_at = NOW()\n    ",
+     "params": [
+      "agent-a",
+      "-1",
+      "0"
      ]
     }
    ],

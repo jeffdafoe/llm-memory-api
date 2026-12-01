@@ -44,19 +44,37 @@ import (
 //     agent_configuration row (FOR SHARE);
 //  4. the ingest's per-file lock (memory ingestLockClass);
 //  5. memory_chunks rows;
-//  6. namespace_usage rows. A Move to another namespace moves its usage
-//     counters in its transaction, the two rows (moveUsage), and
-//     conversation retention credits each namespace it retired notes in
-//     (cleanup.Job.retireStage); both write their rows in namespace order
-//     (Go string order, strings.Compare). The actor delete's order is
-//     below. The other usage writes take one row in a transaction.
+//  6. namespace_usage rows, last. Every usage write happens inside the
+//     transaction that changes the documents, after its document and chunk
+//     writes, as the last row lock: Save, Delete, Restore and Edit
+//     (addUsage), a Move to another namespace (moveUsage), the decay retire
+//     (cleanup.Job.retireNote) and conversation retention
+//     (cleanup.Job.retireStage). A write with two or more usage rows takes
+//     them in namespace order (Go string order, strings.Compare): Move's two
+//     rows, and retention's one row per namespace it retired notes in. The
+//     other usage writes take one row. After its first usage row a write
+//     waits for nothing but a later usage row in that order, and then
+//     commits; so among these writes the usage rows add no cycle. This is
+//     not a global order: the actor delete takes its usage rows before
+//     other locks (below), and older cycles over documents and chunks rows
+//     remain, which the actor delete retries. The
+//     waits are not short in every case: writes in one namespace queue on
+//     its row, each until the one ahead commits, and the one ahead can be
+//     a Move or retention waiting for its next usage row, or the actor
+//     delete (below). A waiting write keeps its earlier locks while it
+//     waits.
 //
 // The actor delete then deletes its namespaces' chunks before their
 // documents, against 3 and 5; it can, because its exclusive lock keeps out
 // every write that takes the folder-move lock. It deletes the usage rows of
 // its namespaces in the order it reads them, not namespace order, each
-// after that namespace's documents. The exclusive lock keeps out every
-// Move that touches those namespaces. Retention takes no folder-move lock,
+// after that namespace's documents, so it holds a usage row while it goes
+// on to the next namespace. The exclusive lock keeps out every Save,
+// Restore and Move that touches those namespaces. Delete and Edit take no
+// folder-move lock, but each locks its note's documents row before its
+// usage row, and the delete has deleted every documents row of a namespace
+// before it takes that namespace's usage row: such a write waits at the
+// documents row and holds no usage row. Retention takes no folder-move lock,
 // but it holds the documents rows it retires in a namespace before it
 // takes that namespace's usage row, so the delete waits at that
 // namespace's documents and never holds a usage row retention holds or

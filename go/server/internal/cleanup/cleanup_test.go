@@ -237,7 +237,7 @@ func TestDecayNoteFailureRollsBackThatNoteOnly(t *testing.T) {
 	mock.ExpectQuery(lock).WithArgs(int64(7)).WillReturnRows(pgxmock.NewRows(lockCols).AddRow("ns", "notes/a", true))
 	mock.ExpectQuery(retire).WithArgs("note", int64(7)).
 		WillReturnRows(pgxmock.NewRows(retireCols).AddRow("ns", "notes/a", int64Ptr(40)))
-	mock.ExpectExec("INSERT INTO namespace_usage").WithArgs("ns", -1, int64(-40)).WillReturnResult(pgxmock.NewResult("INSERT", 1))
+	// The chunk delete comes before the credit, which it never reaches.
 	mock.ExpectExec(regexp.QuoteMeta(chunksSQL)).WithArgs("ns", "notes/a").WillReturnError(errors.New("disk full"))
 	mock.ExpectRollback()
 	if _, _, _, err := j.retireNote(context.Background(), rule, decayRow{id: 7, namespace: "ns", slug: "notes/a"}); err == nil {
@@ -268,8 +268,8 @@ func TestDecayNoteFailureRollsBackThatNoteOnly(t *testing.T) {
 	mock.ExpectQuery(lock).WithArgs(int64(9)).WillReturnRows(pgxmock.NewRows(lockCols).AddRow("other", "notes/moved", true))
 	mock.ExpectQuery(retire).WithArgs("note", int64(9)).
 		WillReturnRows(pgxmock.NewRows(retireCols).AddRow("other", "notes/moved", int64Ptr(5)))
-	mock.ExpectExec("INSERT INTO namespace_usage").WithArgs("other", -1, int64(-5)).WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	mock.ExpectExec(regexp.QuoteMeta(chunksSQL)).WithArgs("other", "notes/moved").WillReturnResult(pgxmock.NewResult("DELETE", 2))
+	mock.ExpectExec("INSERT INTO namespace_usage").WithArgs("other", -1, int64(-5)).WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	mock.ExpectCommit()
 	namespace, slug, outcome, err = j.retireNote(context.Background(), rule, decayRow{id: 9, namespace: "ns", slug: "notes/c"})
 	if err != nil || namespace != "other" || slug != "notes/moved" || outcome != retired {
