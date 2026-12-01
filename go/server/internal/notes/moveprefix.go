@@ -44,13 +44,27 @@ import (
 //     agent_configuration row (FOR SHARE);
 //  4. the ingest's per-file lock (memory ingestLockClass);
 //  5. memory_chunks rows;
-//  6. namespace_usage rows: a Move to another namespace moves its usage
-//     counters in its transaction, the two rows in namespace order
-//     (moveUsage).
+//  6. namespace_usage rows. A Move to another namespace moves its usage
+//     counters in its transaction, the two rows (moveUsage), and
+//     conversation retention credits each namespace it retired notes in
+//     (cleanup.Job.retireStage); both write their rows in namespace order
+//     (Go string order, strings.Compare). The actor delete's order is
+//     below. The other usage writes take one row in a transaction.
 //
 // The actor delete then deletes its namespaces' chunks before their
 // documents, against 3 and 5; it can, because its exclusive lock keeps out
-// every write that takes the folder-move lock. It reads the namespaces before
+// every write that takes the folder-move lock. It deletes the usage rows of
+// its namespaces in the order it reads them, not namespace order, each
+// after that namespace's documents. The exclusive lock keeps out every
+// Move that touches those namespaces. Retention takes no folder-move lock,
+// but it holds the documents rows it retires in a namespace before it
+// takes that namespace's usage row, so the delete waits at that
+// namespace's documents and never holds a usage row retention holds or
+// waits for. The two can still deadlock over documents and chunks rows,
+// even in one namespace: retention holds a note's row and waits for its
+// chunks, which the delete holds while it waits for the row. Postgres then
+// rolls one back, and the delete runs again (below) or retention runs
+// again at its next pass. It reads the namespaces before
 // the lock without a row lock, and starts again when the actor's virtual
 // agents changed before it locked their rows.
 //
