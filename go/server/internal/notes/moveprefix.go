@@ -63,6 +63,34 @@ import (
 // registration or an admin create (the new actor). Without that, a save
 // that reads after the delete's commit sees a name no actor holds and
 // writes; with it, the save is held to the read its caller made.
+// A route that writes into a namespace for its caller reads the
+// namespace's actor before its access check (memory.ReadTargetActor) and
+// passes it on: the REST and MCP note save and move, the admin note save
+// and move, the plain memory ingest route (SaveInput.NamespaceActorID,
+// MoveInput.TargetActorID, memory.IngestFence), and the note-share create.
+// In the caller's own namespace each of these routes passes the caller's
+// session actor id instead of a read by name (the session gives the id and
+// the name together), so a self-write is held to the caller's own account.
+//
+// The grant re-check. Such a route's access check reads the caller's
+// grants before the write's transaction, with no lock, and the delete
+// removes the grants on the namespace and the shares out of it. A grantee
+// whose check saw the grant before the commit but whose owner read came
+// after it (a check answered from grants cached before the commit, which
+// the delete clears only after it) would write. So the same writes, when they
+// write for a caller (SaveInput.Writer, MoveInput.Writer, the IngestFence
+// writer, the share create), check the caller's access again against the
+// database under the lock, right after the owner check
+// (permissions.RecheckAccess): a grant on the namespace or a wildcard
+// grant with the operation's flag, or, for the admin and MCP note save, a
+// live share of the slug; a Move checks its target and its source. Nothing
+// left: 403, nothing written. This holds against the actor delete, which
+// holds the lock exclusive; a plain grant revoke takes no lock the write
+// holds, so one that commits after the re-check does not stop the write. A write into
+// the caller's own namespace is not checked again, and a wildcard grant,
+// which the delete does not remove, still passes; for those the owner check
+// is the fence.
+//
 // Under the shared lock the delete has either not started, and then waits
 // for the write and removes its row, or has committed, and the check
 // refuses. A name no actor held at the read is not checked: such a
@@ -80,7 +108,8 @@ import (
 // The lock order, in each transaction:
 //  1. the folder-move lock (several namespaces in the order of their keys);
 //     nothing comes before it. The erasure fence's check of the actors
-//     comes right after it; it is a plain read and takes no row lock;
+//     and the re-check of the writer's grant come right after it; they
+//     are plain reads and take no row lock;
 //  2. the actor delete's actors rows (FOR UPDATE). A save waits for them
 //     while it holds the lock shared: the foreign-key check of
 //     created_by_actor_id waits for a locked actors row;

@@ -87,6 +87,21 @@ func ReadNamespaceOwners(ctx context.Context, q querier, namespaces ...string) (
 	return owners, rows.Err()
 }
 
+// ReadTargetActor is ReadNamespaceOwners for one namespace: the id of the
+// actor that holds it, or 0 when no actor does. A route that writes into a
+// namespace for its caller reads it before its access check and passes it
+// to the write (notes.SaveInput.NamespaceActorID, notes.MoveInput
+// TargetActorID, IngestFence), so that the owner check compares with a
+// read made before the check that depends on the namespace (see
+// CheckNamespaceOwners: each write reads as early as it can).
+func ReadTargetActor(ctx context.Context, q querier, namespace string) (int, error) {
+	owners, err := ReadNamespaceOwners(ctx, q, namespace)
+	if err != nil {
+		return 0, err
+	}
+	return owners[namespace], nil
+}
+
 // CheckNamespaceOwners refuses a write (409, nothing written) when an actor
 // in owners no longer holds its namespace. The caller holds the folder-move
 // lock of each of those namespaces, shared, in tx.

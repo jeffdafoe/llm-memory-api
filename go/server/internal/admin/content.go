@@ -82,6 +82,22 @@ func (rt *ContentRoutes) requireAccess(r *http.Request, namespace string, op per
 	return rt.Namespaces.RequireAccess(r.Context(), id, name, namespace, op)
 }
 
+// targetActor is the id of the actor that holds namespace, which a route
+// that writes there reads before its access check (memory.ReadTargetActor
+// says why), or 0 when no actor holds it. In the caller's own namespace it
+// is the caller's session id, not a read by name: the session gives the id
+// and the name together, so the write is held to the caller's own account.
+// A delete of that account then refuses the write (409), also when the name
+// was registered again since, and the write's access re-check, which skips
+// the caller's own namespace, never has to stand in for it.
+func (rt *ContentRoutes) targetActor(r *http.Request, namespace string) (int, error) {
+	id, name := caller(r)
+	if id != 0 && name == namespace {
+		return id, nil
+	}
+	return memory.ReadTargetActor(r.Context(), rt.DB, namespace)
+}
+
 // readable is getReadableNamespaces for the caller: nil and all true for a
 // wildcard reader (Node's null).
 func (rt *ContentRoutes) readable(r *http.Request) (namespaces []string, all bool, err error) {
