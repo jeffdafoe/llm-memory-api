@@ -73,8 +73,8 @@ func memoryStore() *config.Store {
 
 // waitFor polls cond until it holds, or fails the test after 5 seconds. The
 // services do part of a request's work after it returns, on another
-// goroutine (the last_accessed stamp, the re-index, the chunk delete, the
-// usage counters); the retire must not start before that work lands, or the
+// goroutine (the last_accessed stamp, the re-index, the chunk delete); the
+// retire must not start before that work lands, or the
 // test would check a race and not the retire.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()

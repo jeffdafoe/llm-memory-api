@@ -44,13 +44,45 @@ import (
 //     agent_configuration row (FOR SHARE);
 //  4. the ingest's per-file lock (memory ingestLockClass);
 //  5. memory_chunks rows;
-//  6. namespace_usage rows: a Move to another namespace moves its usage
-//     counters in its transaction, the two rows in namespace order
-//     (moveUsage).
+//  6. namespace_usage rows, last. Every usage write happens inside the
+//     transaction that changes the documents, after its document and chunk
+//     writes, as the last row lock: Save, Delete, Restore and Edit
+//     (addUsage), a Move to another namespace (moveUsage), the decay retire
+//     (cleanup.Job.retireNote) and conversation retention
+//     (cleanup.Job.retireStage). A write with two or more usage rows takes
+//     them in namespace order (Go string order, strings.Compare): Move's two
+//     rows, and retention's one row per namespace it retired notes in. The
+//     other usage writes take one row. After its first usage row a write
+//     waits for nothing but a later usage row in that order, and then
+//     commits; so among these writes the usage rows add no cycle. This is
+//     not a global order: the actor delete takes its usage rows before
+//     other locks (below), and older cycles over documents and chunks rows
+//     remain, which the actor delete retries. The
+//     waits are not short in every case: writes in one namespace queue on
+//     its row, each until the one ahead commits, and the one ahead can be
+//     a Move or retention waiting for its next usage row, or the actor
+//     delete (below). A waiting write keeps its earlier locks while it
+//     waits.
 //
 // The actor delete then deletes its namespaces' chunks before their
 // documents, against 3 and 5; it can, because its exclusive lock keeps out
-// every write that takes the folder-move lock. It reads the namespaces before
+// every write that takes the folder-move lock. It deletes the usage rows of
+// its namespaces in the order it reads them, not namespace order, each
+// after that namespace's documents, so it holds a usage row while it goes
+// on to the next namespace. The exclusive lock keeps out every Save,
+// Restore and Move that touches those namespaces. Delete and Edit take no
+// folder-move lock, but each locks its note's documents row before its
+// usage row, and the delete has deleted every documents row of a namespace
+// before it takes that namespace's usage row: such a write waits at the
+// documents row and holds no usage row. Retention takes no folder-move lock,
+// but it holds the documents rows it retires in a namespace before it
+// takes that namespace's usage row, so the delete waits at that
+// namespace's documents and never holds a usage row retention holds or
+// waits for. The two can still deadlock over documents and chunks rows,
+// even in one namespace: retention holds a note's row and waits for its
+// chunks, which the delete holds while it waits for the row. Postgres then
+// rolls one back, and the delete runs again (below) or retention runs
+// again at its next pass. It reads the namespaces before
 // the lock without a row lock, and starts again when the actor's virtual
 // agents changed before it locked their rows.
 //
@@ -58,14 +90,21 @@ import (
 // caller holds a transaction open while it calls one of these writes
 // (Save's re-index runs after its commit), so an exclusive holder and a
 // write cannot deadlock over the rows of a locked namespace: whichever gets
-// the namespace lock first runs to its commit. The rule does not cover rows
-// outside the locked namespaces: the actor delete also clears
-// created_by_actor_id on documents in other namespaces, whose locks it
-// does not take, and can deadlock there with a writer that locks those
-// rows in another order (another actor delete, for one). A write that found its row before the lock checks it again
-// under the lock: the ingest re-reads the note's namespace and starts again
-// when it changed, Save's upsert and Restore write only a row still at
-// their namespace and slug.
+// the namespace lock first runs to its commit. A write that found its row
+// before the lock checks it again under the lock: the ingest re-reads the
+// note's namespace and starts again when it changed, Save's upsert and
+// Restore write only a row still at their namespace and slug.
+//
+// The order does not cover the actor delete's other rows. It also clears
+// created_by_actor_id on documents in namespaces whose locks it does not
+// take, and removes the actor's rows in many other tables (chat, mail,
+// discussions, permissions, logs), which other writers lock in their own
+// orders: another actor delete, a document creation or a write that names
+// the actor, a purge job over many actors. Such a pair can deadlock. The
+// delete does not order itself against them; it runs again instead
+// (admin.actorsDelete): an attempt that fails with "deadlock detected", or
+// with a foreign-key error from a row another actor added during the
+// attempt, is rolled back whole and run again, up to three attempts in all.
 const moveFolderLockClass = memory.MoveFolderLockClass
 
 // PrefixConflict is a live note at a destination slug of a prefix move.

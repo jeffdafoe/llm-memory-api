@@ -1,8 +1,8 @@
 // Package notes is the documents service: save, list, read, delete, restore,
 // edit and move notes (Node's services/documents.js). Every write keeps the
 // note's search chunks (memory package) and the namespace usage counters in
-// step, in the background, except a move to another namespace, which moves
-// its usage counters in its own transaction (moveUsage).
+// step. The usage counters change inside the transaction of the write that
+// changes the note (addUsage, moveUsage).
 package notes
 
 import (
@@ -124,22 +124,46 @@ func (s *Service) recordFailure(code, namespace, slug string, fn func(ctx contex
 
 // usageSQL adds $2 notes and $3 bytes to the namespace_usage row of
 // namespace $1. Each counter stops at zero: a delta that would take it
-// below zero is lost, not kept for later.
+// below zero is lost, not kept for later. A namespace with no row gets one
+// with the deltas, each at least zero, so a credit to a namespace whose row
+// is missing gives a row at zero, not a negative one; DO UPDATE adds the raw
+// deltas. The casts give the parameters the column types (integer, bigint):
+// next to the literal 0 in GREATEST, Postgres would otherwise type $3 as
+// integer, and a byte delta past 2^31 - 1 would fail.
 const usageSQL = `
         INSERT INTO namespace_usage (namespace, note_count, total_bytes, updated_at)
-        VALUES ($1, $2, $3, NOW())
+        VALUES ($1, GREATEST(0, $2::integer), GREATEST(0, $3::bigint), NOW())
         ON CONFLICT (namespace) DO UPDATE SET
             note_count = GREATEST(0, namespace_usage.note_count + $2),
             total_bytes = GREATEST(0, namespace_usage.total_bytes + $3),
             updated_at = NOW()
     `
 
-// updateUsage moves the namespace_usage counters in the background. Usage
-// tracking never blocks or fails a note operation; a failure is dropped.
-func (s *Service) updateUsage(namespace string, countDelta, bytesDelta int) {
-	db.Background(func(ctx context.Context) {
-		s.DB.Exec(ctx, usageSQL, namespace, countDelta, bytesDelta)
-	})
+// addUsage adds countDelta notes and bytesDelta bytes to namespace's usage
+// counters, inside tx, the transaction that changes the note.
+//
+// Each write of a note charges or credits its namespace in its own
+// transaction, after its document and chunk writes, as the last row lock it
+// takes. The counters then change in the order the writes commit. When they
+// changed in the background after the commit, two writes of one note were
+// not ordered: a delete's credit could land before the save's charge, stop
+// at zero, and the charge after it left the namespace counting a note it
+// does not hold. A failure here fails the write.
+//
+// The cost: the usage row stays locked from this statement to the commit,
+// so a write waits for every write ahead of it on its namespace's row to
+// commit, and holds its own earlier locks (its documents row, and for Save
+// and Restore the folder-move lock shared) while it waits. The writer ahead
+// can itself wait: a Move or the retention job on its next usage row, and
+// the admin actor delete, which holds a usage row through its later
+// namespaces. For the writes that take their usage rows last (these, Move,
+// the decay retire, retention), the waits on usage rows form no cycle. The
+// actor delete does not take them last; notes.moveFolderLockClass says why
+// it cannot close a cycle through them either, and which older cycles over
+// documents and chunks rows it retries.
+func addUsage(ctx context.Context, tx pgx.Tx, namespace string, countDelta, bytesDelta int) error {
+	_, err := tx.Exec(ctx, usageSQL, namespace, countDelta, bytesDelta)
+	return err
 }
 
 // moveUsage moves note id's count and bytes from namespace from to
@@ -180,7 +204,7 @@ func moveUsage(ctx context.Context, tx pgx.Tx, id int, from, to string) error {
 		deltas[0], deltas[1] = deltas[1], deltas[0]
 	}
 	for _, d := range deltas {
-		if _, err := tx.Exec(ctx, usageSQL, d.namespace, d.count, d.bytes); err != nil {
+		if err := addUsage(ctx, tx, d.namespace, d.count, d.bytes); err != nil {
 			return err
 		}
 	}
@@ -297,8 +321,9 @@ func scanSaved(row pgx.Row) (SavedNote, error) {
 }
 
 // Save creates a note, or with Upsert overwrites the live one at its slug.
-// Afterwards, in the background: the note is indexed for search, the usage
-// counters move, and enrichment runs when it is turned on.
+// The usage counters move in its transaction (addUsage). Afterwards, in the
+// background: the note is indexed for search, and enrichment runs when it
+// is turned on.
 func (s *Service) Save(ctx context.Context, in SaveInput) (SavedNote, error) {
 	return s.save(ctx, in, 1)
 }
@@ -467,14 +492,15 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int) (SavedNot
 			return SavedNote{}, err
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
+	countDelta, bytesDelta := 1, contentLength
+	if existing {
+		countDelta, bytesDelta = 0, contentLength-existingLength
+	}
+	if err := addUsage(ctx, tx, in.Namespace, countDelta, bytesDelta); err != nil {
 		return SavedNote{}, err
 	}
-
-	if existing {
-		s.updateUsage(in.Namespace, 0, contentLength-existingLength)
-	} else {
-		s.updateUsage(in.Namespace, 1, contentLength)
+	if err := tx.Commit(ctx); err != nil {
+		return SavedNote{}, err
 	}
 
 	if doc.CreatedBy, err = s.createdByName(ctx, doc.CreatedByActorID); err != nil {
@@ -772,15 +798,16 @@ func (s *Service) Delete(ctx context.Context, namespace, slug string, expectedUp
 	if _, err := tx.Exec(ctx, "DELETE FROM memory_chunks WHERE namespace = $1 AND LOWER(source_file) = LOWER($2)", namespace, slug); err != nil {
 		return Deleted{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return Deleted{}, err
-	}
-
 	bytes := 0
 	if length != nil {
 		bytes = *length
 	}
-	s.updateUsage(namespace, -1, -bytes)
+	if err := addUsage(ctx, tx, namespace, -1, -bytes); err != nil {
+		return Deleted{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Deleted{}, err
+	}
 	s.broadcast(namespace, slug, "deleted")
 	return Deleted{Deleted: true, Slug: slug}, nil
 }
@@ -861,10 +888,12 @@ func (s *Service) Restore(ctx context.Context, namespace, slug string) (Restored
 		}
 		return Restored{}, err
 	}
+	if err := addUsage(ctx, tx, namespace, 1, bytes); err != nil {
+		return Restored{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return Restored{}, err
 	}
-	s.updateUsage(namespace, 1, bytes)
 	s.broadcast(namespace, slug, "restored")
 	return r, nil
 }
@@ -974,10 +1003,18 @@ func (s *Service) Edit(ctx context.Context, in EditInput) (Edited, error) {
 		}
 	}
 
+	// The update and its usage delta are one transaction (addUsage).
+	// Rollback after Commit is a no-op; the uncancelled context lets it run
+	// if ctx is cancelled mid-edit.
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return Edited{}, err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
 	// Only the live row: soft-deleted copies of the slug are the note's
 	// restore points, and writing into them would make every restore give
 	// back today's content.
-	rows, err := s.DB.Query(ctx, `
+	rows, err := tx.Query(ctx, `
         UPDATE documents d
         SET content = $1, updated_at = NOW()
         WHERE d.namespace = $2 AND LOWER(d.slug) = LOWER($3) AND d.deleted_at IS NULL
@@ -990,11 +1027,18 @@ func (s *Service) Edit(ctx context.Context, in EditInput) (Edited, error) {
 	if err != nil {
 		return Edited{}, err
 	}
+	if found {
+		if err := addUsage(ctx, tx, in.Namespace, 0, delta); err != nil {
+			return Edited{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Edited{}, err
+	}
 	// No row means the note was deleted after the Read above: nothing was
 	// written, so the usage, the index and listeners are left alone. A
 	// re-index here would bring back chunks for a deleted note.
 	if found {
-		s.updateUsage(in.Namespace, 0, delta)
 		if note.CreatedBy, err = s.createdByName(ctx, note.CreatedByActorID); err != nil {
 			return Edited{}, err
 		}

@@ -25,9 +25,10 @@ import (
 // says when they run.
 
 // usageGate holds every namespace_usage write made on the pool, outside a
-// transaction, until Open: the background usage writes (updateUsage).
-// Writes inside a transaction pass. A usage write that runs late is then
-// in the test's control, not the scheduler's.
+// transaction, until Open. Writes inside a transaction pass. Every notes
+// usage write is now in its transaction (addUsage); the gate holds any
+// that runs after a commit, on the pool, so a test that reads the counters
+// right after a write fails when the write's usage is not in by then.
 type usageGate struct {
 	db.DB
 	open     chan struct{}
@@ -153,9 +154,8 @@ func TestMoveChargesTheTargetBeforeARetireThere(t *testing.T) {
 	wantUsage(t, pool, "after the retire", map[string][2]int64{"src": {0, 0}, "dst": {0, 0}})
 }
 
-// The same with a delete_note of the moved note. Delete's own credit runs
-// in the background after its commit; the move's charge is already in, so
-// the credit takes dst back to 0.
+// The same with a delete_note of the moved note. Delete's credit is in
+// its own transaction, after the move's charge, so it takes dst back to 0.
 func TestMoveChargesTheTargetBeforeADeleteThere(t *testing.T) {
 	pool := testutil.ScratchDB(t, deletedCopiesSchema)
 	ctx := testContext(t)
@@ -171,11 +171,8 @@ func TestMoveChargesTheTargetBeforeADeleteThere(t *testing.T) {
 	if _, err := s.Delete(ctx, "dst", "notes/b", nil); err != nil {
 		t.Fatal(err)
 	}
-
-	// Delete's credit is the one background usage write; let it run.
-	gate.Open()
-	gate.waitSettled(t, 1)
 	wantUsage(t, pool, "after the delete", map[string][2]int64{"src": {0, 0}, "dst": {0, 0}})
+	noLateUsage(t, gate)
 }
 
 // usageHookDB calls hook before each namespace_usage write made inside a
@@ -212,10 +209,13 @@ func (t usageHookTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.
 	return t.Tx.Exec(ctx, sql, args...)
 }
 
-// backendPID is the Postgres backend of tx's connection.
+// backendPID is the Postgres backend of tx's connection. The query has its
+// own bound, so a stuck connection fails the test instead of hanging it.
 func backendPID(tx pgx.Tx) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	var pid int
-	err := tx.QueryRow(context.Background(), "SELECT pg_backend_pid()").Scan(&pid)
+	err := tx.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid)
 	return pid, err
 }
 
@@ -228,7 +228,7 @@ func waitBlockedBy(t *testing.T, pool *pgxpool.Pool, waiter, holder int, done <-
 	for time.Now().Before(deadline) {
 		select {
 		case <-done:
-			t.Fatal("the second move finished without waiting for the first")
+			t.Fatal("the second write finished without waiting for the first")
 		default:
 		}
 		var blocked bool
@@ -244,7 +244,7 @@ func waitBlockedBy(t *testing.T, pool *pgxpool.Pool, waiter, holder int, done <-
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("the second move did not wait on the first move's usage row")
+	t.Fatal("the second write did not wait on the first write's usage row")
 }
 
 // Two moves in opposite directions, a → b and b → a, each of its own note.

@@ -54,8 +54,8 @@ func upsertSaving(t *testing.T, meta string, enricher Enricher) (*Service, pgxmo
 	mock.ExpectQuery("UPDATE documents").WithArgs("T", "body", 7, "context", "agent-a", "context/x").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "namespace", "slug", "title", "created_by_actor_id", "created_at", "updated_at", "metadata", "extension"}).
 			AddRow(7, "agent-a", "context/x", "T", (*int)(nil), &now, &now, []byte(meta), (*string)(nil)))
-	mock.ExpectCommit()
 	mock.ExpectExec("INSERT INTO namespace_usage").WithArgs("agent-a", 0, 0).WillReturnResult(pgxmock.NewResult("INSERT", 1))
+	mock.ExpectCommit()
 	store := config.NewStore()
 	store.Set("note_maximum_size", "512000")
 	// context/ notes are not chunked, so the ingest touches nothing.
