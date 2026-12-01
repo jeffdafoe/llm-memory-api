@@ -269,7 +269,12 @@ var actorDeleteSteps = []string{
 // actorNamespaceDeleteSteps are the rows keyed by the actor's namespace (its
 // name) rather than its id, so no foreign key reaches them (GDPR Art. 17,
 // LLM-1022). The grants matter beyond tidiness: a grant left on the namespace
-// would apply to a later account that signs up with the same name.
+// would apply to a later account that signs up with the same name. Every
+// write that adds such a row checks under the namespace's folder-move lock
+// that the actor it read still holds the name (memory.CheckNamespaceOwners),
+// and this delete holds that lock exclusive, so a write that read the actor
+// before the commit leaves no such row after it (the erasure fence at
+// notes.moveFolderLockClass).
 var actorNamespaceDeleteSteps = []string{
 	// Grants other actors hold on this namespace
 	"DELETE FROM namespace_permissions WHERE namespace = $1",

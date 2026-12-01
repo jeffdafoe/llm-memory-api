@@ -87,6 +87,12 @@ type IngestResult struct {
 // else by heading. When the embeddings provider is down the chunks are
 // written with a NULL embedding (EmbeddingDeferred), so a note saved during
 // an outage is still found by the keyword search.
+//
+// The chunks are keyed by the namespace name with no documents row, so the
+// write is fenced against the admin actor delete like the other writes of
+// rows keyed by a namespace name (CheckNamespaceOwners): ingestOnce reads
+// the namespace's actor before the slow embedding and checks it again
+// under the folder-move lock.
 func (s *Service) Ingest(ctx context.Context, namespace, sourceFile, content string) (IngestResult, error) {
 	res, _, err := s.ingestOnce(ctx, namespace, sourceFile, content, 0)
 	return res, err
@@ -220,6 +226,18 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 	if early == notIndexed {
 		return IngestResult{}, false, nil
 	}
+	// A plain Ingest (no documents row) reads the namespace's actor now,
+	// before the slow embedding, and checks it again under the folder-move
+	// lock (CheckNamespaceOwners). A note's re-index needs no check: it
+	// re-reads the note's documents row under the lock, and the actor
+	// delete removes that row. Its owners stay nil, which checks nothing.
+	var owners NamespaceOwners
+	if documentID == 0 {
+		owners, err = ReadNamespaceOwners(ctx, s.DB, namespace)
+		if err != nil {
+			return IngestResult{}, false, err
+		}
+	}
 	if documentID != 0 {
 		// No lock: the embedding below is slow, and the row must not be
 		// held through it. The write re-checks under a lock.
@@ -300,6 +318,9 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 	// be merged with the moved ones. With the lock this ingest waits for a
 	// running move, and a move waits for this ingest to commit.
 	if err := LockNamespacesShared(ctx, tx, namespace); err != nil {
+		return IngestResult{}, false, err
+	}
+	if err := CheckNamespaceOwners(ctx, tx, owners); err != nil {
 		return IngestResult{}, false, err
 	}
 	if documentID != 0 {

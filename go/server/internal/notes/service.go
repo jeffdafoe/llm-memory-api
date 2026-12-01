@@ -325,7 +325,7 @@ func scanSaved(row pgx.Row) (SavedNote, error) {
 // background: the note is indexed for search, and enrichment runs when it
 // is turned on.
 func (s *Service) Save(ctx context.Context, in SaveInput) (SavedNote, error) {
-	return s.save(ctx, in, 1)
+	return s.save(ctx, in, 1, nil)
 }
 
 // maxSaveAttempts bounds how often an upsert starts again because the note
@@ -334,7 +334,9 @@ func (s *Service) Save(ctx context.Context, in SaveInput) (SavedNote, error) {
 const maxSaveAttempts = 3
 
 // save is Save; attempt counts the starts (see the upsert's guard below).
-func (s *Service) save(ctx context.Context, in SaveInput, attempt int) (SavedNote, error) {
+// owners is the namespace's actor as the first start read it, nil before
+// that read.
+func (s *Service) save(ctx context.Context, in SaveInput, attempt int, owners memory.NamespaceOwners) (SavedNote, error) {
 	if in.Title == "" || in.Content == "" {
 		return SavedNote{}, badRequest("Required fields: title, content")
 	}
@@ -361,6 +363,19 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int) (SavedNot
 	if strings.HasPrefix(slug, in.Namespace+"/") {
 		return SavedNote{}, badRequest(`Slug "` + slug + `" starts with its own namespace "` + in.Namespace + `/". ` +
 			`The namespace is already implicit — use "` + slug[len(in.Namespace)+1:] + `" instead.`)
+	}
+
+	// The namespace's actor, read once, after the checks above and before
+	// anything else reads the database, and checked again under the
+	// folder-move lock (memory.CheckNamespaceOwners): a save cannot bring
+	// back a note and its usage row in a namespace the admin actor delete
+	// erased while the save ran. A retry of the upsert checks against this
+	// first read, not a new one that could come after the delete.
+	if owners == nil {
+		owners, err = memory.ReadNamespaceOwners(ctx, s.DB, in.Namespace)
+		if err != nil {
+			return SavedNote{}, err
+		}
 	}
 
 	// The live note an upsert overwrites, by id: matching (namespace,
@@ -434,6 +449,9 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int) (SavedNot
 	if err := memory.LockNamespacesShared(ctx, tx, in.Namespace); err != nil {
 		return SavedNote{}, err
 	}
+	if err := memory.CheckNamespaceOwners(ctx, tx, owners); err != nil {
+		return SavedNote{}, err
+	}
 
 	var doc SavedNote
 	if existing {
@@ -468,7 +486,7 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int) (SavedNot
 			// next attempt takes the lock on its own connection, and could
 			// queue behind a folder move that waits for this one.
 			tx.Rollback(context.WithoutCancel(ctx))
-			return s.save(ctx, in, attempt+1)
+			return s.save(ctx, in, attempt+1, owners)
 		}
 		if err != nil {
 			return SavedNote{}, err
@@ -1150,10 +1168,17 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 	if target == "" {
 		target = in.Namespace
 	}
+	// The target's actor, checked again under the lock (see Save). The
+	// source needs no check: the UPDATE below moves only a note still live
+	// there, and the actor delete removes every note of its namespaces.
+	owners, err := memory.ReadNamespaceOwners(ctx, s.DB, target)
+	if err != nil {
+		return nil, err
+	}
 
 	var sourceID int
 	var title *string
-	err := s.DB.QueryRow(ctx,
+	err = s.DB.QueryRow(ctx,
 		"SELECT id, title FROM documents WHERE namespace = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NULL",
 		in.Namespace, in.Slug).Scan(&sourceID, &title)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1196,6 +1221,9 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 	// through two folder moves. LockNamespacesShared takes them in the
 	// order of their lock keys.
 	if err := memory.LockNamespacesShared(ctx, tx, in.Namespace, target); err != nil {
+		return nil, err
+	}
+	if err := memory.CheckNamespaceOwners(ctx, tx, owners); err != nil {
 		return nil, err
 	}
 

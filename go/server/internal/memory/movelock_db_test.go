@@ -83,3 +83,53 @@ func TestLockNamespacesSharedTakesEachKeyOnceInKeyOrder(t *testing.T) {
 		t.Errorf("%d shared folder-move locks held, want %d", held, len(want))
 	}
 }
+
+// CheckNamespaceOwners compares the actor a write read before its lock with
+// the one that holds the name under the lock, by id (LLM-1083). A deleted
+// actor fails the check, and so does a new actor that took the name since:
+// the write was meant for the deleted account. A name no actor held at the
+// read is not checked, and neither is the same actor still holding it.
+func TestCheckNamespaceOwnersDB(t *testing.T) {
+	pool := testutil.ScratchDB(t, `CREATE TABLE actors (id int PRIMARY KEY, name text UNIQUE NOT NULL)`)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `INSERT INTO actors (id, name) VALUES (1, 'kept'), (2, 'gone'), (3, 'taken')`); err != nil {
+		t.Fatal(err)
+	}
+	owners, err := ReadNamespaceOwners(ctx, pool, "kept", "gone", "taken", "shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (NamespaceOwners{"kept": 1, "gone": 2, "taken": 3}); !reflect.DeepEqual(owners, want) {
+		t.Fatalf("owners %v, want %v", owners, want)
+	}
+	// "gone" is deleted; "taken" is deleted and its name registered again.
+	if _, err := pool.Exec(ctx, `DELETE FROM actors WHERE id IN (2, 3)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO actors (id, name) VALUES (4, 'taken')`); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		owners NamespaceOwners
+		want   string // the refused namespace, or "" for no error
+	}{
+		{NamespaceOwners{}, ""},
+		{NamespaceOwners{"kept": 1}, ""},
+		{NamespaceOwners{"kept": 1, "gone": 2}, "gone"},
+		{NamespaceOwners{"taken": 3}, "taken"},
+		// In name order: "gone" before "taken".
+		{NamespaceOwners{"taken": 3, "gone": 2, "kept": 1}, "gone"},
+	}
+	for _, c := range cases {
+		err := CheckNamespaceOwners(ctx, pool, c.owners)
+		if c.want == "" {
+			if err != nil {
+				t.Errorf("%v: %v, want no error", c.owners, err)
+			}
+			continue
+		}
+		if err == nil || err.Error() != NamespaceDeletedError(c.want).Error() {
+			t.Errorf("%v: %v, want the refusal of %q", c.owners, err, c.want)
+		}
+	}
+}

@@ -45,12 +45,18 @@ const namespaceLockSQL = `SELECT pg_advisory_xact_lock_shared($1, hashtext($2))`
 func upsertSaving(t *testing.T, meta string, enricher Enricher) (*Service, pgxmock.PgxPoolIface) {
 	t.Helper()
 	mock := testutil.NewMock(t)
+	// The namespace's actor, read before the transaction and checked again
+	// under the folder-move lock (LLM-1083).
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT name, id FROM actors WHERE name = ANY($1::text[])")).WithArgs([]string{"agent-a"}).
+		WillReturnRows(pgxmock.NewRows([]string{"name", "id"}).AddRow("agent-a", 3))
 	mock.ExpectQuery("AS content_length FROM documents").WithArgs("agent-a", "context/x").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "content_length"}).AddRow(7, func() *int { n := 4; return &n }()))
 	now := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
 	mock.ExpectBegin()
 	mock.ExpectExec(regexp.QuoteMeta(namespaceLockSQL)).WithArgs(moveFolderLockClass, "agent-a").
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name FROM actors WHERE id = ANY($1::int[])")).WithArgs([]int{3}).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(3, "agent-a"))
 	mock.ExpectQuery("UPDATE documents").WithArgs("T", "body", 7, "context", "agent-a", "context/x").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "namespace", "slug", "title", "created_by_actor_id", "created_at", "updated_at", "metadata", "extension"}).
 			AddRow(7, "agent-a", "context/x", "T", (*int)(nil), &now, &now, []byte(meta), (*string)(nil)))

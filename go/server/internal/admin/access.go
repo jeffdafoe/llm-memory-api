@@ -12,6 +12,7 @@ import (
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/pgbind"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/pgjson"
 )
@@ -125,6 +126,9 @@ func (rt *Routes) accessRequestsApprove(w http.ResponseWriter, r *http.Request) 
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err := lockInviteIssuer(ctx, tx, User(r)); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE access_requests SET status = 'approved', reviewed_at = NOW(), reviewer_notes = $1 WHERE id = $2`, notes, id); err != nil {
 		return err
@@ -153,6 +157,22 @@ func (rt *Routes) accessRequestsApprove(w http.ResponseWriter, r *http.Request) 
 		RegisterURL string  `json:"register_url"`
 		Email       *string `json:"email"`
 	}{true, code, registerURL, email})
+}
+
+// lockInviteIssuer fences an invite against the admin actor delete of its
+// issuer. invite_codes.created_by holds the issuer's name, which the delete
+// clears (GDPR Art. 17); an invite that committed after that UPDATE would
+// keep the deleted name. The issuer's namespace is its name, so the
+// transaction takes that namespace's folder-move lock, shared, before any
+// row lock (the delete holds it exclusive), and then checks that the
+// issuer, by its session's actor id, still holds the name
+// (memory.CheckNamespaceOwners). A delete that committed first makes it a
+// 409 with nothing written; one that comes later waits and clears the name.
+func lockInviteIssuer(ctx context.Context, tx pgx.Tx, issuer *httpapi.User) error {
+	if err := memory.LockNamespacesShared(ctx, tx, issuer.Username); err != nil {
+		return err
+	}
+	return memory.CheckNamespaceOwners(ctx, tx, memory.NamespaceOwners{issuer.Username: issuer.ID})
 }
 
 // rowQuerier is a pool or a transaction.
@@ -255,10 +275,21 @@ func (rt *Routes) inviteCodesGenerate(w http.ResponseWriter, r *http.Request) er
 		}
 		realm = first
 	}
+	// The batch is one transaction, so a refused issuer (lockInviteIssuer)
+	// leaves no invite of it behind.
+	tx, err := rt.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	// Rollback after Commit is a no-op; this covers every early return.
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := lockInviteIssuer(ctx, tx, User(r)); err != nil {
+		return err
+	}
 	codes := []string{}
 	for i := int64(0); i < count; i++ {
 		code := InviteCode()
-		if _, err := rt.DB.Exec(ctx,
+		if _, err := tx.Exec(ctx,
 			`INSERT INTO invite_codes (code, created_by, expires_at, realm)
              VALUES ($1, $2,
                      CASE WHEN $3::int IS NULL THEN NULL
@@ -268,6 +299,9 @@ func (rt *Routes) inviteCodesGenerate(w http.ResponseWriter, r *http.Request) er
 			return err
 		}
 		codes = append(codes, code)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
 	}
 	rt.LogAdmin("invite_codes_generated", logger.Fields{{Key: "count", Value: count}, {Key: "user_id", Value: User(r).ID}})
 	return httpapi.WriteJSON(w, http.StatusOK, struct {

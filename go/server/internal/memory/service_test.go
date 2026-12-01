@@ -27,6 +27,8 @@ const (
 	ingestLockSQL    = `SELECT pg_advisory_xact_lock($1, hashtext($2::text || '/' || LOWER($3::text)))`
 	ingestDeleteSQL  = "DELETE FROM memory_chunks WHERE namespace = $1 AND LOWER(source_file) = LOWER($2)"
 	ingestInsertSQL  = "INSERT INTO memory_chunks (namespace, source_file, heading, chunk_text, embedding) VALUES ($1, $2, $3, $4, $5)"
+	ownersReadSQL    = "SELECT name, id FROM actors WHERE name = ANY($1::text[])"
+	ownersCheckSQL   = "SELECT id, name FROM actors WHERE id = ANY($1::int[])"
 )
 
 // Ingest takes the per-file lock inside its transaction, before it deletes
@@ -34,9 +36,15 @@ const (
 // real database, is in service_db_test.go.
 func TestIngestLocksBeforeDelete(t *testing.T) {
 	mock := testutil.NewMock(t)
+	// The namespace's actor, read before the embedding and checked again
+	// under the folder-move lock (LLM-1083).
+	mock.ExpectQuery(regexp.QuoteMeta(ownersReadSQL)).WithArgs([]string{"agent"}).
+		WillReturnRows(pgxmock.NewRows([]string{"name", "id"}).AddRow("agent", 4))
 	mock.ExpectBegin()
 	mock.ExpectExec(regexp.QuoteMeta(namespaceLockSQL)).WithArgs(MoveFolderLockClass, "agent").
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))
+	mock.ExpectQuery(regexp.QuoteMeta(ownersCheckSQL)).WithArgs([]int{4}).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(4, "agent"))
 	mock.ExpectExec(regexp.QuoteMeta(ingestLockSQL)).WithArgs(919001, "agent", "Notes/Race.md").
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mock.ExpectExec(regexp.QuoteMeta(ingestDeleteSQL)).WithArgs("agent", "Notes/Race.md").
@@ -63,6 +71,9 @@ func TestIngestLocksBeforeDelete(t *testing.T) {
 // A failed lock rolls back without deleting anything.
 func TestIngestLockFails(t *testing.T) {
 	mock := testutil.NewMock(t)
+	// No actor holds the namespace, so nothing is checked under the lock.
+	mock.ExpectQuery(regexp.QuoteMeta(ownersReadSQL)).WithArgs([]string{"agent"}).
+		WillReturnRows(pgxmock.NewRows([]string{"name", "id"}))
 	mock.ExpectBegin()
 	mock.ExpectExec(regexp.QuoteMeta(namespaceLockSQL)).WithArgs(MoveFolderLockClass, "agent").
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))
