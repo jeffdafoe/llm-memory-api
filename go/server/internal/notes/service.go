@@ -966,13 +966,52 @@ type EditInput struct {
 // Edit replaces OldString in the note's content. It must occur exactly once
 // unless ReplaceAll. The replacement is literal. The note is re-indexed in
 // the background.
+//
+// The new content is built in Go from a read of the note, so the update
+// writes only the row that read returned, and only while that row still
+// holds the content the edit was built from (see the guard in edit). When
+// a concurrent write changed the note first, the edit reads it again and
+// applies the same replacement to the new content.
 func (s *Service) Edit(ctx context.Context, in EditInput) (Edited, error) {
 	if in.OldString == "" || in.NewString == nil {
 		return Edited{}, badRequest("Required fields: old_string, new_string")
 	}
+	return s.edit(ctx, in, 1, 0, 0)
+}
+
+// maxEditAttempts bounds how often an edit writes: each write after the
+// first comes after a concurrent write changed the note between the
+// edit's read and its write. Concurrent edits of one note do not keep
+// winning that race often.
+const maxEditAttempts = 3
+
+// edit is Edit; attempt counts the starts. From the second start, noteID is
+// the id of the note the first start read, and replacements is what the
+// start before would have answered.
+func (s *Service) edit(ctx context.Context, in EditInput, attempt, noteID, replacements int) (Edited, error) {
 	doc, err := s.Read(ctx, in.Namespace, in.Slug)
+	if attempt > 1 {
+		// The note the edit started on is gone from the slug: deleted,
+		// moved, or deleted and saved again as a new note (a new id). The
+		// edit does not write into another note. The answer is the one an
+		// edit gave when the note went away between its read and its
+		// write: the replacements and no note, with nothing written,
+		// re-indexed or broadcast.
+		var apiErr *apierr.Error
+		gone := errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound
+		if err == nil && doc.ID != noteID {
+			gone = true
+		}
+		if gone {
+			return Edited{Replacements: replacements}, nil
+		}
+	}
 	if err != nil {
 		return Edited{}, err
+	}
+	if attempt > maxEditAttempts {
+		return Edited{}, apierr.New(http.StatusConflict,
+			`Note at slug "`+in.Slug+`" kept changing during the edit; edit it again.`)
 	}
 	content := doc.Content
 	count := strings.Count(content, in.OldString)
@@ -983,6 +1022,10 @@ func (s *Service) Edit(ctx context.Context, in EditInput) (Edited, error) {
 		return Edited{}, badRequest(fmt.Sprintf("old_string appears %d times — use replace_all to replace all occurrences, or provide more context to make it unique", count))
 	}
 	updated := strings.ReplaceAll(content, in.OldString, *in.NewString)
+	replaced := 1
+	if in.ReplaceAll {
+		replaced = count
+	}
 
 	maxBytes, err := s.maxNoteBytes()
 	if err != nil {
@@ -1014,12 +1057,23 @@ func (s *Service) Edit(ctx context.Context, in EditInput) (Edited, error) {
 	// Only the live row: soft-deleted copies of the slug are the note's
 	// restore points, and writing into them would make every restore give
 	// back today's content.
+	//
+	// The guard: the row the read returned (id), still holding the content
+	// the edit was built from, still live at this namespace and slug. The
+	// content, not updated_at, because the new content is a function of it:
+	// when it is unchanged the edit is right to write, whatever else
+	// happened. The namespace and slug keep a note that was moved away
+	// unchanged from being edited, and charged to this namespace. The
+	// UPDATE locks the row (or waits for a write that holds it, then checks
+	// the guard against the row that write left), so no write can land
+	// between the check and this one.
 	rows, err := tx.Query(ctx, `
         UPDATE documents d
         SET content = $1, updated_at = NOW()
-        WHERE d.namespace = $2 AND LOWER(d.slug) = LOWER($3) AND d.deleted_at IS NULL
+        WHERE d.id = $4 AND d.content = $5
+          AND d.namespace = $2 AND LOWER(d.slug) = LOWER($3) AND d.deleted_at IS NULL
         RETURNING d.id, d.namespace, d.slug, d.title, d.created_by_actor_id, d.created_at, d.updated_at
-    `, updated, in.Namespace, in.Slug)
+    `, updated, in.Namespace, in.Slug, doc.ID, content)
 	if err != nil {
 		return Edited{}, err
 	}
@@ -1027,37 +1081,33 @@ func (s *Service) Edit(ctx context.Context, in EditInput) (Edited, error) {
 	if err != nil {
 		return Edited{}, err
 	}
-	if found {
-		if err := addUsage(ctx, tx, in.Namespace, 0, delta); err != nil {
-			return Edited{}, err
-		}
+	if !found {
+		// The note changed or went away after the read. Nothing was
+		// written, so the usage, the index and listeners are left alone
+		// (a re-index here would bring back chunks for a deleted note).
+		// Start again from the read, which tells the two apart. The
+		// rollback comes first, so the next start holds no connection or
+		// lock of this one.
+		tx.Rollback(context.WithoutCancel(ctx))
+		return s.edit(ctx, in, attempt+1, doc.ID, replaced)
+	}
+	if err := addUsage(ctx, tx, in.Namespace, 0, delta); err != nil {
+		return Edited{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Edited{}, err
 	}
-	// No row means the note was deleted after the Read above: nothing was
-	// written, so the usage, the index and listeners are left alone. A
-	// re-index here would bring back chunks for a deleted note.
-	if found {
-		if note.CreatedBy, err = s.createdByName(ctx, note.CreatedByActorID); err != nil {
-			return Edited{}, err
-		}
-		namespace, slug, documentID := in.Namespace, in.Slug, note.ID
-		s.background("REINDEX_FAILED", namespace, slug, func(ctx context.Context) error {
-			_, err := s.Memory.IngestDocument(ctx, documentID, namespace, slug, updated)
-			return err
-		})
-		s.broadcast(namespace, slug, "edited")
+	if note.CreatedBy, err = s.createdByName(ctx, note.CreatedByActorID); err != nil {
+		return Edited{}, err
 	}
+	namespace, slug, documentID := in.Namespace, in.Slug, note.ID
+	s.background("REINDEX_FAILED", namespace, slug, func(ctx context.Context) error {
+		_, err := s.Memory.IngestDocument(ctx, documentID, namespace, slug, updated)
+		return err
+	})
+	s.broadcast(namespace, slug, "edited")
 
-	out := Edited{Replacements: 1}
-	if in.ReplaceAll {
-		out.Replacements = count
-	}
-	if found {
-		out.changedNote = &note
-	}
-	return out, nil
+	return Edited{changedNote: &note, Replacements: replaced}, nil
 }
 
 // MoveInput is one move. NewNamespace "" keeps the namespace.
