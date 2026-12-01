@@ -26,7 +26,10 @@ import (
 // hand where the port leaves Node on purpose: each retire first locks the
 // note's row and stops there when it is deleted, and the retire UPDATE
 // re-checks the candidate query's decay condition and returns the note's
-// namespace and slug (see retireNote).
+// namespace and slug, and the chunk delete comes before the usage credit,
+// which a failed chunk delete never reaches (see retireNote). The usage
+// upsert inserts a missing row with each delta at least zero, in the decay
+// retire and in the retention stage (usageSQL).
 type goldens struct {
 	Pass []struct {
 		Name    string            `json:"name"`
@@ -384,7 +387,7 @@ func TestPassTransactions(t *testing.T) {
 		// Each decay note's transaction locks its row first. The second
 		// note's lock finds it deleted (a request deleted it), so its
 		// transaction writes nothing and rolls back.
-		want := "SELECT BEGIN SELECT UPDATE INSERT DELETE COMMIT BEGIN SELECT ROLLBACK DELETE " +
+		want := "SELECT BEGIN SELECT UPDATE DELETE INSERT COMMIT BEGIN SELECT ROLLBACK DELETE " +
 			"BEGIN UPDATE DELETE DELETE DELETE INSERT INSERT COMMIT BEGIN UPDATE DELETE COMMIT SELECT WITH"
 		if got := strings.Join(db.marks, " "); got != want {
 			t.Errorf("marks\n got %s\nwant %s", got, want)

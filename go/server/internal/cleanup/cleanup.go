@@ -84,12 +84,14 @@ func message(err error) string {
 	return err.Error()
 }
 
-// usageSQL is Node's documents.updateUsage. Here it runs inside the
-// transaction that retires the notes, so the counters cannot miss a
-// retirement.
+// usageSQL is notes.usageSQL. Here it runs inside the transaction that
+// retires the notes, after their chunk deletes, as the last row lock, so
+// the counters cannot miss a retirement. A namespace with no row gets one
+// at zero, not a negative one. The casts keep a byte credit past 2^31 - 1
+// (a large retention stage) a bigint (see notes.usageSQL).
 const usageSQL = `
         INSERT INTO namespace_usage (namespace, note_count, total_bytes, updated_at)
-        VALUES ($1, $2, $3, NOW())
+        VALUES ($1, GREATEST(0, $2::integer), GREATEST(0, $3::bigint), NOW())
         ON CONFLICT (namespace) DO UPDATE SET
             note_count = GREATEST(0, namespace_usage.note_count + $2),
             total_bytes = GREATEST(0, namespace_usage.total_bytes + $3),
@@ -389,10 +391,12 @@ func (j *Job) retireNote(ctx context.Context, rule decayRule, row decayRow) (nam
 	if length != nil {
 		bytes = *length
 	}
-	if _, err := tx.Exec(ctx, usageSQL, namespace, -1, -bytes); err != nil {
+	if _, err := tx.Exec(ctx, chunksSQL, namespace, slug); err != nil {
 		return "", "", 0, err
 	}
-	if _, err := tx.Exec(ctx, chunksSQL, namespace, slug); err != nil {
+	// The usage row last, as the notes writes and retention take theirs
+	// (notes.moveFolderLockClass has the order).
+	if _, err := tx.Exec(ctx, usageSQL, namespace, -1, -bytes); err != nil {
 		return "", "", 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {

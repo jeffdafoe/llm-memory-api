@@ -153,10 +153,11 @@ func usageOf(ctx context.Context, t *testing.T, pool *pgxpool.Pool, namespace st
 	return u
 }
 
-// waitUsage waits for the notes service's background usage update. The
-// service moves the counters after its request commits, on another
-// goroutine, so the retire must not start before it lands. The context's
-// deadline also bounds a query that hangs, which the loop alone would not.
+// waitUsage waits until a namespace's counters are want. The notes service
+// moves them in its request's transaction, so they are in once the request
+// returns; the wait also covers a write whose usage lands later, so the
+// retire never starts before it. The context's deadline also bounds a
+// query that hangs, which the loop alone would not.
 func waitUsage(t *testing.T, pool *pgxpool.Pool, namespace string, want [2]int64) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -329,5 +330,33 @@ func TestDecayRetireOfANoteDeletedSinceTouchesNothing(t *testing.T) {
 	}
 	if got := usageOf(context.Background(), t, pool, "ns"); got != [2]int64{1, 100} {
 		t.Errorf("usage %v, want [1 100]", got)
+	}
+}
+
+// A credit to a namespace with no usage row gives a row at 0, not a
+// negative one: the INSERT branch of the upsert clamps too.
+func TestCreditWithNoUsageRowGivesZero(t *testing.T) {
+	pool := testutil.ScratchDB(t, retireSchema)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, usageSQL, "none", -1, -7); err != nil {
+		t.Fatal(err)
+	}
+	var u [2]int64
+	if err := pool.QueryRow(ctx, "SELECT note_count, total_bytes FROM namespace_usage WHERE namespace = 'none'").Scan(&u[0], &u[1]); err != nil {
+		t.Fatal(err)
+	}
+	if u != [2]int64{0, 0} {
+		t.Errorf("usage %v, want [0 0]", u)
+	}
+
+	// A retention credit past the int32 range: the casts keep $3 a bigint.
+	if _, err := pool.Exec(ctx, "INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('big', 5000, 5000000000)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, usageSQL, "big", int64(-4000), int64(-3000000000)); err != nil {
+		t.Fatal(err)
+	}
+	if got := usageOf(ctx, t, pool, "big"); got != [2]int64{1000, 2000000000} {
+		t.Errorf("usage of big %v, want [1000 2000000000]", got)
 	}
 }
