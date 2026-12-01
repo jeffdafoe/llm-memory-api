@@ -457,6 +457,16 @@ func (rt *Routes) actorsDelete(w http.ResponseWriter, r *http.Request) error {
 	name, ids, vaNames := res.name, res.ids, res.vaNames
 
 	rt.Actors.Clear()
+	// The delete removed every grant on the erased namespaces, other
+	// actors' too (actorNamespaceDeleteSteps), but permissions.Namespaces
+	// keeps each actor's grants for two minutes. A former grantee would
+	// pass the access check on its cached grant until then, and its write
+	// would land under a name no actor holds, past the erasure fence. So
+	// every actor's grants are dropped: deletes are rare, and a full clear
+	// cannot miss a grantee. The server is one process with one Namespaces,
+	// so this reaches every request. Clear also stops a load that read the
+	// old rows before the commit from being cached after it.
+	rt.Namespaces.ClearCache(0)
 	for _, id := range ids {
 		rt.Admin.ClearCache(id)
 		rt.Visibility.ClearCache(id)

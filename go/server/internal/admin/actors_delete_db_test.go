@@ -64,6 +64,66 @@ func dbRoutes(pool *pgxpool.Pool) *Routes {
 			Visibility: &visibility.Visibility{DB: pool, Admin: adm},
 		},
 		SessionAuth: &fakeCache{},
+		Namespaces:  &permissions.Namespaces{DB: pool},
+	}
+}
+
+// A grant cached before the delete does not outlive it. Actor 7 holds write
+// grants on the victim's namespace and on its virtual agent's (which the
+// delete takes with it), and its access checks have cached them. The delete
+// removes those grant rows; 7's next checks on the same Namespaces, well
+// inside the cache's two minutes, must read the database again and refuse
+// (LLM-1090). 7's grant on another namespace is dropped from the cache too,
+// and still allows the write, read again from its row.
+func TestDeleteDropsCachedGrantsDB(t *testing.T) {
+	pool := testutil.ScratchDB(t, fullSchema(t))
+	ctx, cancel := context.WithTimeout(context.Background(), testDeadline)
+	defer cancel()
+	for _, sql := range []string{
+		`INSERT INTO actors (id, name, created_by) VALUES
+		    (2, 'admin', NULL), (5, 'victim', NULL), (6, 'victim-va', 5), (7, 'grantee', NULL), (8, 'other', NULL)`,
+		`INSERT INTO admin_permissions (actor_id, resource, action) VALUES (2, '*', '*')`,
+		`INSERT INTO agent_configuration (actor_id, virtual) VALUES (5, false), (6, true), (7, false), (8, false)`,
+		`INSERT INTO namespace_permissions (actor_id, namespace, can_read, can_write) VALUES
+		    (7, 'victim', true, true), (7, 'victim-va', true, true), (7, 'other', true, true)`,
+	} {
+		if _, err := pool.Exec(ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+
+	rt := dbRoutes(pool)
+	for _, ns := range []string{"victim", "victim-va", "other"} {
+		if err := rt.Namespaces.RequireAccess(ctx, 7, "grantee", ns, permissions.Write); err != nil {
+			t.Fatalf("before the delete, write to %q: %v", ns, err)
+		}
+	}
+
+	req := request(`{"actor_id":5}`)
+	// Derived from the request's own context, which carries its state.
+	dctx, dcancel := context.WithTimeout(req.Context(), testDeadline)
+	defer dcancel()
+	rec := httptest.NewRecorder()
+	if err := rt.actorsDelete(rec, req.WithContext(dctx)); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != 200 {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
+	}
+
+	for _, ns := range []string{"victim", "victim-va"} {
+		for _, op := range []permissions.Operation{permissions.Read, permissions.Write} {
+			ok, err := rt.Namespaces.HasAccess(ctx, 7, "grantee", ns, op)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok {
+				t.Errorf("after the delete, %s on the erased namespace %q was allowed from the cached grant", op, ns)
+			}
+		}
+	}
+	if err := rt.Namespaces.RequireAccess(ctx, 7, "grantee", "other", permissions.Write); err != nil {
+		t.Errorf("after the delete, write to the other namespace: %v", err)
 	}
 }
 
