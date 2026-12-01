@@ -239,8 +239,8 @@ func expectRead(mock pgxmock.PgxPoolIface, slug string, found bool, title *strin
 	}
 	u := ts(updated)
 	q.WillReturnRows(pgxmock.NewRows(readColumns).AddRow(1, "agent-a", slug, title, content, (*string)(nil), &u, &u, []byte(nil), (*string)(nil)))
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE documents SET last_accessed = NOW()")).
-		WithArgs("agent-a", slug).
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE documents SET last_accessed = GREATEST(last_accessed, NOW()) WHERE id = $1")).
+		WithArgs(1).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 }
 

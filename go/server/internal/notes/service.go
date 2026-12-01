@@ -799,13 +799,21 @@ func notFound(slug string) error {
 
 // Read returns a live note (slug matched case-insensitively) and stamps its
 // last_accessed in the background, which feeds the search decay and boost.
+//
+// The stamp matches the row by the id the read returned, not by the slug:
+// when the note is deleted and saved again at the slug before the stamp
+// runs, the new note (another id) was not read and keeps its value, and
+// the deleted one is not stamped. GREATEST keeps a newer stamp: NOW() is
+// the time the stamp's statement began, and when it waits for the row lock
+// of another write that stamps the row (an edit, another read, a search),
+// that write's later time is on the row when the wait ends.
 func (s *Service) Read(ctx context.Context, namespace, slug string) (Note, error) {
 	n, err := s.read(ctx, namespace, slug)
 	if err != nil {
 		return Note{}, err
 	}
 	s.background("LAST_ACCESSED_UPDATE_FAILED", namespace, slug, func(ctx context.Context) error {
-		_, err := s.DB.Exec(ctx, "UPDATE documents SET last_accessed = NOW() WHERE namespace = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NULL", namespace, slug)
+		_, err := s.DB.Exec(ctx, "UPDATE documents SET last_accessed = GREATEST(last_accessed, NOW()) WHERE id = $1 AND deleted_at IS NULL", n.ID)
 		return err
 	})
 	return n, nil
