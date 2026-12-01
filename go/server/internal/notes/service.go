@@ -715,6 +715,21 @@ func notFound(slug string) error {
 // Read returns a live note (slug matched case-insensitively) and stamps its
 // last_accessed in the background, which feeds the search decay and boost.
 func (s *Service) Read(ctx context.Context, namespace, slug string) (Note, error) {
+	n, err := s.read(ctx, namespace, slug)
+	if err != nil {
+		return Note{}, err
+	}
+	s.background("LAST_ACCESSED_UPDATE_FAILED", namespace, slug, func(ctx context.Context) error {
+		_, err := s.DB.Exec(ctx, "UPDATE documents SET last_accessed = NOW() WHERE namespace = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NULL", namespace, slug)
+		return err
+	})
+	return n, nil
+}
+
+// read is Read without the last_accessed stamp. Edit reads through it and
+// stamps the note in its own update, so an edit that does not commit a
+// write stamps no note.
+func (s *Service) read(ctx context.Context, namespace, slug string) (Note, error) {
 	var n Note
 	var created, updated *time.Time
 	var meta []byte
@@ -732,11 +747,6 @@ func (s *Service) Read(ctx context.Context, namespace, slug string) (Note, error
 		return Note{}, err
 	}
 	n.CreatedAt, n.UpdatedAt, n.Metadata = jsTime(created), jsTime(updated), meta
-
-	s.background("LAST_ACCESSED_UPDATE_FAILED", namespace, slug, func(ctx context.Context) error {
-		_, err := s.DB.Exec(ctx, "UPDATE documents SET last_accessed = NOW() WHERE namespace = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NULL", namespace, slug)
-		return err
-	})
 	return n, nil
 }
 
@@ -972,6 +982,9 @@ type EditInput struct {
 // holds the content the edit was built from (see the guard in edit). When
 // a concurrent write changed the note first, the edit reads it again and
 // applies the same replacement to the new content.
+//
+// The edit's reads do not stamp last_accessed (see read). The note's write
+// stamps it, so an edit that does not commit a write stamps nothing.
 func (s *Service) Edit(ctx context.Context, in EditInput) (Edited, error) {
 	if in.OldString == "" || in.NewString == nil {
 		return Edited{}, badRequest("Required fields: old_string, new_string")
@@ -989,7 +1002,7 @@ const maxEditAttempts = 3
 // the id of the note the first start read, and replacements is what the
 // start before would have answered.
 func (s *Service) edit(ctx context.Context, in EditInput, attempt, noteID, replacements int) (Edited, error) {
-	doc, err := s.Read(ctx, in.Namespace, in.Slug)
+	doc, err := s.read(ctx, in.Namespace, in.Slug)
 	if attempt > 1 {
 		// The note the edit started on is gone from the slug: deleted,
 		// moved, or deleted and saved again as a new note (a new id). The
@@ -1067,9 +1080,16 @@ func (s *Service) edit(ctx context.Context, in EditInput, attempt, noteID, repla
 	// UPDATE locks the row (or waits for a write that holds it, then checks
 	// the guard against the row that write left), so no write can land
 	// between the check and this one.
+	//
+	// The edit is the note's access, so the same UPDATE stamps
+	// last_accessed: on the row it writes (by id), once, and only when the
+	// edit commits. An edit that does not commit stamps nothing. NOW() is
+	// the transaction's start, so a read that stamped the row after this
+	// transaction began holds a later time; GREATEST keeps that one and
+	// never moves the stamp back (it skips a NULL).
 	rows, err := tx.Query(ctx, `
         UPDATE documents d
-        SET content = $1, updated_at = NOW()
+        SET content = $1, updated_at = NOW(), last_accessed = GREATEST(d.last_accessed, NOW())
         WHERE d.id = $4 AND d.content = $5
           AND d.namespace = $2 AND LOWER(d.slug) = LOWER($3) AND d.deleted_at IS NULL
         RETURNING d.id, d.namespace, d.slug, d.title, d.created_by_actor_id, d.created_at, d.updated_at
