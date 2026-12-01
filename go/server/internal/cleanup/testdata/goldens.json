@@ -59,10 +59,14 @@
     {
      "match": "UPDATE documents SET deleted_at = NOW() WHERE id = $1",
      "columns": [
+      "namespace",
+      "slug",
       "content_length"
      ],
      "rows": [
       [
+       "agent-a",
+       "notes/old",
        120
       ]
      ]
@@ -78,13 +82,11 @@
     {
      "match": "UPDATE documents SET deleted_at = NOW() WHERE id = $1",
      "columns": [
+      "namespace",
+      "slug",
       "content_length"
      ],
      "rows": []
-    },
-    {
-     "match": "DELETE FROM memory_chunks",
-     "rowCount": 0
     },
     {
      "match": "DELETE FROM virtual_agent_calls",
@@ -197,7 +199,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING LENGTH(content) AS content_length",
+     "sql": "UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING namespace, slug, LENGTH(content) AS content_length",
      "params": [
       "11"
      ]
@@ -218,16 +220,9 @@
      ]
     },
     {
-     "sql": "UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING LENGTH(content) AS content_length",
+     "sql": "UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING namespace, slug, LENGTH(content) AS content_length",
      "params": [
       "12"
-     ]
-    },
-    {
-     "sql": "DELETE FROM memory_chunks WHERE namespace = $1 AND LOWER(source_file) = LOWER($2)",
-     "params": [
-      "shared",
-      "learnings/x"
      ]
     },
     {
@@ -1007,10 +1002,14 @@
     {
      "match": "UPDATE documents SET deleted_at = NOW() WHERE id = $1",
      "columns": [
+      "namespace",
+      "slug",
       "content_length"
      ],
      "rows": [
       [
+       "agent-a",
+       "notes/b",
        5
       ]
      ]
@@ -1026,10 +1025,14 @@
     {
      "match": "UPDATE documents SET deleted_at = NOW() WHERE id = $1",
      "columns": [
+      "namespace",
+      "slug",
       "content_length"
      ],
      "rows": [
       [
+       "agent-a",
+       "notes/c",
        0
       ]
      ]
@@ -1059,13 +1062,13 @@
      ]
     },
     {
-     "sql": "UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING LENGTH(content) AS content_length",
+     "sql": "UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING namespace, slug, LENGTH(content) AS content_length",
      "params": [
       "21"
      ]
     },
     {
-     "sql": "UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING LENGTH(content) AS content_length",
+     "sql": "UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING namespace, slug, LENGTH(content) AS content_length",
      "params": [
       "22"
      ]
@@ -1086,7 +1089,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING LENGTH(content) AS content_length",
+     "sql": "UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING namespace, slug, LENGTH(content) AS content_length",
      "params": [
       "23"
      ]

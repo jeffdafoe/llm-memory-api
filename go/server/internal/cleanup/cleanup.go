@@ -221,7 +221,8 @@ func (j *Job) RunDecayCleanup(ctx context.Context) (logger.Fields, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := j.retireNote(ctx, row); err != nil {
+		namespace, slug, err := j.retireNote(ctx, row)
+		if err != nil {
 			j.log("decay-delete-error", logger.Fields{
 				{Key: "namespace", Value: row.namespace},
 				{Key: "slug", Value: row.slug},
@@ -229,9 +230,13 @@ func (j *Job) RunDecayCleanup(ctx context.Context) (logger.Fields, error) {
 			})
 			continue
 		}
+		// The key the note was retired at, which a move since the
+		// candidate query can have changed. When a request deleted the
+		// note first, this run retired nothing, and the line names the
+		// candidate's key (kept as in Node, with the count).
 		j.log("decay-deleted", logger.Fields{
-			{Key: "namespace", Value: row.namespace},
-			{Key: "slug", Value: row.slug},
+			{Key: "namespace", Value: namespace},
+			{Key: "slug", Value: slug},
 			{Key: "kind", Value: row.kind},
 			{Key: "cognitiveType", Value: row.cognitiveType},
 			{Key: "created", Value: isoOrNil(row.createdAt)},
@@ -271,36 +276,59 @@ func (j *Job) decayCandidates(ctx context.Context, where string, params []any) (
 // retireNote soft-deletes one note, credits its size back to the namespace
 // usage, and deletes its chunks, in one transaction. Node ran the three on
 // their own, so a crash between them left a deleted note whose chunks still
-// came up in search, or a usage counter never credited. The deleted_at
-// guard keeps a note that a request deleted after the candidate query from
-// being credited twice; its chunks are deleted either way, as in Node.
-func (j *Job) retireNote(ctx context.Context, row decayRow) error {
+// came up in search, or a usage counter never credited.
+//
+// The note is found by id, and the credit and the chunk delete use the
+// namespace and slug the UPDATE returns, not the candidate's. A move_note
+// or move_folder that committed after the candidate query moved the note
+// and its chunks together, so the candidate's key can be stale. Deleting
+// chunks there would leave the note's own chunks at its new key with no
+// live note (a raw file that search still returns), and would delete
+// whatever now sits at the old key: a raw file a folder move put there, or
+// the chunks of a note saved there since. After the UPDATE, its row lock
+// keeps the note at the returned key until the commit.
+//
+// The deleted_at guard finds no row when a request deleted the note after
+// the candidate query. That delete removed the note's chunks in its own
+// transaction, and there is no live row for this id: the deleted row still
+// has a key, but something else may own that key now. So nothing is
+// credited or deleted. The note is still logged and counted as retired, as
+// in Node.
+//
+// It returns the key the note had when it was retired, or the candidate's
+// key when a request deleted it first.
+func (j *Job) retireNote(ctx context.Context, row decayRow) (namespace, slug string, err error) {
 	tx, err := j.DB.Begin(ctx)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
 
 	var length *int64
 	err = tx.QueryRow(ctx,
-		`UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING LENGTH(content) AS content_length`,
-		row.id).Scan(&length)
-	switch {
-	case err == nil:
-		var bytes int64
-		if length != nil {
-			bytes = *length
-		}
-		if _, err := tx.Exec(ctx, usageSQL, row.namespace, -1, -bytes); err != nil {
-			return err
-		}
-	case !errors.Is(err, pgx.ErrNoRows):
-		return err
+		`UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING namespace, slug, LENGTH(content) AS content_length`,
+		row.id).Scan(&namespace, &slug, &length)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Nothing was written; the deferred Rollback ends the transaction.
+		return row.namespace, row.slug, nil
 	}
-	if _, err := tx.Exec(ctx, chunksSQL, row.namespace, row.slug); err != nil {
-		return err
+	if err != nil {
+		return "", "", err
 	}
-	return tx.Commit(ctx)
+	var bytes int64
+	if length != nil {
+		bytes = *length
+	}
+	if _, err := tx.Exec(ctx, usageSQL, namespace, -1, -bytes); err != nil {
+		return "", "", err
+	}
+	if _, err := tx.Exec(ctx, chunksSQL, namespace, slug); err != nil {
+		return "", "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", "", err
+	}
+	return namespace, slug, nil
 }
 
 // PurgeCallLogs hard-deletes virtual_agent_calls rows past
