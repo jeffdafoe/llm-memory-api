@@ -174,6 +174,29 @@ type decayRow struct {
 	createdAt, updatedAt, accessed *time.Time
 }
 
+// decayRule is the decay condition of one run: the OR of the
+// BuildDecayConditions conditions, over the documents alias d, and its
+// parameters. The candidate query and every retire use this one value, so
+// the retire re-checks exactly the condition that chose the candidate.
+type decayRule struct {
+	where  string
+	params []any
+}
+
+// retireOutcome is what retireNote did with one candidate.
+type retireOutcome int
+
+const (
+	// retired: the note was soft-deleted, credited and its chunks deleted.
+	retired retireOutcome = iota
+	// gone: a request deleted the note after the candidate query.
+	gone
+	// rescued: the note is live but no longer meets the decay condition,
+	// because a request changed it after the candidate query (see
+	// retireNote).
+	rescued
+)
+
 // RunDecayCleanup soft-deletes the notes below the decay threshold and
 // hard-deletes their chunks. The result is the object Node returned.
 func (j *Job) RunDecayCleanup(ctx context.Context) (logger.Fields, error) {
@@ -204,7 +227,8 @@ func (j *Job) RunDecayCleanup(ctx context.Context) (logger.Fields, error) {
 		return logger.Fields{{Key: "skipped", Value: true}, {Key: "reason", Value: "No decaying note types"}}, nil
 	}
 
-	candidates, err := j.decayCandidates(ctx, strings.Join(conditions, " OR "), params)
+	rule := decayRule{where: strings.Join(conditions, " OR "), params: params}
+	candidates, err := j.decayCandidates(ctx, rule)
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +245,8 @@ func (j *Job) RunDecayCleanup(ctx context.Context) (logger.Fields, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := j.retireNote(ctx, row); err != nil {
+		namespace, slug, outcome, err := j.retireNote(ctx, rule, row)
+		if err != nil {
 			j.log("decay-delete-error", logger.Fields{
 				{Key: "namespace", Value: row.namespace},
 				{Key: "slug", Value: row.slug},
@@ -229,9 +254,21 @@ func (j *Job) RunDecayCleanup(ctx context.Context) (logger.Fields, error) {
 			})
 			continue
 		}
+		if outcome == rescued {
+			// Not retired and not counted. The next run checks it again.
+			j.log("decay-rescued", logger.Fields{
+				{Key: "namespace", Value: namespace},
+				{Key: "slug", Value: slug},
+			})
+			continue
+		}
+		// The key the note was retired at, which a move since the
+		// candidate query can have changed. When a request deleted the
+		// note first, this run retired nothing, and the line names the
+		// candidate's key (kept as in Node, with the count).
 		j.log("decay-deleted", logger.Fields{
-			{Key: "namespace", Value: row.namespace},
-			{Key: "slug", Value: row.slug},
+			{Key: "namespace", Value: namespace},
+			{Key: "slug", Value: slug},
 			{Key: "kind", Value: row.kind},
 			{Key: "cognitiveType", Value: row.cognitiveType},
 			{Key: "created", Value: isoOrNil(row.createdAt)},
@@ -247,12 +284,12 @@ func (j *Job) RunDecayCleanup(ctx context.Context) (logger.Fields, error) {
 	return logger.Fields{{Key: "deleted", Value: deleted}, {Key: "threshold", Value: jsNumber(threshold)}}, nil
 }
 
-func (j *Job) decayCandidates(ctx context.Context, where string, params []any) ([]decayRow, error) {
+func (j *Job) decayCandidates(ctx context.Context, rule decayRule) ([]decayRow, error) {
 	rows, err := j.DB.Query(ctx, `SELECT id, namespace, slug, kind,
                 d.metadata->>'cognitive_type' AS cognitive_type,
                 d.created_at, d.updated_at, d.last_accessed
          FROM documents d
-         WHERE d.deleted_at IS NULL AND (`+where+`)`, params...)
+         WHERE d.deleted_at IS NULL AND (`+rule.where+`)`, rule.params...)
 	if err != nil {
 		return nil, err
 	}
@@ -271,36 +308,96 @@ func (j *Job) decayCandidates(ctx context.Context, where string, params []any) (
 // retireNote soft-deletes one note, credits its size back to the namespace
 // usage, and deletes its chunks, in one transaction. Node ran the three on
 // their own, so a crash between them left a deleted note whose chunks still
-// came up in search, or a usage counter never credited. The deleted_at
-// guard keeps a note that a request deleted after the candidate query from
-// being credited twice; its chunks are deleted either way, as in Node.
-func (j *Job) retireNote(ctx context.Context, row decayRow) error {
+// came up in search, or a usage counter never credited.
+//
+// It first locks the note's row by id (FOR UPDATE, with no other filter).
+// When a request holds the row, Postgres (READ COMMITTED) makes the lock
+// wait for it and then reads the row as that request left it. From then
+// until the commit no request can change the row, so the outcome comes from
+// that one state:
+//
+//   - gone: no live row. A request deleted the note after the candidate
+//     query, and its delete removed the note's chunks in its own
+//     transaction. The deleted row still has a key, but something else may
+//     own that key now. So nothing is credited or deleted. The note is
+//     still logged and counted as retired, as in Node.
+//   - retired: the row is live and the UPDATE, whose WHERE carries the
+//     run's decay condition (rule), still finds it eligible.
+//   - rescued: the row is live but no longer meets the condition. A request
+//     after the candidate query set one of its age fields (an edit sets
+//     updated_at, a read or search sets last_accessed, a move sets
+//     updated_at), or changed what decides its half-life (an enrichment
+//     that sets cognitive_type). Nothing is credited or deleted; its chunks
+//     and its usage stay. That is what the next run would decide, and it
+//     checks the note again.
+//
+// NOW() is this transaction's start, not earlier than the candidate query's,
+// so a note nobody touched still meets the condition.
+//
+// The credit and the chunk delete use the namespace and slug the UPDATE
+// returns, not the candidate's. A note whose key changed after the
+// candidate query has its chunks at the new key, so the candidate's key can
+// be stale. Deleting chunks there would leave the note's own chunks at its
+// new key with no live note (a raw file that search still returns), and
+// would delete whatever now sits at the old key: a raw file a folder move
+// put there, or the chunks of a note saved there since. The row lock keeps
+// the note at the returned key until the commit.
+//
+// It returns the key the note had when it was retired or rescued, or the
+// candidate's key when a request deleted it first.
+func (j *Job) retireNote(ctx context.Context, rule decayRule, row decayRow) (namespace, slug string, outcome retireOutcome, err error) {
 	tx, err := j.DB.Begin(ctx)
 	if err != nil {
-		return err
+		return "", "", 0, err
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
 
+	var live bool
+	err = tx.QueryRow(ctx,
+		`SELECT namespace, slug, deleted_at IS NULL FROM documents WHERE id = $1 FOR UPDATE`,
+		row.id).Scan(&namespace, &slug, &live)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !live) {
+		// Nothing was written; the deferred Rollback ends the transaction
+		// and releases the lock.
+		return row.namespace, row.slug, gone, nil
+	}
+	if err != nil {
+		return "", "", 0, err
+	}
+
+	// The id is the parameter after the rule's own. A new slice, so the
+	// append cannot write into the backing array of rule.params, which
+	// every retire of the run shares.
+	args := make([]any, 0, len(rule.params)+1)
+	args = append(args, rule.params...)
+	args = append(args, row.id)
 	var length *int64
 	err = tx.QueryRow(ctx,
-		`UPDATE documents SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING LENGTH(content) AS content_length`,
-		row.id).Scan(&length)
-	switch {
-	case err == nil:
-		var bytes int64
-		if length != nil {
-			bytes = *length
-		}
-		if _, err := tx.Exec(ctx, usageSQL, row.namespace, -1, -bytes); err != nil {
-			return err
-		}
-	case !errors.Is(err, pgx.ErrNoRows):
-		return err
+		`UPDATE documents d SET deleted_at = NOW()
+         WHERE d.id = $`+strconv.Itoa(len(args))+` AND d.deleted_at IS NULL AND (`+rule.where+`)
+         RETURNING d.namespace, d.slug, LENGTH(d.content) AS content_length`,
+		args...).Scan(&namespace, &slug, &length)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The key the lock read, which the lock still holds.
+		return namespace, slug, rescued, nil
 	}
-	if _, err := tx.Exec(ctx, chunksSQL, row.namespace, row.slug); err != nil {
-		return err
+	if err != nil {
+		return "", "", 0, err
 	}
-	return tx.Commit(ctx)
+	var bytes int64
+	if length != nil {
+		bytes = *length
+	}
+	if _, err := tx.Exec(ctx, usageSQL, namespace, -1, -bytes); err != nil {
+		return "", "", 0, err
+	}
+	if _, err := tx.Exec(ctx, chunksSQL, namespace, slug); err != nil {
+		return "", "", 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", "", 0, err
+	}
+	return namespace, slug, retired, nil
 }
 
 // PurgeCallLogs hard-deletes virtual_agent_calls rows past

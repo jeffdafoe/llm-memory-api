@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 )
 
@@ -388,107 +390,29 @@ func (rt *Routes) actorsDelete(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	ctx := r.Context()
-	tx, err := rt.DB.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	// Re-read and lock the actor inside the transaction. Several steps below
-	// delete by name, and names are unique only among live actors: if a
-	// second delete of the same id committed after the read above and the
-	// name was then registered again, those steps would hit the new account.
-	// While this row is locked and still has its name, no other actor can.
-	// The ownership check above is by id, and no route renames an actor, so
-	// the locked row is the one that was authorized.
-	err = tx.QueryRow(ctx, "SELECT name FROM actors WHERE id = $1 FOR UPDATE", actorID).Scan(&name)
-	if errors.Is(err, pgx.ErrNoRows) {
-		httpapi.WriteError(w, http.StatusNotFound, "NOT_FOUND", "Actor not found")
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-
-	rows, err := tx.Query(ctx,
-		`SELECT a.id, a.name FROM actors a
-         JOIN agent_configuration ac ON ac.actor_id = a.id
-         WHERE a.created_by = $1 AND ac.virtual = true
-           FOR UPDATE OF a`, actorID)
-	if err != nil {
-		return err
-	}
-	ids := []int{actorID}
-	names := []string{name}
-	vaIDs := []int{}
-	vaNames := []string{}
-	for rows.Next() {
-		var id int
-		var n string
-		if err := rows.Scan(&id, &n); err != nil {
-			rows.Close()
+	var res actorDeleted
+	for attempt := 1; ; attempt++ {
+		var found, retry bool
+		res, found, retry, err = rt.deleteActorOnce(ctx, actorID)
+		if err != nil {
 			return err
 		}
-		vaIDs = append(vaIDs, id)
-		vaNames = append(vaNames, n)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	ids = append(ids, vaIDs...)
-	names = append(names, vaNames...)
-
-	for _, id := range ids {
-		for _, sql := range actorDeleteSteps {
-			if _, err := tx.Exec(ctx, sql, id); err != nil {
-				return err
-			}
+		if !found {
+			httpapi.WriteError(w, http.StatusNotFound, "NOT_FOUND", "Actor not found")
+			return nil
+		}
+		if !retry {
+			break
+		}
+		// The bound only stops a delete that keeps losing the race with new
+		// virtual agents from looping; one retry covers a single creation.
+		if attempt == maxActorDeleteAttempts {
+			httpapi.WriteError(w, http.StatusConflict, "CONFLICT",
+				"The actor's virtual agents changed during the delete; delete it again.")
+			return nil
 		}
 	}
-	// Discussions they created, after every row that points at them.
-	for _, id := range ids {
-		if _, err := tx.Exec(ctx, "DELETE FROM discussions WHERE created_by_actor_id = $1", id); err != nil {
-			return err
-		}
-	}
-	// Each actor's namespace is its name.
-	for _, n := range names {
-		if _, err := tx.Exec(ctx, "DELETE FROM memory_chunks WHERE namespace = $1", n); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, "DELETE FROM documents WHERE namespace = $1", n); err != nil {
-			return err
-		}
-		for _, sql := range actorNamespaceDeleteSteps {
-			if _, err := tx.Exec(ctx, sql, n); err != nil {
-				return err
-			}
-		}
-	}
-	// Signup records. Virtual agents never register by invite, but a match
-	// on their names costs nothing.
-	for _, n := range names {
-		if err := deleteSignupRecords(ctx, tx, n); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.Exec(ctx, "UPDATE actors SET created_by = NULL WHERE created_by = ANY($1::int[])", ids); err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if _, err := tx.Exec(ctx, "DELETE FROM agent_configuration WHERE actor_id = $1", id); err != nil {
-			return err
-		}
-	}
-	// The owned virtual agents first, then the actor.
-	for _, id := range append(vaIDs, actorID) {
-		if _, err := tx.Exec(ctx, "DELETE FROM actors WHERE id = $1", id); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return err
-	}
+	name, ids, vaNames := res.name, res.ids, res.vaNames
 
 	rt.Actors.Clear()
 	for _, id := range ids {
@@ -512,4 +436,170 @@ func (rt *Routes) actorsDelete(w http.ResponseWriter, r *http.Request) error {
 		Message string  `json:"message"`
 		Deleted deleted `json:"deleted"`
 	}{"Actor deleted", deleted{name, vaNames}})
+}
+
+// maxActorDeleteAttempts bounds deleteActorOnce's retries in actorsDelete.
+const maxActorDeleteAttempts = 3
+
+// actorDeleted is what one committed actor delete removed: the actor's
+// name, every deleted actor id (the actor first) and its virtual agents'
+// names.
+type actorDeleted struct {
+	name    string
+	ids     []int
+	vaNames []string
+}
+
+// deleteActorOnce deletes the actor, its virtual agents and everything that
+// belongs to them in one transaction. found is false when the actor no
+// longer exists. retry reports that the actor's virtual agents changed
+// between the unlocked read of their namespaces and the row locks; nothing
+// was written, and the caller runs it again.
+func (rt *Routes) deleteActorOnce(ctx context.Context, actorID int) (res actorDeleted, found, retry bool, err error) {
+	tx, err := rt.DB.Begin(ctx)
+	if err != nil {
+		return res, false, false, err
+	}
+	defer tx.Rollback(ctx)
+
+	// The namespaces this delete empties (each actor's namespace is its
+	// name), read without a lock: they are needed before any row lock.
+	rows, err := tx.Query(ctx,
+		`SELECT name FROM actors WHERE id = $1
+         UNION ALL
+         SELECT a.name FROM actors a
+           JOIN agent_configuration ac ON ac.actor_id = a.id
+          WHERE a.created_by = $1 AND ac.virtual = true`, actorID)
+	if err != nil {
+		return res, false, false, err
+	}
+	locked, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return res, false, false, err
+	}
+	// The folder-move lock of each of those namespaces, exclusive, before any
+	// row lock (the order is at notes.moveFolderLockClass). Exclusive keeps
+	// out every write that holds it shared (save, restore, note move, the
+	// ingest): this transaction deletes a namespace's chunks before its
+	// documents, and an ingest holds its note's row FOR UPDATE and then
+	// deletes the note's chunks, so with both holding the lock shared each
+	// could wait for a row the other holds. Before the actors rows, because
+	// a save that holds the lock shared can wait for those rows (the
+	// foreign-key check of documents.created_by_actor_id): with the actors
+	// rows locked first, this delete would wait for the save and the save
+	// for this delete.
+	if err := memory.LockNamespacesExclusive(ctx, tx, locked...); err != nil {
+		return res, false, false, err
+	}
+
+	// Re-read and lock the actor inside the transaction. Several steps below
+	// delete by name, and names are unique only among live actors: if a
+	// second delete of the same id committed after the read above and the
+	// name was then registered again, those steps would hit the new account.
+	// While this row is locked and still has its name, no other actor can.
+	// The ownership check above is by id, and no route renames an actor, so
+	// the locked row is the one that was authorized.
+	var name string
+	err = tx.QueryRow(ctx, "SELECT name FROM actors WHERE id = $1 FOR UPDATE", actorID).Scan(&name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return res, false, false, nil
+	}
+	if err != nil {
+		return res, false, false, err
+	}
+
+	rows, err = tx.Query(ctx,
+		`SELECT a.id, a.name FROM actors a
+         JOIN agent_configuration ac ON ac.actor_id = a.id
+         WHERE a.created_by = $1 AND ac.virtual = true
+           FOR UPDATE OF a`, actorID)
+	if err != nil {
+		return res, false, false, err
+	}
+	ids := []int{actorID}
+	names := []string{name}
+	vaIDs := []int{}
+	vaNames := []string{}
+	for rows.Next() {
+		var id int
+		var n string
+		if err := rows.Scan(&id, &n); err != nil {
+			rows.Close()
+			return res, false, false, err
+		}
+		vaIDs = append(vaIDs, id)
+		vaNames = append(vaNames, n)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return res, false, false, err
+	}
+	ids = append(ids, vaIDs...)
+	names = append(names, vaNames...)
+
+	// A virtual agent created between the unlocked read and the actor's row
+	// lock has a namespace this transaction did not lock, and the lock
+	// cannot be taken now, after the row locks, without breaking the lock
+	// order. Start again; the deferred Rollback releases every lock first.
+	// The locked actor row stops any further creation (its foreign-key
+	// check waits for the row), so the next attempt reads the full set. A
+	// virtual agent removed in the meantime only leaves an extra lock.
+	for _, n := range names {
+		if !slices.Contains(locked, n) {
+			return res, true, true, nil
+		}
+	}
+
+	for _, id := range ids {
+		for _, sql := range actorDeleteSteps {
+			if _, err := tx.Exec(ctx, sql, id); err != nil {
+				return res, false, false, err
+			}
+		}
+	}
+	// Discussions they created, after every row that points at them.
+	for _, id := range ids {
+		if _, err := tx.Exec(ctx, "DELETE FROM discussions WHERE created_by_actor_id = $1", id); err != nil {
+			return res, false, false, err
+		}
+	}
+	// Each actor's namespace is its name.
+	for _, n := range names {
+		if _, err := tx.Exec(ctx, "DELETE FROM memory_chunks WHERE namespace = $1", n); err != nil {
+			return res, false, false, err
+		}
+		if _, err := tx.Exec(ctx, "DELETE FROM documents WHERE namespace = $1", n); err != nil {
+			return res, false, false, err
+		}
+		for _, sql := range actorNamespaceDeleteSteps {
+			if _, err := tx.Exec(ctx, sql, n); err != nil {
+				return res, false, false, err
+			}
+		}
+	}
+	// Signup records. Virtual agents never register by invite, but a match
+	// on their names costs nothing.
+	for _, n := range names {
+		if err := deleteSignupRecords(ctx, tx, n); err != nil {
+			return res, false, false, err
+		}
+	}
+	if _, err := tx.Exec(ctx, "UPDATE actors SET created_by = NULL WHERE created_by = ANY($1::int[])", ids); err != nil {
+		return res, false, false, err
+	}
+	for _, id := range ids {
+		if _, err := tx.Exec(ctx, "DELETE FROM agent_configuration WHERE actor_id = $1", id); err != nil {
+			return res, false, false, err
+		}
+	}
+	// The owned virtual agents first, then the actor.
+	for _, id := range append(vaIDs, actorID) {
+		if _, err := tx.Exec(ctx, "DELETE FROM actors WHERE id = $1", id); err != nil {
+			return res, false, false, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return res, false, false, err
+	}
+	return actorDeleted{name: name, ids: ids, vaNames: vaNames}, true, false, nil
 }

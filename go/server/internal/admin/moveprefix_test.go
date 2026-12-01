@@ -96,6 +96,10 @@ func TestMovePrefixSetErrorAfterScan(t *testing.T) {
 	expectPrefixSourceX(mock)
 	mock.ExpectQuery("SELECT d.id, d.slug, d.title, m.source_id").WithArgs("alpha", []int{1}, []string{"b/x"}).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "title", "source_id"}))
+	// The note's landing at "b/x" is checked against the raw files that do
+	// not move, with no collision.
+	mock.ExpectQuery("SELECT m.kind").WithArgs("alpha", []string{"a/x"}, []string{"b/x"}, []string{}, []string{}).
+		WillReturnRows(pgxmock.NewRows([]string{"kind", "old_name", "new_name", "source_file"}))
 	mock.ExpectRollback()
 	expectErrorMessage(mock, "number 7 is not iterable (cannot read property Symbol(Symbol.iterator))")
 	rec := serve(h, asUser(1, "/v1/admin/notes/move-prefix", setErrorBody))

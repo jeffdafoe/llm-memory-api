@@ -2,6 +2,7 @@ package notes
 
 import (
 	"context"
+	"regexp"
 	"testing"
 	"time"
 
@@ -35,6 +36,10 @@ func newProbe() *enrichProbe {
 	return &enrichProbe{release: make(chan struct{}), done: make(chan struct{})}
 }
 
+// namespaceLockSQL is the shared folder-move lock a save takes
+// (memory.LockNamespacesShared).
+const namespaceLockSQL = `SELECT pg_advisory_xact_lock_shared($1, hashtext($2))`
+
 // upsertSaving answers an upsert of agent-a/context/x over a live note of
 // the same length (no quota check) whose stored metadata is meta.
 func upsertSaving(t *testing.T, meta string, enricher Enricher) (*Service, pgxmock.PgxPoolIface) {
@@ -43,9 +48,13 @@ func upsertSaving(t *testing.T, meta string, enricher Enricher) (*Service, pgxmo
 	mock.ExpectQuery("AS content_length FROM documents").WithArgs("agent-a", "context/x").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "content_length"}).AddRow(7, func() *int { n := 4; return &n }()))
 	now := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
-	mock.ExpectQuery("UPDATE documents").WithArgs("T", "body", 7, "context").
+	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta(namespaceLockSQL)).WithArgs(moveFolderLockClass, "agent-a").
+		WillReturnResult(pgxmock.NewResult("SELECT", 1))
+	mock.ExpectQuery("UPDATE documents").WithArgs("T", "body", 7, "context", "agent-a", "context/x").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "namespace", "slug", "title", "created_by_actor_id", "created_at", "updated_at", "metadata", "extension"}).
 			AddRow(7, "agent-a", "context/x", "T", (*int)(nil), &now, &now, []byte(meta), (*string)(nil)))
+	mock.ExpectCommit()
 	mock.ExpectExec("INSERT INTO namespace_usage").WithArgs("agent-a", 0, 0).WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	store := config.NewStore()
 	store.Set("note_maximum_size", "512000")

@@ -23,9 +23,10 @@ func (fixedEmbedder) Embed(ctx context.Context, texts []string) ([][]float64, er
 }
 
 const (
-	ingestLockSQL   = `SELECT pg_advisory_xact_lock($1, hashtext($2::text || '/' || LOWER($3::text)))`
-	ingestDeleteSQL = "DELETE FROM memory_chunks WHERE namespace = $1 AND LOWER(source_file) = LOWER($2)"
-	ingestInsertSQL = "INSERT INTO memory_chunks (namespace, source_file, heading, chunk_text, embedding) VALUES ($1, $2, $3, $4, $5)"
+	namespaceLockSQL = `SELECT pg_advisory_xact_lock_shared($1, hashtext($2))`
+	ingestLockSQL    = `SELECT pg_advisory_xact_lock($1, hashtext($2::text || '/' || LOWER($3::text)))`
+	ingestDeleteSQL  = "DELETE FROM memory_chunks WHERE namespace = $1 AND LOWER(source_file) = LOWER($2)"
+	ingestInsertSQL  = "INSERT INTO memory_chunks (namespace, source_file, heading, chunk_text, embedding) VALUES ($1, $2, $3, $4, $5)"
 )
 
 // Ingest takes the per-file lock inside its transaction, before it deletes
@@ -34,6 +35,8 @@ const (
 func TestIngestLocksBeforeDelete(t *testing.T) {
 	mock := testutil.NewMock(t)
 	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta(namespaceLockSQL)).WithArgs(MoveFolderLockClass, "agent").
+		WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mock.ExpectExec(regexp.QuoteMeta(ingestLockSQL)).WithArgs(919001, "agent", "Notes/Race.md").
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mock.ExpectExec(regexp.QuoteMeta(ingestDeleteSQL)).WithArgs("agent", "Notes/Race.md").
@@ -61,6 +64,8 @@ func TestIngestLocksBeforeDelete(t *testing.T) {
 func TestIngestLockFails(t *testing.T) {
 	mock := testutil.NewMock(t)
 	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta(namespaceLockSQL)).WithArgs(MoveFolderLockClass, "agent").
+		WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mock.ExpectExec(regexp.QuoteMeta(ingestLockSQL)).WithArgs(919001, "agent", "race.md").
 		WillReturnError(errors.New("simulated lock failure"))
 	mock.ExpectRollback()

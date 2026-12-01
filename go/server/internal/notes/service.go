@@ -1,7 +1,8 @@
 // Package notes is the documents service: save, list, read, delete, restore,
 // edit and move notes (Node's services/documents.js). Every write keeps the
 // note's search chunks (memory package) and the namespace usage counters in
-// step, in the background.
+// step, in the background, except a move to another namespace, which moves
+// its usage counters in its own transaction (moveUsage).
 package notes
 
 import (
@@ -121,19 +122,69 @@ func (s *Service) recordFailure(code, namespace, slug string, fn func(ctx contex
 	}
 }
 
-// updateUsage moves the namespace_usage counters in the background. Usage
-// tracking never blocks or fails a note operation; a failure is dropped.
-func (s *Service) updateUsage(namespace string, countDelta, bytesDelta int) {
-	db.Background(func(ctx context.Context) {
-		s.DB.Exec(ctx, `
+// usageSQL adds $2 notes and $3 bytes to the namespace_usage row of
+// namespace $1. Each counter stops at zero: a delta that would take it
+// below zero is lost, not kept for later.
+const usageSQL = `
         INSERT INTO namespace_usage (namespace, note_count, total_bytes, updated_at)
         VALUES ($1, $2, $3, NOW())
         ON CONFLICT (namespace) DO UPDATE SET
             note_count = GREATEST(0, namespace_usage.note_count + $2),
             total_bytes = GREATEST(0, namespace_usage.total_bytes + $3),
             updated_at = NOW()
-    `, namespace, countDelta, bytesDelta)
+    `
+
+// updateUsage moves the namespace_usage counters in the background. Usage
+// tracking never blocks or fails a note operation; a failure is dropped.
+func (s *Service) updateUsage(namespace string, countDelta, bytesDelta int) {
+	db.Background(func(ctx context.Context) {
+		s.DB.Exec(ctx, usageSQL, namespace, countDelta, bytesDelta)
 	})
+}
+
+// moveUsage moves note id's count and bytes from namespace from to
+// namespace to, inside tx, the transaction of a Move that changes the
+// note's namespace.
+//
+// It runs in the move's transaction, not in the background after the
+// commit, so the target is charged when the note becomes visible there.
+// Any write that finds the note at the target and credits it back (a
+// delete, the decay retire) then comes after the charge. With the charge in
+// the background, such a credit could land first, stop at zero, and the
+// charge after it left the target counting a note it does not hold. A
+// failure here fails the move, as a failed credit fails the decay retire.
+//
+// The size is read here, under the row lock of the move's UPDATE, so it is
+// the size of the content that moves, even when a save changed the note
+// after Move first read it.
+//
+// The two rows are updated in namespace order, so two moves in opposite
+// directions lock them in the same order and cannot deadlock on them. Move
+// takes the namespace folder-move locks before any row lock, and these
+// rows come last (notes.moveFolderLockClass has the order).
+func moveUsage(ctx context.Context, tx pgx.Tx, id int, from, to string) error {
+	var length *int
+	if err := tx.QueryRow(ctx, "SELECT LENGTH(content) FROM documents WHERE id = $1", id).Scan(&length); err != nil {
+		return err
+	}
+	size := 0
+	if length != nil {
+		size = *length
+	}
+	type delta struct {
+		namespace    string
+		count, bytes int
+	}
+	deltas := []delta{{from, -1, -size}, {to, 1, size}}
+	if strings.Compare(to, from) < 0 {
+		deltas[0], deltas[1] = deltas[1], deltas[0]
+	}
+	for _, d := range deltas {
+		if _, err := tx.Exec(ctx, usageSQL, d.namespace, d.count, d.bytes); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkQuota returns the 413 message when adding bytes to the namespace
@@ -249,6 +300,16 @@ func scanSaved(row pgx.Row) (SavedNote, error) {
 // Afterwards, in the background: the note is indexed for search, the usage
 // counters move, and enrichment runs when it is turned on.
 func (s *Service) Save(ctx context.Context, in SaveInput) (SavedNote, error) {
+	return s.save(ctx, in, 1)
+}
+
+// maxSaveAttempts bounds how often an upsert starts again because the note
+// it found was moved or deleted before its write. A real rename or delete
+// does not repeat that often.
+const maxSaveAttempts = 3
+
+// save is Save; attempt counts the starts (see the upsert's guard below).
+func (s *Service) save(ctx context.Context, in SaveInput, attempt int) (SavedNote, error) {
 	if in.Title == "" || in.Content == "" {
 		return SavedNote{}, badRequest("Required fields: title, content")
 	}
@@ -333,10 +394,26 @@ func (s *Service) Save(ctx context.Context, in SaveInput) (SavedNote, error) {
 	}
 	extension := cleanExtension(in.Extension)
 
+	// The write holds the namespace's folder-move lock, shared, until it
+	// commits. A folder move checks where its raw chunk files land against
+	// the live notes, then moves the chunks; a note saved between the two
+	// would take moved raw chunks as its own. With the lock the save waits
+	// for a running move, and a move waits for the save and then sees the
+	// note. Rollback after Commit is a no-op; the uncancelled context lets
+	// it run if ctx is cancelled mid-save.
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return SavedNote{}, err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := memory.LockNamespacesShared(ctx, tx, in.Namespace); err != nil {
+		return SavedNote{}, err
+	}
+
 	var doc SavedNote
 	if existing {
 		sets := ""
-		params := []any{in.Title, in.Content, existingID, kind}
+		params := []any{in.Title, in.Content, existingID, kind, in.Namespace, slug}
 		// Explicit casts: the optional parameters have no other type
 		// context in the assignment.
 		if metadata != nil {
@@ -347,16 +424,32 @@ func (s *Service) Save(ctx context.Context, in SaveInput) (SavedNote, error) {
 			params = append(params, *extension)
 			sets += fmt.Sprintf(", extension = $%d::varchar", len(params))
 		}
-		doc, err = scanSaved(s.DB.QueryRow(ctx, `
+		// The lookup above ran before the lock, so the note it found may
+		// have been moved (to another namespace too) or deleted since. The
+		// guard writes only a note that is still live at this slug in this
+		// namespace, the one whose lock this save holds.
+		doc, err = scanSaved(tx.QueryRow(ctx, `
             UPDATE documents
             SET title = $1, content = $2, deleted_at = NULL, updated_at = NOW(), kind = $4`+sets+`
-            WHERE id = $3
+            WHERE id = $3 AND namespace = $5 AND LOWER(slug) = LOWER($6) AND deleted_at IS NULL
             RETURNING `+savedColumns, params...))
+		if errors.Is(err, pgx.ErrNoRows) {
+			if attempt == maxSaveAttempts {
+				return SavedNote{}, apierr.New(http.StatusConflict,
+					`Note at slug "`+slug+`" was moved or deleted during the save; save it again.`)
+			}
+			// Start again from the lookup, which now finds the note at the
+			// slug, or none (an insert). The rollback comes first: the
+			// next attempt takes the lock on its own connection, and could
+			// queue behind a folder move that waits for this one.
+			tx.Rollback(context.WithoutCancel(ctx))
+			return s.save(ctx, in, attempt+1)
+		}
 		if err != nil {
 			return SavedNote{}, err
 		}
 	} else {
-		doc, err = scanSaved(s.DB.QueryRow(ctx, `
+		doc, err = scanSaved(tx.QueryRow(ctx, `
                 INSERT INTO documents (namespace, slug, title, content, created_by_actor_id, kind, metadata, extension)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                 RETURNING `+savedColumns,
@@ -373,6 +466,9 @@ func (s *Service) Save(ctx context.Context, in SaveInput) (SavedNote, error) {
 			}
 			return SavedNote{}, err
 		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return SavedNote{}, err
 	}
 
 	if existing {
@@ -732,13 +828,29 @@ func (s *Service) Restore(ctx context.Context, namespace, slug string) (Restored
 		return Restored{}, apierr.New(http.StatusRequestEntityTooLarge, msg)
 	}
 
+	// A restore makes a note live at its slug, as a save does, so it holds
+	// the folder-move lock the same way (see Save).
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return Restored{}, err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := memory.LockNamespacesShared(ctx, tx, namespace); err != nil {
+		return Restored{}, err
+	}
 	var r Restored
-	err = s.DB.QueryRow(ctx, `
+	// The read above ran before the lock. The guard restores the row only
+	// if it is still a deleted note at this slug in this namespace; a
+	// concurrent restore that won makes this one a 404.
+	err = tx.QueryRow(ctx, `
         UPDATE documents d
         SET deleted_at = NULL
-        WHERE d.id = $1
+        WHERE d.id = $1 AND d.namespace = $2 AND LOWER(d.slug) = LOWER($3) AND d.deleted_at IS NOT NULL
         RETURNING d.id, d.namespace, d.slug, d.title
-    `, id).Scan(&r.ID, &r.Namespace, &r.Slug, &r.Title)
+    `, id, namespace, slug).Scan(&r.ID, &r.Namespace, &r.Slug, &r.Title)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Restored{}, apierr.New(http.StatusNotFound, "No deleted note found: "+slug)
+	}
 	if err != nil {
 		// The one-live-note-per-slug index ignores case: a live note at
 		// this slug in any case blocks the restore.
@@ -747,6 +859,9 @@ func (s *Service) Restore(ctx context.Context, namespace, slug string) (Restored
 			return Restored{}, apierr.New(http.StatusConflict,
 				"A live note already exists at slug: "+slug+". Move or delete it before restoring.")
 		}
+		return Restored{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return Restored{}, err
 	}
 	s.updateUsage(namespace, 1, bytes)
@@ -924,10 +1039,9 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 
 	var sourceID int
 	var title *string
-	var length *int
 	err := s.DB.QueryRow(ctx,
-		"SELECT id, title, LENGTH(content) AS content_length FROM documents WHERE namespace = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NULL",
-		in.Namespace, in.Slug).Scan(&sourceID, &title, &length)
+		"SELECT id, title FROM documents WHERE namespace = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NULL",
+		in.Namespace, in.Slug).Scan(&sourceID, &title)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, notFound(in.Slug)
 	}
@@ -960,6 +1074,17 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
 
+	// The note lands at a slug of the target namespace with its chunks, and
+	// its chunks leave the source namespace, so the move holds the
+	// folder-move lock of both, shared (see Save). A shared request waits
+	// behind a folder move that is itself waiting for the lock, so two
+	// moves that took the two namespaces in opposite orders could deadlock
+	// through two folder moves. LockNamespacesShared takes them in the
+	// order of their lock keys.
+	if err := memory.LockNamespacesShared(ctx, tx, in.Namespace, target); err != nil {
+		return nil, err
+	}
+
 	// Only the live row (sourceID). Soft-deleted copies stay at the old slug
 	// as its restore points; moving them too made the RETURNING row (the
 	// note this answers with) whichever copy came back first. The row must
@@ -987,16 +1112,13 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 		in.NewSlug, target, in.Namespace, in.Slug); err != nil {
 		return nil, err
 	}
+	if target != in.Namespace {
+		if err := moveUsage(ctx, tx, sourceID, in.Namespace, target); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
-	}
-	if target != in.Namespace {
-		size := 0
-		if length != nil {
-			size = *length
-		}
-		s.updateUsage(in.Namespace, -1, -size)
-		s.updateUsage(target, 1, size)
 	}
 	if note.CreatedBy, err = s.createdByName(ctx, note.CreatedByActorID); err != nil {
 		return nil, err
