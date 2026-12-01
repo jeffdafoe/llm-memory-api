@@ -26,6 +26,11 @@
 # is down, a pin cannot be read), and then it leaves the issue alone, so an
 # outage can never close an issue whose pins are still stale.
 #
+# Every finding has a stable ID, shown in the report. A finding someone has
+# decided to live with goes in .github/stale-pins-accepted with a review date
+# (LLM-1093): until that date it is listed as accepted and does not keep the
+# issue open.
+#
 # Needs bash, curl, jq, GNU date/sed/sort and an authenticated gh (GH_TOKEN).
 
 set -euo pipefail
@@ -44,6 +49,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 REPO="${GITHUB_REPOSITORY:-jeffdafoe/llm-memory-api}"
 LABEL="stale-pins"
 ISSUE_TITLE="Stale version pins"
+ACCEPTED_FILE=".github/stale-pins-accepted"
 DEPENDABOT_MAX_AGE_DAYS=14
 EOL_WARN_MONTHS=12
 
@@ -51,10 +57,19 @@ TODAY="$(date -u +%F)"
 EOL_WARN_DATE="$(date -u -d "+${EOL_WARN_MONTHS} months" +%F)"
 
 findings=()
+finding_ids=()
+accepted=()
 errors=()
 
+# finding ID TEXT
+# ID names the finding the same way every week (it carries no version), so an
+# entry in ACCEPTED_FILE keeps matching while the latest release moves on.
+# It carries no location either: the copies of one pin, and one module
+# required in more than one go.mod, share an ID, so one entry accepts them
+# all. They are one decision and are upgraded together.
 finding() {
-    findings+=("$1")
+    finding_ids+=("$1")
+    findings+=("$2 ID: \`$1\`.")
 }
 
 error() {
@@ -70,6 +85,14 @@ version_lt() {
     [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
 }
 
+# $1 with leading and trailing whitespace removed.
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
 # Value of a top-level key in an Ansible vars file, quotes stripped.
 yaml_var() {
     sed -nE "s/^$2:[[:space:]]*\"?([^\"#[:space:]]*)\"?.*/\1/p" "$ROOT/$1" | head -n 1
@@ -77,11 +100,14 @@ yaml_var() {
 
 # compare_pins NAME LATEST "where=version"...
 # Flags each pin older than LATEST (skipped when LATEST is empty) and flags the
-# set when the pins disagree, since every copy has to change together.
+# set when the pins disagree, since every copy has to change together. The
+# finding ID is NAME in lower case with dashes ("Go toolchain" is
+# go-toolchain), and "<ID> mismatch" for the disagreement.
 compare_pins() {
     local name="$1" latest="$2"
     shift 2
-    local pin where version seen=""
+    local id pin where version seen=""
+    id="$(printf '%s' "$name" | tr '[:upper:] ' '[:lower:]-')"
     for pin in "$@"; do
         where="${pin%%=*}"
         version="${pin#*=}"
@@ -90,14 +116,14 @@ compare_pins() {
             continue
         fi
         if [ -n "$latest" ] && version_lt "$version" "$latest"; then
-            finding "**$name**: \`$where\` pins $version. The latest stable release is $latest."
+            finding "$id" "**$name**: \`$where\` pins $version. The latest stable release is $latest."
         fi
         seen+="$version"$'\n'
     done
     local distinct
     distinct="$(printf '%s' "$seen" | sort -u)"
     if [ "$(printf '%s\n' "$distinct" | grep -c .)" -gt 1 ]; then
-        finding "**$name**: the pins disagree ($(printf '%s\n' "$distinct" | paste -sd, - | sed 's/,/, /g')). Change every copy together."
+        finding "$id mismatch" "**$name**: the pins disagree ($(printf '%s\n' "$distinct" | paste -sd, - | sed 's/,/, /g')). Change every copy together."
     fi
 }
 
@@ -199,11 +225,11 @@ check_eol() {
             continue
         fi
         if [ "$eol" = "true" ]; then
-            finding "**$name $major** is past end of life."
+            finding "eol $product $major" "**$name $major** is past end of life."
         elif [[ "$eol" < "$TODAY" ]]; then
-            finding "**$name $major** reached end of life on $eol."
+            finding "eol $product $major" "**$name $major** reached end of life on $eol."
         elif [[ "$eol" < "$EOL_WARN_DATE" ]]; then
-            finding "**$name $major** reaches end of life on $eol, less than $EOL_WARN_MONTHS months from now."
+            finding "eol $product $major" "**$name $major** reaches end of life on $eol, less than $EOL_WARN_MONTHS months from now."
         fi
     done
 }
@@ -243,8 +269,13 @@ check_dependabot_prs() {
     fi
     local pr
     while IFS= read -r pr; do
-        if [ -n "$pr" ]; then
-            finding "**Dependabot PR waiting more than $DEPENDABOT_MAX_AGE_DAYS days**: $pr"
+        if [ -z "$pr" ]; then
+            continue
+        fi
+        if [[ "$pr" =~ ^\[#([0-9]+)\] ]]; then
+            finding "dependabot #${BASH_REMATCH[1]}" "**Dependabot PR waiting more than $DEPENDABOT_MAX_AGE_DAYS days**: $pr"
+        else
+            error "Dependabot: cannot read the PR number from \`$pr\`."
         fi
     done <<< "$prs"
 }
@@ -299,7 +330,7 @@ check_go_majors() {
             200)
                 stable="$(grep -v -- '-' "$body" | sort -V | tail -n 1 || true)"
                 if [ -n "$stable" ]; then
-                    finding "**Go module major**: \`$gomod\` requires \`$path\` $version. \`$next\` is out ($stable). The upgrade changes the import path, so Dependabot does not offer it."
+                    finding "go-major $next" "**Go module major**: \`$gomod\` requires \`$path\` $version. \`$next\` is out ($stable). The upgrade changes the import path, so Dependabot does not offer it."
                 fi
                 ;;
             404|410)
@@ -421,7 +452,87 @@ check_client_release() {
     if [ "$count" -gt 10 ]; then
         list+="; and $((count - 10)) more"
     fi
-    finding "**Client tools**: $count commit(s) since \`$tag\`, the latest release, change what memory-sync, mail-send and discuss are built from: $list. The tools page and self-update ship only the latest release. Tag a new \`v*\` release."
+    finding "client-release" "**Client tools**: $count commit(s) since \`$tag\`, the latest release, change what memory-sync, mail-send and discuss are built from: $list. The tools page and self-update ship only the latest release. Tag a new \`v*\` release."
+}
+
+# apply_accepted
+# Reads ACCEPTED_FILE, one "ID | YYYY-MM-DD | reason" entry per line (blank
+# lines and # comments skipped), and moves each finding whose ID has an entry
+# dated today or later to the accepted list. After the date, the finding
+# stays a finding and says that its acceptance ran out. An entry that no
+# finding used becomes a finding of its own, so the list does not outlive
+# the upgrade that ended it. That step is skipped when any check failed: a
+# check that did not complete reports nothing for its entries to match. An
+# unreadable file, a line that does not parse, a bad date and a repeated ID
+# are errors.
+apply_accepted() {
+    local file="$ROOT/$ACCEPTED_FILE" contents
+    # Read the whole file first: a failed read inside the loop below would
+    # look like the end of the file, and an empty list must not come from that.
+    if [ ! -f "$file" ] || ! contents="$(cat -- "$file")"; then
+        error "Accepted list: cannot read \`$ACCEPTED_FILE\`."
+        return
+    fi
+    local -A review_by=() reason_of=() used=()
+    local order=() line number=0 id date reason
+    while IFS= read -r line || [ -n "$line" ]; do
+        number=$((number + 1))
+        line="${line%$'\r'}"
+        if [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]]; then
+            continue
+        fi
+        # The reason may itself contain "|": only the first two split.
+        if ! [[ "$line" =~ ^([^|]*)\|([^|]*)\|(.*)$ ]]; then
+            error "Accepted list: line $number of \`$ACCEPTED_FILE\` is not \`ID | YYYY-MM-DD | reason\`."
+            continue
+        fi
+        id="$(trim "${BASH_REMATCH[1]}")"
+        date="$(trim "${BASH_REMATCH[2]}")"
+        reason="$(trim "${BASH_REMATCH[3]}")"
+        if [ -z "$id" ] || [ -z "$reason" ]; then
+            error "Accepted list: line $number of \`$ACCEPTED_FILE\` needs an ID and a reason."
+            continue
+        fi
+        if ! [[ "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || [ "$(date -u -d "$date" +%F 2>/dev/null)" != "$date" ]; then
+            error "Accepted list: line $number of \`$ACCEPTED_FILE\` has \`$date\`, which is not a YYYY-MM-DD date."
+            continue
+        fi
+        if [ -n "${review_by[$id]+x}" ]; then
+            error "Accepted list: \`$id\` is listed twice in \`$ACCEPTED_FILE\`."
+            continue
+        fi
+        review_by[$id]="$date"
+        reason_of[$id]="$reason"
+        order+=("$id")
+    done <<< "$contents"
+
+    local i kept=() kept_ids=()
+    for i in "${!findings[@]}"; do
+        id="${finding_ids[$i]}"
+        if [ -z "${review_by[$id]+x}" ]; then
+            kept+=("${findings[$i]}")
+            kept_ids+=("$id")
+            continue
+        fi
+        used[$id]=1
+        if [[ "${review_by[$id]}" < "$TODAY" ]]; then
+            kept+=("${findings[$i]} It was accepted until ${review_by[$id]} (${reason_of[$id]}). Look at it again, then raise the date or remove the entry from \`$ACCEPTED_FILE\`.")
+            kept_ids+=("$id")
+        else
+            accepted+=("${findings[$i]} Accepted until ${review_by[$id]}: ${reason_of[$id]}")
+        fi
+    done
+    findings=(${kept[@]+"${kept[@]}"})
+    finding_ids=(${kept_ids[@]+"${kept_ids[@]}"})
+
+    if [ "${#errors[@]}" -gt 0 ]; then
+        return
+    fi
+    for id in ${order[@]+"${order[@]}"}; do
+        if [ -z "${used[$id]+x}" ]; then
+            finding "accepted-unused $id" "**Accepted list**: the entry for \`$id\` matches no finding. Remove it from \`$ACCEPTED_FILE\`."
+        fi
+    done
 }
 
 check_go_toolchain
@@ -432,6 +543,7 @@ check_dependabot_prs
 check_go_majors go/server/go.mod
 check_go_majors go/client/go.mod
 check_client_release
+apply_accepted
 
 report="$(mktemp)"
 {
@@ -439,12 +551,22 @@ report="$(mktemp)"
     echo
     if [ "${#findings[@]}" -eq 0 ] && [ "${#errors[@]}" -gt 0 ]; then
         echo "No stale pins in the checks that completed."
+    elif [ "${#findings[@]}" -eq 0 ] && [ "${#accepted[@]}" -gt 0 ]; then
+        echo "Nothing needs a person now. The accepted findings are below."
     elif [ "${#findings[@]}" -eq 0 ]; then
         echo "All pins are current."
     else
         echo "These pins are behind and need a person to update them."
         echo
         printf -- '- %s\n' "${findings[@]}"
+    fi
+    if [ "${#accepted[@]}" -gt 0 ]; then
+        echo
+        echo "### Accepted"
+        echo
+        echo "Known, and accepted until the date given in \`$ACCEPTED_FILE\`."
+        echo
+        printf -- '- %s\n' "${accepted[@]}"
     fi
     if [ "${#errors[@]}" -gt 0 ]; then
         echo
@@ -483,7 +605,11 @@ if [ "$MODE" = "issue" ]; then
             gh issue create -R "$REPO" --title "$ISSUE_TITLE" --label "$LABEL" --body-file "$report"
         fi
     elif [ -n "$number" ]; then
-        gh issue close "$number" -R "$REPO" --comment "All pins are current as of $TODAY."
+        if [ "${#accepted[@]}" -gt 0 ]; then
+            gh issue close "$number" -R "$REPO" --comment "Nothing needs a person as of $TODAY. ${#accepted[@]} finding(s) are accepted in \`$ACCEPTED_FILE\` until their review date."
+        else
+            gh issue close "$number" -R "$REPO" --comment "All pins are current as of $TODAY."
+        fi
     fi
 fi
 
