@@ -31,19 +31,23 @@ import (
 // transaction it began, with that transaction and the update's number in
 // this DB (from 1). The hook runs before the update takes any row lock, so
 // a write it makes on the pool lands between the edit's read and its
-// update. With dropStamps, the last_accessed stamps that Read runs in the
-// background are dropped, so no write of the edit's own queues on the
-// note's row.
+// update. A nil hook does nothing. stamps counts the last_accessed stamps
+// run outside a transaction (the background stamp of Read). With
+// failUsage, the usage write inside a transaction fails (errUsage), after
+// the update.
 type editHookDB struct {
 	db.DB
-	hook       func(tx pgx.Tx, n int)
-	count      atomic.Int32
-	dropStamps bool
+	hook      func(tx pgx.Tx, n int)
+	count     atomic.Int32
+	stamps    atomic.Int32
+	failUsage bool
 }
 
+var errUsage = errors.New("usage write failed (test)")
+
 func (h *editHookDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	if h.dropStamps && strings.Contains(sql, "last_accessed") {
-		return pgconn.CommandTag{}, nil
+	if strings.Contains(sql, "last_accessed") {
+		h.stamps.Add(1)
 	}
 	return h.DB.Exec(ctx, sql, args...)
 }
@@ -63,9 +67,19 @@ type editHookTx struct {
 
 func (t editHookTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
 	if strings.Contains(sql, "UPDATE documents") {
-		t.h.hook(t.Tx, int(t.h.count.Add(1)))
+		n := int(t.h.count.Add(1))
+		if t.h.hook != nil {
+			t.h.hook(t.Tx, n)
+		}
 	}
 	return t.Tx.Query(ctx, sql, args...)
+}
+
+func (t editHookTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if t.h.failUsage && strings.Contains(sql, "namespace_usage") {
+		return pgconn.CommandTag{}, errUsage
+	}
+	return t.Tx.Exec(ctx, sql, args...)
 }
 
 // broadcastLog records the operations of the note events a service sends.
@@ -196,7 +210,7 @@ func TestEditWaitsForAWriteThatHoldsItsRow(t *testing.T) {
 			// before the scratch database goes.
 			var setupErr, finishErr error
 			var workerDone chan struct{}
-			hookDB := &editHookDB{DB: pool, dropStamps: true}
+			hookDB := &editHookDB{DB: pool}
 			hookDB.hook = func(editTx pgx.Tx, n int) {
 				if n != 1 {
 					return
