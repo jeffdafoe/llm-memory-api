@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -478,13 +479,42 @@ func (rt *ContentRoutes) syncSave(w http.ResponseWriter, r *http.Request) error 
 		httpapi.WriteError(w, http.StatusNotFound, "NOT_FOUND", "Actor not found")
 		return nil
 	}
+	// A mapping is a row keyed by the namespace name, which the admin actor
+	// delete erases with the namespace's actor (GDPR Art. 17). The
+	// namespace's actor is read now and checked again under its folder-move
+	// lock, shared, which the delete holds exclusive
+	// (memory.CheckNamespaceOwners): a mapping for a namespace erased while
+	// this ran is refused, not written after the delete. The namespace is
+	// still bound as sent; every value pgbind gives is text of a string kind,
+	// which fmt.Sprint gives back as the text Postgres stores.
+	namespaceParam := pgbind.Value(f.Raw("namespace"))
+	namespace := fmt.Sprint(namespaceParam)
 	ctx := r.Context()
-	row, _, err := pgjson.QueryOne(ctx, rt.DB, `
+	owners, err := memory.ReadNamespaceOwners(ctx, rt.DB, namespace)
+	if err != nil {
+		return err
+	}
+	tx, err := rt.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	// Rollback after Commit is a no-op; this covers every early return.
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := memory.LockNamespacesShared(ctx, tx, namespace); err != nil {
+		return err
+	}
+	if err := memory.CheckNamespaceOwners(ctx, tx, owners); err != nil {
+		return err
+	}
+	row, _, err := pgjson.QueryOne(ctx, tx, `
         INSERT INTO note_synchronization (actor_id, namespace, slug, local_path)
         VALUES ($1, $2, $3, $4)
         ON CONFLICT (actor_id, namespace, slug) DO UPDATE SET local_path = $4
-        RETURNING *`, actorID, pgbind.Value(f.Raw("namespace")), slug, pgbind.Value(f.Raw("local_path")))
+        RETURNING *`, actorID, namespaceParam, slug, pgbind.Value(f.Raw("local_path")))
 	if err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, map[string]pgjson.Row{"mapping": row})

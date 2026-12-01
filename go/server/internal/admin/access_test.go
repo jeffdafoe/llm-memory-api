@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/pashagolub/pgxmock/v6"
+
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 )
 
 func TestTemplatesAndAccessRequiredFields(t *testing.T) {
@@ -128,6 +130,7 @@ func TestAccessRequestReview(t *testing.T) {
 
 	pending("4", "pending")
 	mock.ExpectBegin()
+	issuerLock(mock)
 	mock.ExpectExec(regexp.QuoteMeta("UPDATE access_requests SET status = 'approved'")).WithArgs("ok", boundNumber("4")).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT realms FROM actors WHERE id = $1")).WithArgs(2).
@@ -163,8 +166,12 @@ func TestInviteCodes(t *testing.T) {
 			WithArgs(pgxmock.AnyArg(), "admin", days, realm).WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	}
 	// count is clamped to 1..50; a count that is not a safe integer is 1.
+	mock.ExpectBegin()
+	issuerLock(mock)
 	insert(int64(7), "r")
 	insert(int64(7), "r")
+	mock.ExpectCommit()
+	mock.ExpectRollback()
 	rec := httptest.NewRecorder()
 	if err := rt.inviteCodesGenerate(rec, request(`{"count":"2","expires_days":"7","realm":"r"}`)); err != nil {
 		t.Fatal(err)
@@ -180,7 +187,11 @@ func TestInviteCodes(t *testing.T) {
 
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT realms FROM actors WHERE id = $1")).WithArgs(2).
 		WillReturnRows(pgxmock.NewRows([]string{"realms"}).AddRow([]string{"home", "x"}))
+	mock.ExpectBegin()
+	issuerLock(mock)
 	insert(nil, "home")
+	mock.ExpectCommit()
+	mock.ExpectRollback()
 	if err := rt.inviteCodesGenerate(httptest.NewRecorder(), request(`{"count":null,"expires_days":""}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -201,6 +212,16 @@ func TestInviteCodes(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+// issuerLock expects lockInviteIssuer for the request user, actor 2
+// ("admin"): its namespace's folder-move lock shared, then the check that
+// it still holds the name (LLM-1083).
+func issuerLock(mock pgxmock.PgxPoolIface) {
+	mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock_shared($1, hashtext($2))")).
+		WithArgs(memory.MoveFolderLockClass, "admin").WillReturnResult(pgxmock.NewResult("SELECT", 1))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name FROM actors WHERE id = ANY($1::int[])")).WithArgs([]int{2}).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(2, "admin"))
+}
 
 // A client that hangs up during the pending or used check does not stop
 // the write after it, as Node's pool queries ran on.
@@ -223,6 +244,7 @@ func TestAccessWritesOutliveTheRequest(t *testing.T) {
 
 	delayedCheck("SELECT status, email FROM access_requests WHERE id = $1", []any{boundNumber("4")}, []any{"pending", "a@example.com"}, []string{"status", "email"})
 	mock.ExpectBegin()
+	issuerLock(mock)
 	mock.ExpectExec(regexp.QuoteMeta("UPDATE access_requests SET status = 'approved'")).WithArgs(nil, boundNumber("4")).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT realms FROM actors WHERE id = $1")).WithArgs(2).

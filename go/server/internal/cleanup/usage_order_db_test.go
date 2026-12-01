@@ -175,7 +175,9 @@ func waitDone(t *testing.T, done <-chan struct{}, what string) {
 // them with "deadlock detected". In namespace order the move commits and
 // then retention does.
 func TestRetentionAndAMoveTakeTheUsageRowsInOneOrder(t *testing.T) {
-	pool := testutil.ScratchDB(t, retireSchema)
+	// Move reads the target namespace's actor (LLM-1083).
+	pool := testutil.ScratchDB(t, retireSchema+`;
+CREATE TABLE actors (id integer PRIMARY KEY, name text UNIQUE NOT NULL)`)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	exec(t, pool, `

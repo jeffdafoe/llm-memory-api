@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/pashagolub/pgxmock/v6"
+
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 )
 
 func TestAccessRequestPending(t *testing.T) {
@@ -26,7 +28,7 @@ func TestAccessRequestPending(t *testing.T) {
 func TestAccessRequestAutoApproved(t *testing.T) {
 	rg := newRig(t, true)
 	var code any
-	rg.mock.ExpectBegin()
+	expectSystemFence(rg.mock)
 	rg.mock.ExpectQuery("INSERT INTO access_requests .* 'approved', NOW\\(\\)\\) RETURNING id").
 		WithArgs("a@example.com", "testing").WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(42))
 	rg.mock.ExpectExec("INSERT INTO invite_codes .* 'system', \\$2, NOW\\(\\) \\+ INTERVAL '7 days'").
@@ -45,7 +47,7 @@ func TestAccessRequestAutoApproved(t *testing.T) {
 // without its invite.
 func TestAccessRequestAutoApprovedRollsBack(t *testing.T) {
 	rg := newRig(t, true)
-	rg.mock.ExpectBegin()
+	expectSystemFence(rg.mock)
 	rg.mock.ExpectQuery("INSERT INTO access_requests").WithArgs("a@example.com", "testing").WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(42))
 	rg.mock.ExpectExec("INSERT INTO invite_codes").WithArgs(pgxmock.AnyArg(), 42).WillReturnError(errors.New("boom"))
 	rg.mock.ExpectRollback()
@@ -53,6 +55,20 @@ func TestAccessRequestAutoApprovedRollsBack(t *testing.T) {
 	if status != 500 || body["error"] != "Something went wrong" {
 		t.Fatalf("%d %v", status, body)
 	}
+}
+
+// expectSystemFence expects the auto-approval's fence on the "system"
+// actor (LLM-1083): the read of the actor (id 1) before the transaction,
+// the transaction's start, the namespace's folder-move lock shared,
+// and the check that the actor still holds the name.
+func expectSystemFence(mock pgxmock.PgxPoolIface) {
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT name, id FROM actors WHERE name = ANY($1::text[])")).WithArgs([]string{"system"}).
+		WillReturnRows(pgxmock.NewRows([]string{"name", "id"}).AddRow("system", 1))
+	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock_shared($1, hashtext($2))")).
+		WithArgs(memory.MoveFolderLockClass, "system").WillReturnResult(pgxmock.NewResult("SELECT", 1))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name FROM actors WHERE id = ANY($1::int[])")).WithArgs([]int{1}).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(1, "system"))
 }
 
 func TestAccessRequestValidation(t *testing.T) {
@@ -118,7 +134,7 @@ func TestAccessRequestWritesOutliveTheRequest(t *testing.T) {
 	}
 
 	rg = newRig(t, true)
-	rg.mock.ExpectBegin()
+	expectSystemFence(rg.mock)
 	rg.mock.ExpectQuery("INSERT INTO access_requests").WithArgs("a@example.com", "testing").
 		WillDelayFor(50 * time.Millisecond).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(42))
 	rg.mock.ExpectExec("INSERT INTO invite_codes").WithArgs(pgxmock.AnyArg(), 42).WillReturnResult(pgxmock.NewResult("INSERT", 1))

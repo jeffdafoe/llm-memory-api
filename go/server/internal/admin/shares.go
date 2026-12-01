@@ -15,6 +15,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsonutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/pgbind"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/pgjson"
@@ -65,6 +66,15 @@ func (rt *ContentRoutes) sharesCreate(w http.ResponseWriter, r *http.Request) er
 	if err := permissions.ValidateNamespace(owner); err != nil {
 		return err
 	}
+	// The owner namespace's actor, read before the access check that
+	// depends on the namespace, and checked again under the folder-move
+	// lock below. A delete that commits between the two cannot erase the
+	// caller's grant on the namespace and leave this share to be written.
+	ctx := r.Context()
+	owners, err := memory.ReadNamespaceOwners(ctx, rt.DB, owner)
+	if err != nil {
+		return err
+	}
 	if err := rt.requireAccess(r, owner, permissions.Write); err != nil {
 		return err
 	}
@@ -79,15 +89,33 @@ func (rt *ContentRoutes) sharesCreate(w http.ResponseWriter, r *http.Request) er
 		return apierr.New(http.StatusBadRequest, "Share-with-all cannot grant delete permission")
 	}
 
-	ctx := r.Context()
+	// A share is a row keyed by its owner namespace's name, which the admin
+	// actor delete erases with the namespace's actor (GDPR Art. 17). The
+	// owner's actor, read above, is checked again under the namespace's
+	// folder-move lock, shared, which the delete holds exclusive
+	// (memory.CheckNamespaceOwners): a share in a namespace erased while
+	// this ran is refused, not written after the delete. The lookup of an
+	// existing share and the write run in that transaction.
+	tx, err := rt.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	// Rollback after Commit is a no-op; this covers every early return.
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := memory.LockNamespacesShared(ctx, tx, owner); err != nil {
+		return err
+	}
+	if err := memory.CheckNamespaceOwners(ctx, tx, owners); err != nil {
+		return err
+	}
 	var existing []pgjson.Row
 	if shareWithAll {
-		existing, err = pgjson.Query(ctx, rt.DB, `SELECT id FROM note_permissions
+		existing, err = pgjson.Query(ctx, tx, `SELECT id FROM note_permissions
          WHERE owner_namespace = $1 AND slug_pattern = $2
            AND grantee_actor_id IS NULL
            AND revoked_at IS NULL`, owner, pattern)
 	} else {
-		existing, err = pgjson.Query(ctx, rt.DB, `SELECT id FROM note_permissions
+		existing, err = pgjson.Query(ctx, tx, `SELECT id FROM note_permissions
          WHERE owner_namespace = $1 AND slug_pattern = $2
            AND grantee_actor_id = $3
            AND revoked_at IS NULL`, owner, pattern, pgbind.Value(grantee))
@@ -98,18 +126,21 @@ func (rt *ContentRoutes) sharesCreate(w http.ResponseWriter, r *http.Request) er
 	var share pgjson.Row
 	if len(existing) > 0 {
 		id, _ := existing[0].Get("id")
-		share, _, err = pgjson.QueryOne(ctx, rt.DB, `UPDATE note_permissions SET can_read = $1, can_write = $2, can_delete = $3
+		share, _, err = pgjson.QueryOne(ctx, tx, `UPDATE note_permissions SET can_read = $1, can_write = $2, can_delete = $3
              WHERE id = $4 RETURNING *`, canRead, canWrite, canDelete, string(id))
 	} else {
 		var granteeParam any
 		if !shareWithAll {
 			granteeParam = pgbind.Value(grantee)
 		}
-		share, _, err = pgjson.QueryOne(ctx, rt.DB, `INSERT INTO note_permissions (owner_namespace, slug_pattern, grantee_actor_id, can_read, can_write, can_delete, granted_by)
+		share, _, err = pgjson.QueryOne(ctx, tx, `INSERT INTO note_permissions (owner_namespace, slug_pattern, grantee_actor_id, can_read, can_write, can_delete, granted_by)
          VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
 			owner, pattern, granteeParam, canRead, canWrite, canDelete, httpapi.StateOf(r).ActorID)
 	}
 	if err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
 	details := logger.Fields{{Key: "owner_namespace", Value: owner}, {Key: "slug_pattern", Value: pattern}}

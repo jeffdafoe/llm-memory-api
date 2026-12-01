@@ -12,6 +12,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 )
 
@@ -308,12 +309,37 @@ func (rt *Routes) actorsPermissionsSave(w http.ResponseWriter, r *http.Request) 
 		seen[p.Namespace] = true
 	}
 
+	// A grant is a row keyed by the namespace name, which the admin actor
+	// delete erases with the namespace's actor (GDPR Art. 17). Each named
+	// namespace's actor is read now and checked again under its folder-move
+	// lock, shared, which the delete holds exclusive
+	// (memory.CheckNamespaceOwners): a grant on a namespace erased while
+	// this save ran is refused, the whole list with it, and not written
+	// after the delete. The wildcard "/" is no namespace and is not locked.
+	names := make([]string, 0, len(normalized))
+	for _, p := range normalized {
+		if p.Namespace != permissions.WildcardNamespace {
+			names = append(names, p.Namespace)
+		}
+	}
 	ctx := r.Context()
+	owners, err := memory.ReadNamespaceOwners(ctx, rt.DB, names...)
+	if err != nil {
+		return err
+	}
 	tx, err := rt.DB.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	// The locks before any row lock, in the order of their keys
+	// (notes.moveFolderLockClass has the order).
+	if err := memory.LockNamespacesShared(ctx, tx, names...); err != nil {
+		return err
+	}
+	if err := memory.CheckNamespaceOwners(ctx, tx, owners); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, "DELETE FROM namespace_permissions WHERE actor_id = $1", actorID); err != nil {
 		return err
 	}

@@ -6,8 +6,10 @@ import (
 	"time"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/admin"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 )
 
 // Longest email and usage text an access request takes, in JavaScript
@@ -74,12 +76,41 @@ func (rt *Routes) accessRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	code := admin.InviteCode()
+	// The invite's issuer is the seeded "system" actor, by name
+	// (invite_codes.created_by), which the admin actor delete clears when it
+	// erases that actor (GDPR Art. 17). The write is fenced like every write
+	// of a row keyed by an actor's name (memory.CheckNamespaceOwners): the
+	// actor is read now and checked again under its namespace's folder-move
+	// lock, shared, which the delete holds exclusive. As for every fenced
+	// write, a request that reads after such a delete committed finds no
+	// "system" actor, is not checked, and issues its invite under the name
+	// as before (or under the actor that holds the name by then).
+	owners, err := memory.ReadNamespaceOwners(ctx, rt.DB, systemIssuer)
+	if err != nil {
+		rt.accessFailed(w, err)
+		return
+	}
 	tx, err := rt.DB.Begin(ctx)
 	if err != nil {
 		rt.accessFailed(w, err)
 		return
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := memory.LockNamespacesShared(ctx, tx, systemIssuer); err != nil {
+		rt.accessFailed(w, err)
+		return
+	}
+	if err := memory.CheckNamespaceOwners(ctx, tx, owners); err != nil {
+		// The fence's refusal is an expected conflict: the 409 every fenced
+		// write answers, in this route's error shape. Any other error keeps
+		// the generic 500.
+		if status, _ := apierr.StatusAndCode(err); status == http.StatusConflict {
+			writeError(w, status, err.Error())
+			return
+		}
+		rt.accessFailed(w, err)
+		return
+	}
 	var requestID int
 	if err := tx.QueryRow(ctx,
 		`INSERT INTO access_requests (email, usage_description, status, reviewed_at)
@@ -105,6 +136,10 @@ func (rt *Routes) accessRequest(w http.ResponseWriter, r *http.Request) {
 		Code         string `json:"code"`
 	}{true, true, code})
 }
+
+// systemIssuer is the name an auto-approved invite is issued under (the
+// literal in its INSERT): the seeded "system" actor.
+const systemIssuer = "system"
 
 // longerThan is `value.length > limit` in JavaScript.
 func longerThan(v any, limit float64) bool {

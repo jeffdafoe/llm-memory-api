@@ -34,9 +34,42 @@ import (
 // slug, liveness or chunk key (Edit's update, last_accessed, metadata, the
 // re-embed) do not take it.
 //
+// The erasure fence. The admin actor delete removes every row keyed by the
+// names of the namespaces it empties (GDPR Art. 17): their documents and
+// chunks, the grants on them (namespace_permissions), the shares out of
+// them (note_permissions), the sync mappings (note_synchronization), the
+// usage rows (namespace_usage), and the issuer's name on invites
+// (invite_codes.created_by). A row one of these writes put there after the
+// delete's commit would survive it, and would attach to a later account
+// that signs up with the name. So every write that can create or recreate
+// such a row holds the namespace's lock shared and, under it, checks that
+// the actor that held the name when the write read it (before its
+// transaction) still holds it, by id (memory.CheckNamespaceOwners); if not,
+// it writes nothing and answers 409 NAMESPACE_DELETED. These writes are
+// Save and Move (the target; their usage row comes with the note), the
+// plain memory Ingest, the namespace-permission save (each namespace it
+// names), the note-share create, the sync-mapping save, the invite
+// approval and generation (the issuer's own name, by its session id), and
+// the auto-approved access request (its invite's issuer, the "system"
+// actor).
+// Under the shared lock the delete has either not started, and then waits
+// for the write and removes its row, or has committed, and the check
+// refuses. A name no actor held at the read is not checked: such a
+// namespace ("shared", a new name) is not one the delete erases, and the
+// database cannot tell an erased name from an unused one. The guarantee is
+// therefore for a write whose read saw the erased actor (before the
+// delete's commit); one that reads after it writes as to a name never used,
+// or for the actor that registered the name since. The other usage
+// writes need no check: Edit, Delete, the decay retire and retention
+// charge usage only after they changed a documents row of that namespace
+// in the same transaction, and the delete removes those rows first.
+// Restore and the note re-index (IngestDocument) likewise act only on a
+// documents row they find under the lock.
+//
 // The lock order, in each transaction:
 //  1. the folder-move lock (several namespaces in the order of their keys);
-//     nothing comes before it;
+//     nothing comes before it. The erasure fence's check of the actors
+//     comes right after it; it is a plain read and takes no row lock;
 //  2. the actor delete's actors rows (FOR UPDATE). A save waits for them
 //     while it holds the lock shared: the foreign-key check of
 //     created_by_actor_id waits for a locked actors row;

@@ -21,7 +21,8 @@ import (
 // chunks without embeddings during a provider outage, and the re-embed pass
 // fills them later.
 
-// fallbackSchema is simSearchSchema's tables without the agent tables, with
+// fallbackSchema is simSearchSchema's tables without the agent tables (but
+// with actors, which Ingest reads for the namespace's actor), with
 // a fake <=> that, like pgvector's, gives NULL when either side is NULL
 // (STRICT). A chunk with an embedding scores similarity 0.5; one without
 // scores NULL, which ORDER BY ... DESC would put first.
@@ -56,7 +57,8 @@ CREATE TABLE documents (
 	updated_at timestamptz,
 	last_accessed timestamptz,
 	deleted_at timestamptz
-)`
+);
+CREATE TABLE actors (id integer PRIMARY KEY, name text UNIQUE NOT NULL)`
 
 // failingEmbedder fails every request with err.
 type failingEmbedder struct{ err error }

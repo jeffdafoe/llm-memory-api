@@ -108,7 +108,14 @@ func TestPermissionsSaveWrites(t *testing.T) {
 	rt, mock, _ := newRoutes(t, nil)
 	grants(mock, 2, "*", "*")
 	actorRow(mock, 5, "agent-x")
+	// The named namespaces' actors (none holds "shared"), then their
+	// folder-move locks; the wildcard "/" is neither read nor locked
+	// (LLM-1083).
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT name, id FROM actors WHERE name = ANY($1::text[])")).WithArgs([]string{"shared"}).
+		WillReturnRows(pgxmock.NewRows([]string{"name", "id"}))
 	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock_shared($1, hashtext($2))")).
+		WithArgs(memory.MoveFolderLockClass, "shared").WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mock.ExpectExec(regexp.QuoteMeta("DELETE FROM namespace_permissions WHERE actor_id = $1")).WithArgs(5).
 		WillReturnResult(pgxmock.NewResult("DELETE", 2))
 	insert := regexp.QuoteMeta("INSERT INTO namespace_permissions (actor_id, namespace, can_read, can_write, can_delete) VALUES ($1, $2, $3, $4, $5)")
