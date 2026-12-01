@@ -55,6 +55,14 @@ func expectNoIncoming(mock pgxmock.PgxPoolIface, ids []int, newSlugs []string) {
 		WillReturnRows(pgxmock.NewRows([]string{"id", "new_slug", "title", "source_id"}))
 }
 
+// expectNoStationaryRaw answers the check of the landing notes (old and new
+// slugs) and the moving raw files (old and new names) against the raw files
+// that do not move with no collision.
+func expectNoStationaryRaw(mock pgxmock.PgxPoolIface, ns string, landingOld, landingNew, rawOld, rawNew []string) {
+	mock.ExpectQuery(`SELECT m.kind`).WithArgs(ns, landingOld, landingNew, rawOld, rawNew).
+		WillReturnRows(pgxmock.NewRows([]string{"kind", "old_name", "new_name", "source_file"}))
+}
+
 func TestMovePrefixMovesEverythingInOneTransaction(t *testing.T) {
 	mock := testutil.NewMock(t)
 	mock.MatchExpectationsInOrder(true)
@@ -71,6 +79,7 @@ func TestMovePrefixMovesEverythingInOneTransaction(t *testing.T) {
 	// moving sources are gone from their slugs and live at their new ones.
 	mock.ExpectQuery(`AS r\(old_file, new_file\)`).WithArgs("ns", []string{"a_b/raw"}, []string{"c/raw"}, []int{1, 2}, []string{"c/x", "c/Y"}).
 		WillReturnRows(pgxmock.NewRows([]string{"old_file", "new_file", "slug"}))
+	expectNoStationaryRaw(mock, "ns", []string{"a_b/x", "A_B/Y"}, []string{"c/x", "c/Y"}, []string{"a_b/raw"}, []string{"c/raw"})
 	mock.ExpectExec(`SET source_file = x.dest`).WithArgs("ns", []string{"a_b/x", "A_B/Y"}, []string{"c/x", "c/Y"}, []string{"a_b/raw"}, []string{"c/raw"}).WillReturnResult(pgxmock.NewResult("UPDATE", 5))
 	mock.ExpectExec(`SET slug = m.new_slug, updated_at`).WithArgs([]int{1, 2}, []string{"c/x", "c/Y"}).WillReturnResult(pgxmock.NewResult("UPDATE", 2))
 	mock.ExpectExec(`UPDATE note_synchronization src`).WithArgs("ns", []string{"a_b/x", "A_B/Y"}, []string{"c/x", "c/Y"}).WillReturnResult(pgxmock.NewResult("UPDATE", 0))
@@ -107,6 +116,7 @@ func TestMovePrefixOverwritesListedConflictsAndSkipsTheRest(t *testing.T) {
 	mock.ExpectQuery(`SELECT d.id, d.slug, d.title, m.source_id`).WithArgs("ns", []int{1, 2, 3}, []string{"b/keep", "b/over", "b/z"}).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "title", "source_id"}).AddRow(10, "b/keep", &keepTitle, 1).AddRow(20, "b/over", &overTitle, 2))
 	expectNoIncoming(mock, []int{1, 2, 3}, []string{"b/keep", "b/over", "b/z"})
+	expectNoStationaryRaw(mock, "ns", []string{"a/over", "a/z"}, []string{"b/over", "b/z"}, []string{}, []string{})
 	mock.ExpectExec(`UPDATE documents SET deleted_at = NOW\(\)\s+WHERE id = ANY\(\$1\)`).WithArgs([]int{20}).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	mock.ExpectExec(`DELETE FROM memory_chunks`).WithArgs("ns", []string{"b/over"}).WillReturnResult(pgxmock.NewResult("DELETE", 1))
 	mock.ExpectExec(`SET source_file = x.dest`).WithArgs("ns", []string{"a/over", "a/z"}, []string{"b/over", "b/z"}, []string{}, []string{}).WillReturnResult(pgxmock.NewResult("UPDATE", 2))
@@ -137,6 +147,7 @@ func TestMovePrefixFailedWriteRollsBack(t *testing.T) {
 	expectRawChunks(mock, "ns", "a/", "", "a/")
 	mock.ExpectQuery(`SELECT d.id, d.slug, d.title, m.source_id`).WithArgs("ns", []int{1}, []string{"x"}).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "slug", "title", "source_id"}))
+	expectNoStationaryRaw(mock, "ns", []string{"a/x"}, []string{"x"}, []string{}, []string{})
 	mock.ExpectExec(`SET source_file = x.dest`).WithArgs("ns", []string{"a/x"}, []string{"x"}, []string{}, []string{}).WillReturnError(errors.New("connection reset"))
 	mock.ExpectRollback()
 
