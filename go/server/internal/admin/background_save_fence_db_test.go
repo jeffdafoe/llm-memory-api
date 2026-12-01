@@ -93,9 +93,10 @@ func (m *deletingModel) Invoke(_ context.Context, _ string, opts virtualagent.In
 }
 
 // deleteActor runs the admin delete of actorID to its commit. The delete
-// has its own deadline (startDelete); the cleanup, registered after the
-// database's, runs first and waits for it, so a test that stops early does
-// not drop the database under it.
+// request ends at its own deadline (startDelete gives it testDeadline). The
+// cleanup, registered after the database's, runs first and waits up to the
+// same time for the delete to end; a delete still running then fails the
+// test, and the database is dropped under it.
 func deleteActor(t *testing.T, fx *fenceFixture, actorID string) {
 	t.Helper()
 	done, result := startDelete(dbRoutes(fx.pool), actorID)
