@@ -1264,7 +1264,8 @@ type MoveInput struct {
 
 // Move renames a note (and optionally moves it to another namespace),
 // recomputing its kind, and moves its chunks with it. The target slug must
-// not hold a live note (409).
+// not hold a live note (409), nor a raw chunk file (409, see
+// checkMoveOntoRawFile).
 func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 	if err := ValidateSlug(in.NewSlug, in.NewSlugNotString, false); err != nil {
 		return nil, err
@@ -1369,10 +1370,38 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 	var size int
 	note, found, err := scanChanged(rows, &size)
 	if err != nil {
+		// The conflict check above runs before this transaction, so another
+		// move, save or restore can make a note live at the target after it.
+		// The one-live-note-per-slug index (which ignores case) then refuses
+		// this UPDATE: the same 409 as the check. The UPDATE waits for that
+		// writer to commit or roll back before it decides, so a rollback
+		// lets this move go on. Only that index's violation is the 409;
+		// any other error is returned as it is.
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == liveSlugIndex {
+			return nil, apierr.New(http.StatusConflict, "Target slug already exists: "+target+"/"+in.NewSlug)
+		}
 		return nil, err
 	}
 	if !found {
 		return nil, notFound(in.Slug)
+	}
+	// The chunks leave the source key and land at the target key. A raw
+	// ingest at either key takes its per-file lock and holds the folder-move
+	// lock only shared, as this move does, so without the per-file lock it
+	// could write between the raw-file check below and the chunk update: at
+	// the target its chunks would be merged with the note's, at the source
+	// the note's chunks would be replaced by its own and carried along.
+	// With it, the ingest commits first (and the check sees its chunks) or
+	// waits for this commit. Step 4 of the lock order (moveFolderLockClass):
+	// after the documents row, before the chunks.
+	if err := memory.LockIngestKeys(ctx, tx,
+		memory.IngestKey{Namespace: in.Namespace, SourceFile: in.Slug},
+		memory.IngestKey{Namespace: target, SourceFile: in.NewSlug}); err != nil {
+		return nil, err
+	}
+	if err := checkMoveOntoRawFile(ctx, tx, in, target); err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(ctx,
 		"UPDATE memory_chunks SET source_file = $1, namespace = $2 WHERE namespace = $3 AND LOWER(source_file) = LOWER($4)",
@@ -1393,4 +1422,40 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 	s.broadcast(in.Namespace, in.Slug, "moved")
 	s.broadcast(target, in.NewSlug, "moved")
 	return note, nil
+}
+
+// liveSlugIndex is the unique index that allows one live note per
+// (namespace, LOWER(slug)) (migration LLM-1035).
+const liveSlugIndex = "documents_namespace_lower_slug_active_key"
+
+// checkMoveOntoRawFile refuses a note move with a 409 when chunks other
+// than the note's own sit at the target key: a raw file (chunks with no
+// live note). Chunks belong to a note by LOWER(source_file) = LOWER(slug),
+// so the chunk update would make the raw file's chunks part of the moved
+// note. MovePrefix has the same rule (checkLandingOnStationaryRaw).
+//
+// It runs after the note's UPDATE, so the only live note at the target key
+// is the moved one (the unique index on (namespace, LOWER(slug)) allows no
+// other); any chunk there that is not at the source key is not the note's.
+// The source key is left out for a rename that changes only the case, where
+// both keys are one and the chunks there are the note's own. Postgres does
+// the lowering, under the same collation as the chunk match. The caller
+// holds the ingest lock of both keys, so no ingest writes there until it
+// commits.
+func checkMoveOntoRawFile(ctx context.Context, tx pgx.Tx, in MoveInput, target string) error {
+	var raw string
+	err := tx.QueryRow(ctx, `
+        SELECT source_file FROM memory_chunks
+        WHERE namespace = $1 AND LOWER(source_file) = LOWER($2)
+          AND NOT (namespace = $3 AND LOWER(source_file) = LOWER($4))
+        ORDER BY source_file COLLATE "C"
+        LIMIT 1
+    `, target, in.NewSlug, in.Namespace, in.Slug).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return apierr.New(http.StatusConflict, "Target slug holds a raw chunk file: "+target+"/"+raw)
 }
