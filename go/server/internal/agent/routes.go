@@ -760,6 +760,15 @@ func (rt *Routes) instructionsRead(w http.ResponseWriter, r *http.Request) error
 	if soul, err := rt.Notes.Read(ctx, agent, "context/soul"); err == nil && soul.Content != "" {
 		instructions = appendText(instructions, soul.Content)
 	}
+	// The soul note is read by name; held to the session's account
+	// (permissions.ReadFence: the own namespace needs no read before).
+	fence, err := permissions.StartRead(ctx, rt.DB, httpapi.StateOf(r).ActorID, agent)
+	if err != nil {
+		return err
+	}
+	if err := fence.Check(ctx, permissions.ReadItem{Namespace: agent}); err != nil {
+		return err
+	}
 	return httpapi.WriteJSON(w, http.StatusOK, instructionsResponse{Agent: agent, Instructions: instructions})
 }
 

@@ -3,6 +3,7 @@ package memory
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"regexp"
 	"testing"
 	"time"
 
@@ -33,12 +34,56 @@ func ingestStatusAll(t *testing.T, grants [][4]any, files [][2]string) string {
 		grantRows.AddRow(g[0], g[1], g[2], g[3])
 	}
 	mock.ExpectQuery("FROM namespace_permissions WHERE actor_id").WithArgs(7).WillReturnRows(grantRows)
+	// The read fence (permissions.ReadFence): the holders of the granted
+	// namespaces before the read (none for a wildcard reader), then the own
+	// namespace by the session's id and one row per other namespace: every
+	// granted one, or, for a wildcard reader, each returned file's.
+	wildcard := false
+	readable := map[string]bool{"agent-b": true}
+	var granted []string
+	for _, g := range grants {
+		if g[0] == "/" {
+			wildcard = true
+			continue
+		}
+		readable[g[0].(string)] = true
+		granted = append(granted, g[0].(string))
+	}
+	if !wildcard && len(granted) > 0 {
+		mock.ExpectQuery(regexp.QuoteMeta("SELECT name, id FROM actors WHERE name = ANY")).
+			WithArgs(granted).WillReturnRows(pgxmock.NewRows([]string{"name", "id"}))
+	}
 	fileRows := pgxmock.NewRows([]string{"namespace", "source_file", "ingested_at", "chunk_count"})
 	at := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	// A reader that is not a wildcard reader gave StartRead its readable
+	// list, own namespace included, so every one of them is checked.
+	own, others := !wildcard, map[string]bool{}
+	for _, g := range granted {
+		others[g] = true
+	}
 	for _, f := range files {
 		fileRows.AddRow(f[0], f[1], at, int64(1))
+		if !wildcard {
+			continue
+		}
+		if f[0] == "agent-b" {
+			own = true
+		} else {
+			others[f[0]] = true
+		}
 	}
 	mock.ExpectQuery("FROM memory_chunks").WillReturnRows(fileRows)
+	if own {
+		mock.ExpectQuery(regexp.QuoteMeta("SELECT name FROM actors WHERE id = $1")).
+			WithArgs(7).WillReturnRows(pgxmock.NewRows([]string{"name"}).AddRow("agent-b"))
+	}
+	if len(others) > 0 {
+		check := pgxmock.NewRows([]string{"holder", "granted", "wildcard", "shared"})
+		for range others {
+			check.AddRow(0, !wildcard, wildcard, false)
+		}
+		mock.ExpectQuery("FROM unnest").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnRows(check)
+	}
 
 	rt := &Routes{Service: &Service{DB: mock}, Namespaces: &permissions.Namespaces{DB: mock}}
 	r := httptest.NewRequest("POST", "/v1/memory/ingest/status", nil)

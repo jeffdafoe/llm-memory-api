@@ -96,6 +96,30 @@ func expectList(mock pgxmock.PgxPoolIface, namespace string, limit string) {
 		WillReturnRows(pgxmock.NewRows(listCols))
 }
 
+// expectReadStart is the read fence's read of the holders of namespaces
+// (permissions.StartRead), none of which an actor holds here.
+func expectReadStart(mock pgxmock.PgxPoolIface, namespaces ...string) {
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT name, id FROM actors WHERE name = ANY($1::text[])")).
+		WithArgs(namespaces).WillReturnRows(pgxmock.NewRows([]string{"name", "id"}))
+}
+
+// expectReadCheck is the read fence's check (ReadFence.Check): the
+// caller's own namespace by its id when own is set, then one row per other
+// namespace, each with no holder and a read grant.
+func expectReadCheck(mock pgxmock.PgxPoolIface, ownID int, own string, others int) {
+	if own != "" {
+		mock.ExpectQuery(regexp.QuoteMeta("SELECT name FROM actors WHERE id = $1")).
+			WithArgs(ownID).WillReturnRows(pgxmock.NewRows([]string{"name"}).AddRow(own))
+	}
+	if others > 0 {
+		rows := pgxmock.NewRows([]string{"holder", "granted", "wildcard", "shared"})
+		for i := 0; i < others; i++ {
+			rows.AddRow(0, true, false, false)
+		}
+		mock.ExpectQuery("FROM unnest").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnRows(rows)
+	}
+}
+
 func serve(h http.Handler, r *http.Request) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, r)
@@ -105,8 +129,10 @@ func serve(h http.Handler, r *http.Request) *httptest.ResponseRecorder {
 func TestBatchListInTheOrderAsked(t *testing.T) {
 	h, mock := newContent(t)
 	batchGrants(mock, 1)
+	expectReadStart(mock, "beta", "alpha")
 	expectList(mock, "beta", "500")
 	expectList(mock, "alpha", "500")
+	expectReadCheck(mock, 0, "", 2)
 	rec := serve(h, asUser(1, "/v1/admin/notes/list", `{"namespaces":["beta","alpha"],"limit":500}`))
 	check(t, "batch", rec, 200, `{"results":[{"namespace":"beta","notes":[]},{"namespace":"alpha","notes":[]}]}`)
 	testutil.WaitMet(t, mock)
@@ -115,8 +141,10 @@ func TestBatchListInTheOrderAsked(t *testing.T) {
 func TestBatchListOwnNamespaceAndDefaultLimit(t *testing.T) {
 	h, mock := newContent(t)
 	batchGrants(mock, 2)
+	expectReadStart(mock, "alpha")
 	expectList(mock, "alpha", "200")
 	expectList(mock, "carol", "200")
+	expectReadCheck(mock, 2, "carol", 1)
 	rec := serve(h, asUser(2, "/v1/admin/notes/list", `{"namespaces":["alpha","carol"]}`))
 	check(t, "own", rec, 200, `{"results":[{"namespace":"alpha","notes":[]},{"namespace":"carol","notes":[]}]}`)
 	testutil.WaitMet(t, mock)
@@ -165,7 +193,9 @@ func TestBatchListReservedNamespace(t *testing.T) {
 func TestSingleNamespaceListUnchanged(t *testing.T) {
 	h, mock := newContent(t)
 	batchGrants(mock, 2)
+	expectReadStart(mock, "alpha")
 	expectList(mock, "alpha", "200")
+	expectReadCheck(mock, 0, "", 1)
 	rec := serve(h, asUser(2, "/v1/admin/notes/list", `{"namespace":"alpha"}`))
 	check(t, "single", rec, 200, `{"notes":[]}`)
 	testutil.WaitMet(t, mock)

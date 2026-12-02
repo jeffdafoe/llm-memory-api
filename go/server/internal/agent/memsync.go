@@ -454,6 +454,18 @@ func (rt *Routes) syncMemory(ctx context.Context, actorID int, agent string, mem
 			}
 		}
 	}
+	// The listing and the pulls read the namespace by name; after the last
+	// of them, the answer is held to the session's account
+	// (permissions.ReadFence; the own namespace needs no read before): when
+	// it was deleted during the sync, the namespace may hold a new account's
+	// notes now, and nothing is returned.
+	fence, err := permissions.StartRead(ctx, rt.DB, actorID, agent)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := fence.Check(ctx, permissions.ReadItem{Namespace: namespace}); err != nil {
+		return nil, "", err
+	}
 	return actions, "", nil
 }
 

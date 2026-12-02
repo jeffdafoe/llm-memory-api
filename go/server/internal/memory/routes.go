@@ -107,14 +107,28 @@ func (rt *Routes) ingestStatus(w http.ResponseWriter, r *http.Request) error {
 		if err := rt.Namespaces.RequireAccess(r.Context(), a.ID, a.Name, namespace, permissions.Read); err != nil {
 			return err
 		}
+		// Held to the namespace's account (permissions.ReadFence).
+		fence, err := permissions.StartRead(r.Context(), rt.Service.DB, a.ID, a.Name, namespace)
+		if err != nil {
+			return err
+		}
 		res, err := rt.Service.Status(r.Context(), namespace)
 		if err != nil {
+			return err
+		}
+		if err := fence.Check(r.Context(), permissions.ReadItem{Namespace: namespace}); err != nil {
 			return err
 		}
 		return httpapi.WriteJSON(w, http.StatusOK, res)
 	}
 
 	readable, all, err := rt.Namespaces.ReadableNamespaces(r.Context(), a.ID, a.Name)
+	if err != nil {
+		return err
+	}
+	// Held to the readable namespaces' accounts (permissions.ReadFence); a
+	// wildcard reader (readable nil) reads every namespace.
+	fence, err := permissions.StartRead(r.Context(), rt.Service.DB, a.ID, a.Name, readable...)
 	if err != nil {
 		return err
 	}
@@ -125,6 +139,9 @@ func (rt *Routes) ingestStatus(w http.ResponseWriter, r *http.Request) error {
 	if all {
 		if res.Files == nil {
 			res.Files = []StatusFile{}
+		}
+		if err := fence.Check(r.Context(), statusReadItems(res.Files)...); err != nil {
+			return err
 		}
 		return httpapi.WriteJSON(w, http.StatusOK, res)
 	}
@@ -138,7 +155,20 @@ func (rt *Routes) ingestStatus(w http.ResponseWriter, r *http.Request) error {
 			filtered.Files = append(filtered.Files, file)
 		}
 	}
+	if err := fence.Check(r.Context(), statusReadItems(filtered.Files)...); err != nil {
+		return err
+	}
 	return httpapi.WriteJSON(w, http.StatusOK, filtered)
+}
+
+// statusReadItems is the namespace of each file an ingest status across
+// namespaces returns, for permissions.ReadFence.
+func statusReadItems(files []StatusFile) []permissions.ReadItem {
+	items := make([]permissions.ReadItem, 0, len(files))
+	for _, f := range files {
+		items = append(items, permissions.ReadItem{Namespace: f.Namespace})
+	}
+	return items
 }
 
 func (rt *Routes) search(w http.ResponseWriter, r *http.Request) error {
@@ -188,8 +218,16 @@ func (rt *Routes) search(w http.ResponseWriter, r *http.Request) error {
 		in.FilterReadable = !all
 		in.ActorID = a.ID
 	}
+	// Held to the namespaces' accounts (permissions.ReadFence).
+	fence, err := permissions.StartRead(r.Context(), rt.Service.DB, a.ID, a.Name, SearchNamespaces(in)...)
+	if err != nil {
+		return err
+	}
 	res, err := rt.Service.Search(r.Context(), in)
 	if err != nil {
+		return err
+	}
+	if err := fence.Check(r.Context(), SearchReadItems(in, res)...); err != nil {
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, res)
