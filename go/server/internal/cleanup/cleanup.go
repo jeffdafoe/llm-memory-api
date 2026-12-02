@@ -742,9 +742,9 @@ type retiredRow struct {
 	length          *int64
 }
 
-// RetireConversations runs the two retention stages. Each stage is one
+// RetireConversations runs the two retention stages. Stage 1 is one
 // transaction: the soft deletes, their chunk deletes and the usage credit
-// land together, and so do the tombstones and their chunk deletes. A failed
+// land together. Stage 2 is one statement and deletes no chunks. A failed
 // statement rolls its stage back, and the next run tries again; Node counted
 // a failed chunk delete in chunkErrors and kept the rest, so chunkErrors is
 // always 0 here.
@@ -771,25 +771,36 @@ func (j *Job) RetireConversations(ctx context.Context) (logger.Fields, error) {
                         THEN (metadata->>'session_date')::date END,
                    created_at::date
                ) < (NOW() - INTERVAL '1 day' * $1)::date
-         RETURNING namespace, slug, octet_length(content) AS content_length`, windows.SoftAfterDays, true)
+         RETURNING namespace, slug, octet_length(content) AS content_length`, windows.SoftAfterDays)
 	if err != nil {
 		return nil, err
 	}
 
 	// A tombstone stays deleted and gains purged_at; the row is kept, so the
 	// memory-sync diff never offers the session back as missing. The
-	// purged_at guard stops the same rows being rewritten each night. The
-	// chunk sweep covers rows retired before soft deletes removed chunks.
-	purged, err := j.retireStage(ctx, `UPDATE documents
+	// purged_at guard stops the same rows being rewritten each night.
+	//
+	// Stage 2 deletes no chunks. Every soft delete (stage 1, the decay
+	// retire, a request's delete, a folder move's overwrite) deletes the
+	// note's chunks in the transaction that deletes it. Until that commits
+	// the note is live, so no other live note can share its key (the
+	// case-folded unique index, LLM-1035) and a raw ingest at the key is
+	// refused (LLM-1080). memory.Service.IngestDocument writes chunks only
+	// for a live note, so a deleted note gets no new ones. Once the note is
+	// deleted its key is free: by stage 2, a retention window later, a new
+	// note may be saved there or a raw file ingested there, and the chunks
+	// at the key are theirs. Chunks that an older delete failed to remove
+	// cannot be told apart from a new raw file's, so they stay too.
+	tag, err := j.DB.Exec(ctx, `UPDATE documents
          SET content = '',
              metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())
          WHERE kind = 'conversation' AND deleted_at IS NOT NULL
            AND metadata->>'purged_at' IS NULL
-           AND deleted_at < NOW() - INTERVAL '1 day' * $1
-         RETURNING namespace, slug`, windows.PurgeAfterDays, false)
+           AND deleted_at < NOW() - INTERVAL '1 day' * $1`, jsutil.Num(windows.PurgeAfterDays))
 	if err != nil {
 		return nil, err
 	}
+	purged := int(tag.RowsAffected())
 
 	summary := logger.Fields{
 		{Key: "softDeleted", Value: softDeleted},
@@ -803,10 +814,12 @@ func (j *Job) RetireConversations(ctx context.Context) (logger.Fields, error) {
 	return summary, nil
 }
 
-// retireStage runs one retention UPDATE and deletes the chunks of the rows
-// it returns, in one transaction. With credit, the rows' sizes are credited
-// back to their namespaces, one usage update per namespace, in namespace
-// order.
+// retireStage runs the stage 1 UPDATE and deletes the chunks of the rows it
+// returns, in one transaction, at the keys it returns. Until the commit
+// each note is still live and so the only owner of its key (see stage 2 in
+// RetireConversations). The rows' sizes are
+// credited back to their namespaces, one usage update per namespace, in
+// namespace order.
 //
 // The order is the one a note Move to another namespace uses for its two
 // usage rows (notes.moveUsage), and the usage rows come last here as there
@@ -814,7 +827,7 @@ func (j *Job) RetireConversations(ctx context.Context) (logger.Fields, error) {
 // returned its rows, a Move a → b could hold a's row and wait for b's while
 // this stage held b's and waited for a's, and Postgres would end one of the
 // two with a deadlock error.
-func (j *Job) retireStage(ctx context.Context, sql string, days float64, credit bool) (int, error) {
+func (j *Job) retireStage(ctx context.Context, sql string, days float64) (int, error) {
 	tx, err := j.DB.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -828,11 +841,7 @@ func (j *Job) retireStage(ctx context.Context, sql string, days float64, credit 
 	var retired []retiredRow
 	for rows.Next() {
 		var r retiredRow
-		dest := []any{&r.namespace, &r.slug}
-		if credit {
-			dest = append(dest, &r.length)
-		}
-		if err := rows.Scan(dest...); err != nil {
+		if err := rows.Scan(&r.namespace, &r.slug, &r.length); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -850,17 +859,15 @@ func (j *Job) retireStage(ctx context.Context, sql string, days float64, credit 
 	var credits []*usage
 	byNamespace := map[string]*usage{}
 	for _, r := range retired {
-		if credit {
-			u := byNamespace[r.namespace]
-			if u == nil {
-				u = &usage{namespace: r.namespace}
-				byNamespace[r.namespace] = u
-				credits = append(credits, u)
-			}
-			u.count++
-			if r.length != nil {
-				u.nbytes += *r.length
-			}
+		u := byNamespace[r.namespace]
+		if u == nil {
+			u = &usage{namespace: r.namespace}
+			byNamespace[r.namespace] = u
+			credits = append(credits, u)
+		}
+		u.count++
+		if r.length != nil {
+			u.nbytes += *r.length
 		}
 		if _, err := tx.Exec(ctx, chunksSQL, r.namespace, r.slug); err != nil {
 			j.log("conversation-chunk-error", logger.Fields{

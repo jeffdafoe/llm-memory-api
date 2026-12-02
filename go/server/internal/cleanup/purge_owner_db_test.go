@@ -1,0 +1,96 @@
+package cleanup
+
+import (
+	"context"
+	"reflect"
+	"testing"
+
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
+)
+
+// These run conversation retention against a real Postgres with a new owner
+// at a retired conversation's key (LLM-1105). A key is a namespace and a
+// slug matched without case. Once a note is deleted, its key is free: a new
+// note can be saved there, or a raw file (chunks with no documents row)
+// ingested there. Stage 1 deletes a conversation's chunks in the
+// transaction that soft-deletes it, while the note is still live.
+// Stage 2 (the tombstone) runs a retention window later, when the key may
+// belong to someone else, so it must not touch chunks.
+// testutil.ScratchDB says when they run.
+
+func TestTombstoneLeavesTheNewOwnersChunks(t *testing.T) {
+	pool := testutil.ScratchDB(t, retireSchema)
+	ctx := context.Background()
+
+	// a/x: a conversation soft-deleted 40 days ago (past the 31-day purge
+	// window for retention 30); stage 1 took its chunks then. A new live
+	// note has since been saved at the same key, with its own chunks.
+	// a/y: the same, but a raw file was ingested at the key (in another
+	// case: keys match without case), so its chunks have no documents row.
+	// a/z: a live conversation past the retention window, with chunks:
+	// stage 1 retires it tonight and its chunks go.
+	exec(t, pool, `
+        INSERT INTO documents (namespace, slug, content, kind, created_at, deleted_at, metadata)
+        VALUES ('a', 'x', 'old session x', 'conversation', now() - interval '80 days', now() - interval '40 days', '{}'),
+               ('a', 'y', 'old session y', 'conversation', now() - interval '80 days', now() - interval '40 days', '{}'),
+               ('a', 'z', 'old session z', 'conversation', now() - interval '80 days', NULL, '{}');
+        INSERT INTO documents (namespace, slug, content, kind) VALUES ('a', 'X', 'new note at x', 'note');
+        INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES
+            ('a', 'X', 'new note one'), ('a', 'X', 'new note two'),
+            ('a', 'Y', 'raw file one'),
+            ('a', 'z', 'session z one');
+        INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('a', 2, 26);`)
+
+	j := &Job{DB: pool, Config: storeOf(map[string]string{"conversation_retention_days": "30"}), Log: &recorder{}}
+	wantChunks := map[string][]string{
+		"a/X": {"new note one", "new note two"},
+		"a/Y": {"raw file one"},
+	}
+
+	// The first pass retires z and makes x and y tombstones. The second
+	// finds nothing left to do, and must still leave the new owners alone.
+	for pass, want := range []map[string]any{
+		{"softDeleted": 1, "purged": 2},
+		{"softDeleted": 0, "purged": 0},
+	} {
+		summary, err := j.RetireConversations(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Collect the counts first, so a count missing from the summary
+		// fails the test instead of being skipped.
+		got := map[string]any{}
+		for _, f := range summary {
+			if _, ok := want[f.Key]; ok {
+				got[f.Key] = f.Value
+			}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("pass %d: summary %v, want %v", pass+1, got, want)
+		}
+
+		// The new note's chunks and the raw file's chunks are untouched;
+		// the conversation stage 1 retired lost its chunks.
+		if got := chunksByFile(t, pool); !reflect.DeepEqual(got, wantChunks) {
+			t.Errorf("pass %d: chunks %v, want %v", pass+1, got, wantChunks)
+		}
+	}
+
+	// Only z is credited back ("old session z", 13 bytes): the tombstones
+	// were credited when they were soft-deleted, which the seed's usage
+	// already reflects.
+	wantLiveUsage(t, pool, "a", [2]int64{1, 13})
+
+	// Both old sessions are tombstones; the new note and its text stay.
+	var tombstones int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM documents
+        WHERE slug IN ('x', 'y') AND content = '' AND metadata ? 'purged_at'`).Scan(&tombstones); err != nil {
+		t.Fatal(err)
+	}
+	if tombstones != 2 {
+		t.Errorf("tombstones %d, want 2", tombstones)
+	}
+	if got := liveNotes(t, pool); !reflect.DeepEqual(got, []string{"a/X"}) {
+		t.Errorf("live notes %v, want [a/X]", got)
+	}
+}
