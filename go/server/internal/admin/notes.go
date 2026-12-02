@@ -255,10 +255,14 @@ func (rt *ContentRoutes) notesDelete(w http.ResponseWriter, r *http.Request) err
 	if err := permissions.ValidateNamespace(namespace); err != nil {
 		return err
 	}
+	fence, err := rt.fence(r, namespace, &slug)
+	if err != nil {
+		return err
+	}
 	if ok, err := rt.noteAccess(w, r, namespace, slug, permissions.Delete); !ok {
 		return err
 	}
-	if _, err := rt.Notes.Delete(r.Context(), namespace, slug, nil); err != nil {
+	if _, err := rt.Notes.DeleteFor(r.Context(), namespace, slug, nil, fence); err != nil {
 		return err
 	}
 	rt.LogAdmin("note_delete", logger.Fields{{Key: "namespace", Value: namespace}, {Key: "slug", Value: slug}, {Key: "user_id", Value: User(r).ID}})
@@ -303,11 +307,17 @@ func (rt *ContentRoutes) notesMove(w http.ResponseWriter, r *http.Request) error
 	if target == "" {
 		target = in.Namespace
 	}
-	// The target's actor, before the access checks (see notesSave); the
-	// move checks it, and the caller's access to the target, again under
-	// the folder-move lock.
+	// The target's and the source's actors, before the access checks (see
+	// notesSave and fence); the move checks them, and the caller's access
+	// to both, again under the folder-move locks. A rename in one namespace
+	// needs only the target's.
 	if in.TargetActorID, err = rt.targetActor(r, target); err != nil {
 		return err
+	}
+	if in.Namespace != target {
+		if in.SourceActorID, err = rt.targetActor(r, in.Namespace); err != nil {
+			return err
+		}
 	}
 	id, name := caller(r)
 	in.Writer = &permissions.Writer{ActorID: id, ActorName: name}

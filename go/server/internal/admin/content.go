@@ -98,6 +98,23 @@ func (rt *ContentRoutes) targetActor(r *http.Request, namespace string) (int, er
 	return memory.ReadTargetActor(r.Context(), rt.DB, namespace)
 }
 
+// fence is the notes.Fence of a write on an existing note in namespace,
+// read before the route's access check (targetActor, notes.Fence says why),
+// with the caller as the writer. shareSlug is the slug of a note-share
+// access check (noteAccess), or nil when the route accepts only a namespace
+// grant.
+func (rt *ContentRoutes) fence(r *http.Request, namespace string, shareSlug *string) (notes.Fence, error) {
+	actorID, err := rt.targetActor(r, namespace)
+	if err != nil {
+		return notes.Fence{}, err
+	}
+	id, name := caller(r)
+	return notes.Fence{
+		NamespaceActorID: actorID,
+		Writer:           &permissions.Writer{ActorID: id, ActorName: name, ShareSlug: shareSlug},
+	}, nil
+}
+
 // readable is getReadableNamespaces for the caller: nil and all true for a
 // wildcard reader (Node's null).
 func (rt *ContentRoutes) readable(r *http.Request) (namespaces []string, all bool, err error) {

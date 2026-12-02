@@ -60,6 +60,10 @@ func expectErrorMessage(mock pgxmock.PgxPoolIface, message string) {
 
 func writeAllGrant(mock pgxmock.PgxPoolIface) {
 	grants(mock, 1, "notes", "write")
+	// The namespace's actor, read before the access check for the move's
+	// owner fence: no actor holds "alpha".
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT name, id FROM actors WHERE name = ANY($1::text[])")).WithArgs([]string{"alpha"}).
+		WillReturnRows(pgxmock.NewRows([]string{"name", "id"}))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT namespace, can_read, can_write, can_delete FROM namespace_permissions WHERE actor_id = $1")).
 		WithArgs(1).WillReturnRows(pgxmock.NewRows([]string{"namespace", "can_read", "can_write", "can_delete"}).AddRow("/", true, true, true))
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/pashagolub/pgxmock/v6"
 
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
@@ -249,6 +251,21 @@ func expectRead(mock pgxmock.PgxPoolIface, slug string, found bool, title *strin
 // the chunk delete and the usage credit are one transaction.
 func expectDelete(mock pgxmock.PgxPoolIface, slug, exact, outcome string) {
 	mock.ExpectBegin()
+	// The prune's owner fence: the namespace's folder-move lock, then the
+	// session's actor (11) still holds the name "agent-a".
+	mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock_shared($1, hashtext($2))")).
+		WithArgs(pgxmock.AnyArg(), "agent-a").WillReturnResult(pgxmock.NewResult("SELECT", 1))
+	owner := pgxmock.NewRows([]string{"id", "name"})
+	if outcome != "owner-gone" {
+		owner.AddRow(11, "agent-a")
+	}
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name FROM actors WHERE id = ANY($1::int[])")).WithArgs([]int{11}).
+		WillReturnRows(owner)
+	if outcome == "owner-gone" {
+		// The session's account was deleted: nothing is deleted.
+		mock.ExpectRollback()
+		return
+	}
 	q := mock.ExpectQuery(regexp.QuoteMeta("SET deleted_at = NOW()")).WithArgs("agent-a", slug, exact)
 	if outcome == "ok" {
 		q.WillReturnRows(pgxmock.NewRows([]string{"id", "content_length"}).AddRow(5, intPtr(3)))
@@ -270,6 +287,34 @@ func expectDelete(mock pgxmock.PgxPoolIface, slug, exact, outcome string) {
 }
 
 func intPtr(n int) *int { return &n }
+
+// A prune whose session's account was deleted during the sync (the name may
+// belong to a new account since): the delete is refused with 409
+// NAMESPACE_DELETED and rolled back, and the sync stops with that answer. It
+// does not take the pull path of a version conflict, which would read the
+// note at the slug: the mock has no read, so a read fails the test.
+func TestMemorySyncPruneStopsWhenTheAccountIsGone(t *testing.T) {
+	rt, mock := syncRoutes(t)
+	rt.Now = func() time.Time { return ts("2026-11-06T12:00:00.123Z") }
+	rows := pgxmock.NewRows(listColumns)
+	listRow(rows, 4, "instructions/memory/retired", "2026-11-05T00:00:03Z")
+	mock.ExpectQuery(regexp.QuoteMeta("LOWER(d.slug) LIKE LOWER($4)")).
+		WithArgs("agent-a", pgxmock.AnyArg(), pgxmock.AnyArg(), "instructions/memory/%").
+		WillReturnRows(rows)
+	expectDelete(mock, "instructions/memory/retired", "2026-11-05T00:00:03.000000Z", "owner-gone")
+
+	body := `{"memory":{"prune":true,"scan_age_ms":1000,"files":[]}}`
+	rec := httptest.NewRecorder()
+	err := rt.memorySync(rec, request(body, "agent-a", 11))
+	status, code := apierr.StatusAndCode(err)
+	if err == nil || status != http.StatusConflict || code != "NAMESPACE_DELETED" {
+		t.Errorf("sync: %v (%d %s), want 409 NAMESPACE_DELETED", err, status, code)
+	}
+	if rec.Body.Len() != 0 {
+		t.Errorf("the sync answered %s; want no answer of its own (the error is the answer)", rec.Body)
+	}
+	testutil.WaitMet(t, mock)
+}
 
 // Pull, unchanged, prune (deleted, rewritten under the run, already gone),
 // a note written after the scan that vanished before its read, a collision,

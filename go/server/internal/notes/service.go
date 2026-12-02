@@ -865,6 +865,13 @@ type Deleted struct {
 // still that version: a note rewritten since is a 409, one already gone a
 // 404. memory-sync's prune relies on this.
 func (s *Service) Delete(ctx context.Context, namespace, slug string, expectedUpdatedAt *string) (Deleted, error) {
+	return s.DeleteFor(ctx, namespace, slug, expectedUpdatedAt, Fence{})
+}
+
+// DeleteFor is Delete for a caller: it refuses, with nothing deleted, when
+// the fence's actor no longer holds the namespace or the fence's writer no
+// longer holds delete there (Fence says why).
+func (s *Service) DeleteFor(ctx context.Context, namespace, slug string, expectedUpdatedAt *string, fence Fence) (Deleted, error) {
 	params := []any{namespace, slug}
 	versionClause := ""
 	if expectedUpdatedAt != nil {
@@ -884,6 +891,16 @@ func (s *Service) Delete(ctx context.Context, namespace, slug string, expectedUp
 	}
 	// Rollback after Commit is a no-op; this covers every early return.
 	defer tx.Rollback(ctx)
+	// The folder-move lock, shared, for the fence's checks, which must see
+	// the actor delete either not started or committed (Fence.check). It
+	// comes first, before the note's row lock (the order at
+	// moveFolderLockClass).
+	if err := memory.LockNamespacesShared(ctx, tx, namespace); err != nil {
+		return Deleted{}, err
+	}
+	if err := fence.check(ctx, tx, namespace, permissions.Delete); err != nil {
+		return Deleted{}, err
+	}
 	var id int
 	var length *int
 	err = tx.QueryRow(ctx, `
@@ -944,6 +961,13 @@ func purgedError(slug, purgedAt string) error {
 // purged, metadata.purged_at set) is 410: restoring it would bring back an
 // empty note.
 func (s *Service) Restore(ctx context.Context, namespace, slug string) (Restored, error) {
+	return s.RestoreFor(ctx, namespace, slug, Fence{})
+}
+
+// RestoreFor is Restore for a caller: it refuses, with nothing restored,
+// when the fence's actor no longer holds the namespace or the fence's
+// writer no longer holds write there (Fence says why).
+func (s *Service) RestoreFor(ctx context.Context, namespace, slug string, fence Fence) (Restored, error) {
 	var id int
 	var purgedAt *string
 	err := s.DB.QueryRow(ctx,
@@ -968,6 +992,9 @@ func (s *Service) Restore(ctx context.Context, namespace, slug string) (Restored
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
 	if err := memory.LockNamespacesShared(ctx, tx, namespace); err != nil {
+		return Restored{}, err
+	}
+	if err := fence.check(ctx, tx, namespace, permissions.Write); err != nil {
 		return Restored{}, err
 	}
 	var r Restored
@@ -1089,6 +1116,10 @@ type EditInput struct {
 	OldString       string
 	NewString       *string
 	ReplaceAll      bool
+	// Fence is who the edit is for: the edit writes nothing when its actor
+	// no longer holds the namespace or its writer no longer holds write
+	// there. The zero Fence checks nothing.
+	Fence Fence
 }
 
 // Edit replaces OldString in the note's content. It must occur exactly once
@@ -1174,6 +1205,15 @@ func (s *Service) edit(ctx context.Context, in EditInput, attempt, noteID, repla
 		return Edited{}, err
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
+	// The folder-move lock, shared, for the fence's checks, before the
+	// UPDATE's row lock (see DeleteFor). Each start of the edit takes it in
+	// its own transaction.
+	if err := memory.LockNamespacesShared(ctx, tx, in.Namespace); err != nil {
+		return Edited{}, err
+	}
+	if err := in.Fence.check(ctx, tx, in.Namespace, permissions.Write); err != nil {
+		return Edited{}, err
+	}
 	// Only the live row: soft-deleted copies of the slug are the note's
 	// restore points, and writing into them would make every restore give
 	// back today's content.
@@ -1256,6 +1296,13 @@ type MoveInput struct {
 	// SaveInput.NamespaceActorID is for a save (it says why). 0 means not
 	// given, and Move reads the target's actor itself.
 	TargetActorID int
+	// SourceActorID is the id of the actor whose namespace the source is,
+	// read the same way (Fence.NamespaceActorID says how and why): Move
+	// refuses with 409 NAMESPACE_DELETED when that actor no longer holds
+	// the source under the lock, so a caller whose account was deleted, and
+	// whose name a new account took since, does not move the new account's
+	// note out. 0 means not given, and the source's actor is not checked.
+	SourceActorID int
 	// Writer is the actor a route moves the note for, as
 	// SaveInput.Writer is for a save. Move checks its write access to the
 	// target and the source again under the folder-move locks.
@@ -1275,9 +1322,8 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 		target = in.Namespace
 	}
 	// The target's actor, checked again under the lock (see Save): the
-	// caller's id when given, else read here. The source needs no check:
-	// the UPDATE below moves only a note still live there, and the actor
-	// delete removes every note of its namespaces.
+	// caller's id when given, else read here. The source's actor, when the
+	// caller gives it (SourceActorID), is checked with it.
 	var owners memory.NamespaceOwners
 	var err error
 	if in.TargetActorID != 0 {
@@ -1287,6 +1333,11 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+	// A rename in one namespace has one entry: the target's, which the
+	// route read the same way.
+	if in.SourceActorID != 0 && in.Namespace != target {
+		owners[in.Namespace] = in.SourceActorID
 	}
 
 	var sourceID int
