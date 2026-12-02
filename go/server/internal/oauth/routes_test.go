@@ -179,8 +179,15 @@ func (hs *harness) registerClient(body string) *httptest.ResponseRecorder {
 	return hs.do(http.MethodPost, "/oauth/register", map[string]string{"Content-Type": "application/json"}, body)
 }
 
-func expectedToken(agent string) string {
-	return auth.HMACToken(testSecret, agent)
+func expectedToken(agent, salt string) string {
+	return auth.HMACToken(testSecret, agent, salt)
+}
+
+// expectHolder expects issueToken's read of the account by id
+// (actors.OAuthHolderByID) and answers it.
+func (hs *harness) expectHolder(id int, name, salt string) {
+	hs.mock.ExpectQuery("FROM actors WHERE id").WithArgs(id).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "salt"}).AddRow(id, name, salt))
 }
 
 func codeFrom(t *testing.T, rec *httptest.ResponseRecorder) (string, *url.URL) {
@@ -243,8 +250,9 @@ func TestContinueMintsOneCodeAndRedirects(t *testing.T) {
 		t.Fatalf("redirect body %q", second.Body.String())
 	}
 
+	hs.expectHolder(1, "remi", "")
 	tok := hs.exchange(url.Values{"code": {code}, "code_verifier": {verifier}, "client_id": {"remi"}, "client_secret": {"good-secret"}, "redirect_uri": {claudeCallback}})
-	if tok.Code != 200 || !strings.HasPrefix(decode(t, tok)["access_token"].(string), "remi:") {
+	if tok.Code != 200 || decode(t, tok)["access_token"] != expectedToken("remi", "") {
 		t.Fatalf("exchange %d %s", tok.Code, tok.Body.String())
 	}
 }
@@ -425,8 +433,13 @@ func TestCIMDLoginThenSecretlessExchange(t *testing.T) {
 	if c, _ := hs.rt.codes.peek(code); c.agent != "alice" {
 		t.Fatalf("code bound to %q", c.agent)
 	}
+	if c, _ := hs.rt.codes.peek(code); c.actorID != 7 {
+		t.Fatalf("code bound to actor %d", c.actorID)
+	}
+	// A salted account (created after LLM-1113): the token mixes its salt in.
+	hs.expectHolder(7, "alice", "0123456789abcdef0123456789abcdef")
 	tok := hs.exchange(url.Values{"code": {code}, "code_verifier": {verifier}, "client_id": {cimdClientID}, "redirect_uri": {claudeCallback}})
-	if tok.Code != 200 || decode(t, tok)["access_token"] != expectedToken("alice") {
+	if tok.Code != 200 || decode(t, tok)["access_token"] != expectedToken("alice", "0123456789abcdef0123456789abcdef") {
 		t.Fatalf("%d %s", tok.Code, tok.Body.String())
 	}
 }
@@ -440,8 +453,9 @@ func TestDCRLoginExchangesWithoutSecret(t *testing.T) {
 		t.Fatalf("%d", rec.Code)
 	}
 	code, _ := codeFrom(t, rec)
+	hs.expectHolder(8, "bob", "")
 	tok := hs.exchange(url.Values{"code": {code}, "code_verifier": {verifier}, "client_id": {id}, "redirect_uri": {claudeCOMCallbck}})
-	if tok.Code != 200 || decode(t, tok)["access_token"] != expectedToken("bob") {
+	if tok.Code != 200 || decode(t, tok)["access_token"] != expectedToken("bob", "") {
 		t.Fatalf("%d %s", tok.Code, tok.Body.String())
 	}
 }
@@ -535,8 +549,9 @@ func TestClientCredentials(t *testing.T) {
 	hs := newHarness(t)
 	hs.mock.ExpectQuery("SELECT id, name FROM actors WHERE name").WithArgs("remi").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(1, "remi"))
+	hs.expectHolder(1, "remi", "")
 	ok := hs.do(http.MethodPost, "/oauth/token", formHeader(""), "grant_type=client_credentials&client_id=remi&client_secret=good-secret")
-	if ok.Code != 200 || decode(t, ok)["access_token"] != expectedToken("remi") || decode(t, ok)["expires_in"] != float64(86400) {
+	if ok.Code != 200 || decode(t, ok)["access_token"] != expectedToken("remi", "") || decode(t, ok)["expires_in"] != float64(86400) {
 		t.Fatalf("%d %s", ok.Code, ok.Body.String())
 	}
 	bad := hs.do(http.MethodPost, "/oauth/token", formHeader(""), "grant_type=client_credentials&client_id=remi&client_secret=bad")

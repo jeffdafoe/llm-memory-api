@@ -24,7 +24,6 @@ import (
 type MCPAuth struct {
 	DB      db.DB
 	Config  *config.Store
-	Actors  *actors.Cache
 	APIKeys *APIKeys
 	Events  events.Broadcaster
 	// BaseURL is the public origin for the OAuth resource-metadata hint. When
@@ -34,8 +33,8 @@ type MCPAuth struct {
 }
 
 // NewMCPAuth reads BASE_URL from the environment, as the Node server did.
-func NewMCPAuth(conn db.DB, store *config.Store, actorCache *actors.Cache, keys *APIKeys, bc events.Broadcaster) *MCPAuth {
-	return &MCPAuth{DB: conn, Config: store, Actors: actorCache, APIKeys: keys, Events: bc, BaseURL: os.Getenv("BASE_URL")}
+func NewMCPAuth(conn db.DB, store *config.Store, keys *APIKeys, bc events.Broadcaster) *MCPAuth {
+	return &MCPAuth{DB: conn, Config: store, APIKeys: keys, Events: bc, BaseURL: os.Getenv("BASE_URL")}
 }
 
 type oauthError struct {
@@ -54,34 +53,86 @@ func (m *MCPAuth) challenge(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+m.resourceMetadataURL(r)+`"`)
 }
 
-// HMACToken returns the bearer token for an agent under secret.
-func HMACToken(secret, agent string) string {
+// HMACToken returns the bearer token for an agent under secret. salt is the
+// actor's oauth_salt (actors.OAuthHolder): "" (NULL, every actor that
+// existed before LLM-1113) gives HMAC over the name alone, the token those
+// actors already hold; any other salt is mixed in after the name, so a
+// later account that registers a deleted account's name gets a different
+// token. Agent names never hold ':' (sanitize.AgentName), so name + ":" +
+// salt cannot equal another name's input.
+func HMACToken(secret, agent, salt string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(agent))
+	if salt != "" {
+		mac.Write([]byte(":" + salt))
+	}
 	return agent + ":" + hex.EncodeToString(mac.Sum(nil))
 }
 
-// verifyHMAC returns the agent name when token is a valid HMAC bearer token.
-func (m *MCPAuth) verifyHMAC(token string) (string, bool, error) {
+// hmacMatches compares the hex part of a token with the one secret, agent and
+// salt give, in constant time.
+func hmacMatches(provided, secret, agent, salt string) bool {
+	expected := HMACToken(secret, agent, salt)[len(agent)+1:]
+	if len(provided) != len(expected) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
+}
+
+// hmacVerdict is what verifyHMAC found.
+type hmacVerdict int
+
+const (
+	// hmacNo: not a valid HMAC token for any current account; the caller
+	// goes on to the API key path.
+	hmacNo hmacVerdict = iota
+	// hmacValid: valid for the account that holds the name now.
+	hmacValid
+	// hmacNoActor: valid for the name alone, and no account holds the name.
+	hmacNoActor
+)
+
+// hmacHexLen is the length of the hex part of an HMAC token (SHA-256).
+const hmacHexLen = 2 * sha256.Size
+
+// verifyHMAC checks token against the account that holds its name now,
+// with that account's salt (LLM-1113). The token names the agent; the
+// database says which account has the name and with which salt. So a token
+// issued to an account that was deleted matches no later holder of the
+// name: the later holder always has a salt of its own.
+func (m *MCPAuth) verifyHMAC(ctx context.Context, token string) (actors.OAuthHolder, hmacVerdict, error) {
 	colon := strings.Index(token, ":")
 	if colon == -1 {
-		return "", false, nil
+		return actors.OAuthHolder{}, hmacNo, nil
 	}
 	agent := token[:colon]
 	provided := token[colon+1:]
 
 	secret, err := m.Config.Get("mcp_oauth_bearer_secret")
 	if err != nil {
-		return "", false, err
+		return actors.OAuthHolder{}, hmacNo, err
 	}
-	expected := HMACToken(secret, agent)[colon+1:]
-	if len(provided) != len(expected) {
-		return "", false, nil
+	// A token of any other shape cannot match, so it costs no query.
+	if len(provided) != hmacHexLen {
+		return actors.OAuthHolder{}, hmacNo, nil
 	}
-	if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
-		return "", false, nil
+	holder, found, err := actors.OAuthHolderByName(ctx, m.DB, agent)
+	if err != nil {
+		return actors.OAuthHolder{}, hmacNo, err
 	}
-	return agent, true, nil
+	if !found {
+		// No account has the name. A token valid for the name alone still
+		// gets "Agent not found", as before LLM-1113; a salted one cannot be
+		// checked without its salt, and the delete took that with the row.
+		if hmacMatches(provided, secret, agent, "") {
+			return actors.OAuthHolder{}, hmacNoActor, nil
+		}
+		return actors.OAuthHolder{}, hmacNo, nil
+	}
+	if hmacMatches(provided, secret, agent, holder.Salt) {
+		return holder, hmacValid, nil
+	}
+	return actors.OAuthHolder{}, hmacNo, nil
 }
 
 func (m *MCPAuth) permissions(ctx context.Context, actorID int) ([]string, error) {
@@ -150,21 +201,17 @@ func (m *MCPAuth) Middleware(next http.Handler) http.Handler {
 		ctx := r.Context()
 		st := httpapi.StateOf(r)
 
-		agent, ok, err := m.verifyHMAC(token)
+		actor, verdict, err := m.verifyHMAC(ctx, token)
 		if err != nil {
 			httpapi.WriteUnhandledError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		if ok {
-			actor, found, err := m.Actors.ResolveByName(ctx, agent)
-			if err != nil {
-				httpapi.WriteUnhandledError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			if !found {
-				httpapi.WriteJSON(w, http.StatusUnauthorized, oauthError{"invalid_token", "Agent not found in actors"})
-				return
-			}
+		if verdict == hmacNoActor {
+			httpapi.WriteJSON(w, http.StatusUnauthorized, oauthError{"invalid_token", "Agent not found in actors"})
+			return
+		}
+		if verdict == hmacValid {
+			agent := actor.Name
 			perms, err := m.permissions(ctx, actor.ID)
 			if err != nil {
 				httpapi.WriteUnhandledError(w, http.StatusInternalServerError, err.Error())

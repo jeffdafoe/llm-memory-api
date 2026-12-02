@@ -126,7 +126,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 			APIKeys:  keys,
 			Errorf:   log.Errorf,
 		},
-		MCPAuth:     auth.NewMCPAuth(conn, store, actorCache, keys, bc),
+		MCPAuth:     auth.NewMCPAuth(conn, store, keys, bc),
 		Namespaces:  namespaces,
 		Admin:       admin,
 		Errors:      recorder,
