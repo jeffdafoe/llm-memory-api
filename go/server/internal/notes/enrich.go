@@ -15,8 +15,13 @@ import (
 // system_errors as NOTE_ENRICHMENT_FAILED. metadata is the note's metadata
 // as EnrichMetadata gives it: the JSON text of the parsed value, nil for
 // none.
+//
+// documentID and content are the documents row and the text the caller
+// wrote or read. The enricher writes its result to that row only while it
+// still holds that text: the model call is slow, and the note at the slug
+// can be saved again, or deleted and replaced, before it returns.
 type Enricher interface {
-	Enrich(ctx context.Context, namespace, slug, title, content string, metadata []byte) error
+	Enrich(ctx context.Context, documentID int, namespace, slug, title, content string, metadata []byte) error
 }
 
 // EnrichMetadata is what save and the admin reindex hand to the enricher,

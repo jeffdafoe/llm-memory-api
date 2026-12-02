@@ -13,7 +13,8 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
 )
 
-// enrichProbe records the context and metadata the save hands the enricher.
+// enrichProbe records the context, row, content and metadata the save hands
+// the enricher.
 type enrichProbe struct {
 	// release holds the probe until the test has cancelled the request.
 	release     chan struct{}
@@ -21,13 +22,17 @@ type enrichProbe struct {
 	hasDeadline bool
 	cancelled   bool
 	metadata    string
+	documentID  int
+	content     string
 }
 
-func (p *enrichProbe) Enrich(ctx context.Context, namespace, slug, title, content string, metadata []byte) error {
+func (p *enrichProbe) Enrich(ctx context.Context, documentID int, namespace, slug, title, content string, metadata []byte) error {
 	<-p.release
 	_, p.hasDeadline = ctx.Deadline()
 	p.cancelled = ctx.Err() != nil
 	p.metadata = string(metadata)
+	p.documentID = documentID
+	p.content = content
 	close(p.done)
 	return nil
 }
@@ -93,6 +98,11 @@ func TestSaveEnrichesUnbounded(t *testing.T) {
 	}
 	if probe.metadata != `{"a": 1}` {
 		t.Errorf("metadata %s", probe.metadata)
+	}
+	// The row the save wrote and the text it wrote there: the enrichment
+	// writes its result only while that row still holds that text.
+	if probe.documentID != 7 || probe.content != "body" {
+		t.Errorf("enriched row %d with content %q, want 7 with %q", probe.documentID, probe.content, "body")
 	}
 	testutil.WaitMet(t, mock)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
@@ -96,6 +97,34 @@ func loadGoldens(t *testing.T) goldens {
 // goldenNow is the clock the goldens ran with.
 var goldenNow = time.Date(2026, 11, 6, 17, 0, 0, 0, time.UTC)
 
+// goldenDocumentID is the documents row the scenarios enrich. Node had no
+// id; the Go write is held to the row and the text the save wrote.
+const goldenDocumentID = 42
+
+// nodeWhere and goWhere are where the Go write differs from Node's: Node
+// found the note by namespace and slug after the model call, so a note
+// saved again at the slug (or one of a new account after the old one's
+// delete) took the type worked out from the earlier text. Go writes only to
+// the row the save wrote, while it holds the text the model read; the
+// parameters $3 and $4 are that id and text.
+const (
+	nodeWhere = "WHERE namespace = $3 AND LOWER(slug) = LOWER($4) AND deleted_at IS NULL"
+	goWhere   = "WHERE id = $3 AND content = $4 AND deleted_at IS NULL"
+)
+
+// goUpdate is Node's metadata write as Go makes it (nodeWhere, goWhere).
+// want.SQL has its white space already collapsed.
+func goUpdate(t *testing.T, want goldenEvent, content string) goldenEvent {
+	t.Helper()
+	if !strings.HasSuffix(want.SQL, nodeWhere) || len(want.Params) != 4 {
+		t.Fatalf("Node's write is not the one goUpdate maps: %s %d params", want.SQL, len(want.Params))
+	}
+	want.SQL = strings.TrimSuffix(want.SQL, nodeWhere) + goWhere
+	id := fmt.Sprint(goldenDocumentID)
+	want.Params = []*string{want.Params[0], want.Params[1], &id, &content}
+	return want
+}
+
 // recorder is the scenario's database, logger and virtual-agent service.
 type recorder struct {
 	sc     *goldenScenario
@@ -154,9 +183,11 @@ func (r *recorder) Invoke(ctx context.Context, agentName string, opts virtualage
 }
 
 func (r *recorder) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	// Node's parameters were all strings; the Go write's document id is an
+	// int, recorded as its decimal text.
 	params := make([]*string, len(args))
 	for i, a := range args {
-		s := a.(string)
+		s := fmt.Sprint(a)
 		params[i] = &s
 	}
 	r.events = append(r.events, goldenEvent{Kind: "query", SQL: sql, Params: params})
@@ -218,7 +249,7 @@ func TestEnrichMatchesNode(t *testing.T) {
 			if sc.Title != nil {
 				title = *sc.Title
 			}
-			err := e.Enrich(context.Background(), sc.Namespace, sc.Slug, title, sc.Content, meta)
+			err := e.Enrich(context.Background(), goldenDocumentID, sc.Namespace, sc.Slug, title, sc.Content, meta)
 
 			if sc.Result.Error != nil {
 				if err == nil || err.Error() != *sc.Result.Error {
@@ -236,6 +267,7 @@ func TestEnrichMatchesNode(t *testing.T) {
 				if want.Kind == "query" {
 					want.SQL = strings.TrimSpace(spaceRun.ReplaceAllString(want.SQL, " "))
 					got.SQL = strings.TrimSpace(spaceRun.ReplaceAllString(got.SQL, " "))
+					want = goUpdate(t, want, sc.Content)
 				}
 				if want.Kind == "log" {
 					want.Details = goLogText(want.Details)

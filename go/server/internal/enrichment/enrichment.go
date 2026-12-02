@@ -82,7 +82,7 @@ func (e *Enricher) log(action string, details logger.Fields) {
 // what escaped Node's function (a failed agent lookup, a provider text that
 // is not a string, an _enriched_at that cannot become a primitive) is
 // returned, for the caller's NOTE_ENRICHMENT_FAILED.
-func (e *Enricher) Enrich(ctx context.Context, namespace, slug, title, content string, metadata []byte) error {
+func (e *Enricher) Enrich(ctx context.Context, documentID int, namespace, slug, title, content string, metadata []byte) error {
 	// A missing key (config.get threw) is off, as Node caught it.
 	if v, err := e.Config.Get("note_enrichment_enabled"); err != nil || v != "true" {
 		return nil
@@ -137,14 +137,40 @@ func (e *Enricher) Enrich(ctx context.Context, namespace, slug, title, content s
 
 	// The two keys are merged in SQL, so metadata changed since the save
 	// (this runs after it, in the background) survives.
-	_, err = e.DB.Exec(ctx,
+	//
+	// The write goes to the row the caller wrote or read (documentID), and
+	// only while that row still holds the text the model classified. The
+	// model call is slow, and in the meantime the note at the slug can be
+	// saved again with other text, deleted and saved anew, or erased with
+	// its namespace's account and saved by a new account of the same name.
+	// A match by namespace and slug would give any of those the type worked
+	// out from the old text, and an _enriched_at that makes its own
+	// enrichment skip (recentlyEnriched). content = $4 under the default
+	// (deterministic) collation holds only for the same bytes. The UPDATE
+	// waits for a write that holds the row and then checks the guard
+	// against the row that write left.
+	//
+	// The guard is the row and its text, not the latest write: the title,
+	// namespace and slug are context in the prompt, so a note moved or
+	// retitled since keeps the type, and a note whose text changed and
+	// changed back takes it.
+	tag, err := e.DB.Exec(ctx,
 		`UPDATE documents
              SET metadata = COALESCE(metadata, '{}'::jsonb)
                  || jsonb_build_object('cognitive_type', $1::text, '_enriched_at', $2::text)
-             WHERE namespace = $3 AND LOWER(slug) = LOWER($4) AND deleted_at IS NULL`,
-		cognitiveType, jsutil.DateISO(e.now()), namespace, slug)
+             WHERE id = $3 AND content = $4 AND deleted_at IS NULL`,
+		cognitiveType, jsutil.DateISO(e.now()), documentID, content)
 	if err != nil {
 		e.log("metadata-write-failed", logger.Fields{{Key: "namespace", Value: namespace}, {Key: "slug", Value: slug}, {Key: "error", Value: message(err)}})
+		return nil
+	}
+	if tag.RowsAffected() == 0 {
+		// The note was changed, deleted or replaced during the model call,
+		// and its metadata is left as it is. A save that changed it started
+		// an enrichment of its own (which the debounce skips when the
+		// metadata carries an _enriched_at under a minute old). An edit
+		// starts none, so an edited note keeps the type it had, or none.
+		e.log("note-changed", logger.Fields{{Key: "namespace", Value: namespace}, {Key: "slug", Value: slug}})
 		return nil
 	}
 

@@ -15,21 +15,26 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
 )
 
-type enrichCall struct{ namespace, slug, title, content, metadata string }
+// enrichCall is one call to the enricher; id is the documents row the
+// enrichment may write to.
+type enrichCall struct {
+	id                                        int
+	namespace, slug, title, content, metadata string
+}
 
 type fakeEnricher struct {
 	mu    sync.Mutex
 	calls []enrichCall
 }
 
-func (f *fakeEnricher) Enrich(ctx context.Context, namespace, slug, title, content string, metadata []byte) error {
+func (f *fakeEnricher) Enrich(ctx context.Context, documentID int, namespace, slug, title, content string, metadata []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	meta := "<nil>"
 	if metadata != nil {
 		meta = string(metadata)
 	}
-	f.calls = append(f.calls, enrichCall{namespace, slug, title, content, meta})
+	f.calls = append(f.calls, enrichCall{documentID, namespace, slug, title, content, meta})
 	return nil
 }
 
@@ -101,9 +106,9 @@ func TestReindexEnrichesEachNote(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	want := []enrichCall{
-		{"agent-a", "context/a", "null", "one", `{"_enriched_at": "2026-01-01T00:00:00.000Z"}`},
-		{"agent-a", "context/c", "C", "three", `{"k": 1}`},
-		{"agent-b", "context/d", "C", "four", "<nil>"},
+		{1, "agent-a", "context/a", "null", "one", `{"_enriched_at": "2026-01-01T00:00:00.000Z"}`},
+		{3, "agent-a", "context/c", "C", "three", `{"k": 1}`},
+		{4, "agent-b", "context/d", "C", "four", "<nil>"},
 	}
 	got := enricher.snapshot()
 	if len(got) != len(want) {

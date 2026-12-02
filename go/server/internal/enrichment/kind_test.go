@@ -32,7 +32,7 @@ func TestEnrichSkipsNestedConversationLogs(t *testing.T) {
 				Config: fakeConfig{map[string]string{"note_enrichment_enabled": "true"}},
 				Now:    func() time.Time { return goldenNow },
 			}
-			if err := e.Enrich(context.Background(), "salem-vendor", c.slug, "t", "content", nil); err != nil {
+			if err := e.Enrich(context.Background(), 1, "salem-vendor", c.slug, "t", "content", nil); err != nil {
 				t.Fatal(err)
 			}
 			invoked := false
