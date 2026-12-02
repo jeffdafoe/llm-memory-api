@@ -91,12 +91,17 @@ var erasedRows = []string{
 // restAnswer posts body to the /v1 route at path as the grantee's agent
 // session, through the routes' own router.
 func restAnswer(ctx context.Context, fx *fenceFixture, ns *permissions.Namespaces, path, body string) routeAnswer {
+	return restAnswerAs(ctx, fx, ns, granteeID, granteeName, path, body)
+}
+
+// restAnswerAs is restAnswer as the agent session of actor id, name.
+func restAnswerAs(ctx context.Context, fx *fenceFixture, ns *permissions.Namespaces, id int, name, path, body string) routeAnswer {
 	rt := dbRoutes(fx.pool)
 	mux := httpapi.NewRawMux("/v1", http.NotFoundHandler())
 	(&notes.Routes{Service: fx.notes, Router: rt.Router, Namespaces: ns}).Register(mux)
 	(&memory.Routes{Service: fx.memory, Router: rt.Router, Namespaces: ns}).Register(mux)
 	r := httptest.NewRequest(http.MethodPost, path, nil)
-	r = httpapi.WithStateValue(r, &httpapi.State{ActorID: granteeID, AuthenticatedAgent: granteeName, Body: json.RawMessage(body)})
+	r = httpapi.WithStateValue(r, &httpapi.State{ActorID: id, AuthenticatedAgent: name, Body: json.RawMessage(body)})
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, r.WithContext(boundBy(ctx, r)))
 	return routeAnswer{rec.Code, rec.Body.String()}
@@ -112,6 +117,12 @@ func boundBy(ctx context.Context, r *http.Request) context.Context {
 // mcpAnswer calls tool over MCP (a 2025-era request) as the grantee's agent.
 // A tool error is a 200 with an error result, so the status is 0.
 func mcpAnswer(ctx context.Context, fx *fenceFixture, ns *permissions.Namespaces, tool, args string) routeAnswer {
+	return mcpAnswerAs(ctx, fx, ns, granteeID, granteeName, tool, args)
+}
+
+// mcpAnswerAs is mcpAnswer as the agent of actor id, name, which holds the
+// note tools' permissions.
+func mcpAnswerAs(ctx context.Context, fx *fenceFixture, ns *permissions.Namespaces, id int, name, tool, args string) routeAnswer {
 	cfg := config.NewStore()
 	cfg.Set("signup_funnel_since", "2026-10-01T00:00:00.000000Z")
 	s := &mcp.Server{
@@ -124,7 +135,7 @@ func mcpAnswer(ctx context.Context, fx *fenceFixture, ns *permissions.Namespaces
 	r.Header.Set("Accept", "application/json, text/event-stream")
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		st := httpapi.StateOf(r)
-		st.MCPAgent, st.MCPActorID, st.MCPPermissions = granteeName, granteeID, []string{"mcp_save_note"}
+		st.MCPAgent, st.MCPActorID, st.MCPPermissions = name, id, []string{"mcp_save_note", "mcp_delete_note"}
 		s.ServeHTTP(w, r)
 	})
 	rec := httptest.NewRecorder()
@@ -138,8 +149,13 @@ func mcpAnswer(ctx context.Context, fx *fenceFixture, ns *permissions.Namespaces
 
 // adminAnswer runs an admin content route as the grantee's web session.
 func adminAnswer(ctx context.Context, fx *fenceFixture, ns *permissions.Namespaces, h func(*ContentRoutes) func(http.ResponseWriter, *http.Request) error, body string) routeAnswer {
+	return adminAnswerAs(ctx, fx, ns, granteeID, granteeName, h, body)
+}
+
+// adminAnswerAs is adminAnswer as the web session of user id, name.
+func adminAnswerAs(ctx context.Context, fx *fenceFixture, ns *permissions.Namespaces, id int, name string, h func(*ContentRoutes) func(http.ResponseWriter, *http.Request) error, body string) routeAnswer {
 	content := &ContentRoutes{Common: dbRoutes(fx.pool).Common, Notes: fx.notes, Namespaces: ns}
-	r := requestAs(body, granteeID, granteeName)
+	r := requestAs(body, id, name)
 	rec := httptest.NewRecorder()
 	if err := h(content)(rec, r.WithContext(boundBy(ctx, r))); err != nil {
 		status, _ := apierr.StatusAndCode(err)

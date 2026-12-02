@@ -17,6 +17,26 @@ type Routes struct {
 	Namespaces *permissions.Namespaces
 }
 
+// fence is the namespace's actor and the caller, read before the route's
+// access check that depends on the namespace (ReadTargetActor says why): in
+// its own namespace the caller's id, read when the request was
+// authenticated, else read now. The write checks both again under the
+// folder-move lock.
+func (rt *Routes) fence(r *http.Request, namespace string) (IngestFence, error) {
+	a := httpapi.ActorOf(r)
+	fence := IngestFence{Writer: &permissions.Writer{ActorID: a.ID, ActorName: a.Name}}
+	if a.ID != 0 && a.Name == namespace {
+		fence.NamespaceActorID = a.ID
+		return fence, nil
+	}
+	id, err := ReadTargetActor(r.Context(), rt.Service.DB, namespace)
+	if err != nil {
+		return IngestFence{}, err
+	}
+	fence.NamespaceActorID = id
+	return fence, nil
+}
+
 // Register adds the routes to the /v1 mux.
 func (rt *Routes) Register(mux *httpapi.RawMux) {
 	mux.Handle(http.MethodPost, "/memory/ingest", rt.Router.Route("memory", "ingest", rt.ingest))
@@ -55,20 +75,10 @@ func (rt *Routes) ingest(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	a := httpapi.ActorOf(r)
-	// The namespace's actor, before the access check that depends on the
-	// namespace (ReadTargetActor says why): in its own namespace the
-	// caller's id, read when the request was authenticated, else read now.
-	// The ingest checks it, and the caller's access, again under the
-	// folder-move lock.
-	fence := IngestFence{Writer: &permissions.Writer{ActorID: a.ID, ActorName: a.Name}}
-	if a.ID != 0 && a.Name == namespace {
-		fence.NamespaceActorID = a.ID
-	} else {
-		id, err := ReadTargetActor(r.Context(), rt.Service.DB, namespace)
-		if err != nil {
-			return err
-		}
-		fence.NamespaceActorID = id
+	// The ingest checks the fence again under the folder-move lock.
+	fence, err := rt.fence(r, namespace)
+	if err != nil {
+		return err
 	}
 	if err := rt.Namespaces.RequireAccess(r.Context(), a.ID, a.Name, namespace, permissions.Write); err != nil {
 		return err
@@ -202,10 +212,14 @@ func (rt *Routes) cleanup(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	a := httpapi.ActorOf(r)
+	fence, err := rt.fence(r, namespace)
+	if err != nil {
+		return err
+	}
 	if err := rt.Namespaces.RequireAccess(r.Context(), a.ID, a.Name, namespace, permissions.Delete); err != nil {
 		return err
 	}
-	res, err := rt.Service.Cleanup(r.Context(), namespace, valid)
+	res, err := rt.Service.CleanupFor(r.Context(), namespace, valid, fence)
 	if err != nil {
 		return err
 	}
@@ -233,10 +247,14 @@ func (rt *Routes) delete(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	a := httpapi.ActorOf(r)
+	fence, err := rt.fence(r, namespace)
+	if err != nil {
+		return err
+	}
 	if err := rt.Namespaces.RequireAccess(r.Context(), a.ID, a.Name, namespace, permissions.Delete); err != nil {
 		return err
 	}
-	res, err := rt.Service.Delete(r.Context(), namespace, sourceFile)
+	res, err := rt.Service.DeleteFor(r.Context(), namespace, sourceFile, fence)
 	if err != nil {
 		return err
 	}

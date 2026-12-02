@@ -43,6 +43,10 @@ func (rt *ContentRoutes) notesMovePrefix(w http.ResponseWriter, r *http.Request)
 	if err := permissions.ValidateNamespace(namespace); err != nil {
 		return err
 	}
+	fence, err := rt.fence(r, namespace, nil)
+	if err != nil {
+		return err
+	}
 	if err := rt.requireAccess(r, namespace, permissions.Write); err != nil {
 		return err
 	}
@@ -57,7 +61,7 @@ func (rt *ContentRoutes) notesMovePrefix(w http.ResponseWriter, r *http.Request)
 		}
 		return notes.ValidateSlug(newPrefix, true, true)
 	}
-	in := notes.MovePrefixInput{Namespace: namespace, OldPrefix: oldPrefix, NewPrefix: newPrefix}
+	in := notes.MovePrefixInput{Namespace: namespace, OldPrefix: oldPrefix, NewPrefix: newPrefix, Fence: fence}
 
 	if string(f.Raw("dry_run")) == "true" {
 		preview, err := rt.Notes.PreviewMovePrefix(r.Context(), in)
