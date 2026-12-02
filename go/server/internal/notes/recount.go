@@ -133,9 +133,16 @@ func recountNamespace(ctx context.Context, pool db.DB, namespace string, lockTim
 	if err := memory.LockNamespacesShared(ctx, tx, namespace); err != nil {
 		return change, false, err
 	}
+	// $1 appears twice and Postgres deduces one type per parameter. Without
+	// the cast, the WHERE comparison with documents.namespace resolves $1
+	// as text (character varying compares through text's = operator) and
+	// the select list, stored in namespace_usage.namespace, resolves it as
+	// character varying: 42P08 on the production schema. The explicit cast
+	// fixes the type once. It is varchar without a length, so a too-long
+	// value is refused by the column, not cut short by the cast.
 	tag, err := tx.Exec(ctx, `
         INSERT INTO namespace_usage (namespace, note_count, total_bytes, updated_at)
-        SELECT $1, 0, 0, NOW()
+        SELECT $1::varchar, 0, 0, NOW()
         WHERE EXISTS (SELECT 1 FROM documents WHERE namespace = $1 AND deleted_at IS NULL)
         ON CONFLICT (namespace) DO NOTHING`, namespace)
 	if err != nil {
