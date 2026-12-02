@@ -375,7 +375,20 @@ func (rt *Routes) syncMemory(ctx context.Context, actorID int, agent string, mem
 				// between the listing and this delete. A 409 (rewritten
 				// since) pulls instead; a 404 (deleted by someone else) is
 				// the outcome wanted.
-				_, err := rt.Notes.Delete(ctx, namespace, remote.Slug, remote.UpdatedAtExact)
+				//
+				// Held to the session's own account (notes.Fence): when that
+				// account was deleted during the sync, the delete is refused
+				// with 409 NAMESPACE_DELETED and the sync stops with it. That
+				// 409 must not take the pull path: the namespace may belong
+				// to a new account with the name now, and the pull would
+				// read its note.
+				_, err := rt.Notes.DeleteFor(ctx, namespace, remote.Slug, remote.UpdatedAtExact, notes.Fence{
+					NamespaceActorID: actorID,
+					Writer:           &permissions.Writer{ActorID: actorID, ActorName: agent},
+				})
+				if _, code := apierr.StatusAndCode(err); code == "NAMESPACE_DELETED" {
+					return nil, "", err
+				}
 				if err == nil || statusOf(err) == http.StatusNotFound {
 					a := action(filename, "prune")
 					a.Set("remote_updated_at", jsValue(remote.UpdatedAt))

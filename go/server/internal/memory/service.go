@@ -783,11 +783,54 @@ type DeleteResult struct {
 // Delete removes one source file's chunks. The match is exact, unlike
 // ingest's case-insensitive replace.
 func (s *Service) Delete(ctx context.Context, namespace, sourceFile string) (DeleteResult, error) {
-	tag, err := s.DB.Exec(ctx, "DELETE FROM memory_chunks WHERE namespace = $1 AND source_file = $2", namespace, sourceFile)
+	return s.DeleteFor(ctx, namespace, sourceFile, IngestFence{})
+}
+
+// DeleteFor is Delete for a route's caller. It deletes nothing (409 or 403)
+// when the fence's actor no longer holds the namespace or the fence's
+// writer no longer holds delete there. In its own namespace a caller needs
+// only its name; after the admin delete of its account a new account can
+// take the name and index files at the same keys, which a request checked
+// before the delete's commit would otherwise remove (notes.Fence says why
+// for a note). A fence with NamespaceActorID 0 skips the owner check, and
+// one with no Writer the access re-check.
+func (s *Service) DeleteFor(ctx context.Context, namespace, sourceFile string, fence IngestFence) (DeleteResult, error) {
+	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return DeleteResult{}, err
 	}
+	// Rollback after Commit is a no-op; the uncancelled context lets it run
+	// if ctx is cancelled.
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := checkChunkFence(ctx, tx, namespace, fence); err != nil {
+		return DeleteResult{}, err
+	}
+	tag, err := tx.Exec(ctx, "DELETE FROM memory_chunks WHERE namespace = $1 AND source_file = $2", namespace, sourceFile)
+	if err != nil {
+		return DeleteResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return DeleteResult{}, err
+	}
 	return DeleteResult{ChunksDeleted: tag.RowsAffected()}, nil
+}
+
+// checkChunkFence takes the namespace's folder-move lock, shared, in tx and
+// checks the fence under it for a chunk delete: under the lock the actor
+// delete has either not started (it then waits for this write) or has
+// committed (the actor is gone: 409; or its grants are: 403). Both checks
+// are plain reads, right after the lock and before any row lock (the order
+// at notes.moveFolderLockClass).
+func checkChunkFence(ctx context.Context, tx pgx.Tx, namespace string, fence IngestFence) error {
+	if err := LockNamespacesShared(ctx, tx, namespace); err != nil {
+		return err
+	}
+	if fence.NamespaceActorID != 0 {
+		if err := CheckNamespaceOwners(ctx, tx, NamespaceOwners{namespace: fence.NamespaceActorID}); err != nil {
+			return err
+		}
+	}
+	return permissions.RecheckAccess(ctx, tx, fence.Writer, namespace, permissions.Delete)
 }
 
 // CleanupResult is the cleanup response.
@@ -800,6 +843,13 @@ type CleanupResult struct {
 // not in valid. Only string members of valid can match, as in a JavaScript
 // Set of the decoded values.
 func (s *Service) Cleanup(ctx context.Context, namespace string, valid []json.RawMessage) (CleanupResult, error) {
+	return s.CleanupFor(ctx, namespace, valid, IngestFence{})
+}
+
+// CleanupFor is Cleanup for a route's caller, behind the same fence as
+// DeleteFor: the read of the namespace's files and their delete run in one
+// transaction, under the folder-move lock, after the fence's checks.
+func (s *Service) CleanupFor(ctx context.Context, namespace string, valid []json.RawMessage, fence IngestFence) (CleanupResult, error) {
 	keep := map[string]bool{}
 	for _, raw := range valid {
 		var v string
@@ -808,7 +858,15 @@ func (s *Service) Cleanup(ctx context.Context, namespace string, valid []json.Ra
 		}
 	}
 
-	rows, err := s.DB.Query(ctx, "SELECT DISTINCT source_file FROM memory_chunks WHERE namespace = $1", namespace)
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return CleanupResult{}, err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := checkChunkFence(ctx, tx, namespace, fence); err != nil {
+		return CleanupResult{}, err
+	}
+	rows, err := tx.Query(ctx, "SELECT DISTINCT source_file FROM memory_chunks WHERE namespace = $1", namespace)
 	if err != nil {
 		return CleanupResult{}, err
 	}
@@ -830,8 +888,11 @@ func (s *Service) Cleanup(ctx context.Context, namespace string, valid []json.Ra
 	if len(orphans) == 0 {
 		return CleanupResult{OrphanFiles: orphans}, nil
 	}
-	tag, err := s.DB.Exec(ctx, "DELETE FROM memory_chunks WHERE namespace = $1 AND source_file = ANY($2)", namespace, orphans)
+	tag, err := tx.Exec(ctx, "DELETE FROM memory_chunks WHERE namespace = $1 AND source_file = ANY($2)", namespace, orphans)
 	if err != nil {
+		return CleanupResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return CleanupResult{}, err
 	}
 	return CleanupResult{OrphansDeleted: tag.RowsAffected(), OrphanFiles: orphans}, nil

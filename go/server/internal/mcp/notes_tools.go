@@ -92,6 +92,35 @@ func (s *Server) noteAccess(ctx context.Context, c caller, ns string, args *jsut
 	return nil
 }
 
+// fence is the notes.Fence of a write on an existing note in ns, read
+// before the tool's access check (notes.Fence says why): in the caller's own
+// namespace the caller's session actor id, else the namespace's actor read
+// now (memory.ReadTargetActor), and the caller as the writer. shareSlug is
+// the slug a note-share access check uses (noteAccess), or nil when the
+// tool's check accepts only a namespace grant.
+func (s *Server) fence(ctx context.Context, c caller, ns string, shareSlug *string) (notes.Fence, error) {
+	f := notes.Fence{Writer: &permissions.Writer{ActorID: c.actorID, ActorName: c.agent, ShareSlug: shareSlug}}
+	if ns == c.agent {
+		f.NamespaceActorID = c.actorID
+		return f, nil
+	}
+	id, err := memory.ReadTargetActor(ctx, s.DB, ns)
+	if err != nil {
+		return notes.Fence{}, err
+	}
+	f.NamespaceActorID = id
+	return f, nil
+}
+
+// argSlug is the slug argument as noteAccess reads it, or nil when it is
+// not a string.
+func argSlug(args *jsutil.Object) *string {
+	if v, isString := str(args, "slug"); isString {
+		return &v
+	}
+	return nil
+}
+
 // readable is the namespace filter of a search or grep across namespaces.
 func (s *Server) readable(ctx context.Context, c caller) ([]string, bool, error) {
 	namespaces, all, err := s.Namespaces.ReadableNamespaces(ctx, c.actorID, c.agent)
@@ -346,11 +375,15 @@ func (s *Server) deleteNote(ctx context.Context, args *jsutil.Object, c caller) 
 	if err := permissions.ValidateNamespace(targetNs); err != nil {
 		return "", err
 	}
+	fence, err := s.fence(ctx, c, targetNs, argSlug(args))
+	if err != nil {
+		return "", err
+	}
 	if err := s.noteAccess(ctx, c, targetNs, args, permissions.Delete); err != nil {
 		return "", err
 	}
 	slug, _ := str(args, "slug")
-	if _, err := s.Notes.Delete(ctx, targetNs, slug, nil); err != nil {
+	if _, err := s.Notes.DeleteFor(ctx, targetNs, slug, nil, fence); err != nil {
 		return "", err
 	}
 	return "Deleted: " + targetNs + "/" + slug, nil
@@ -361,11 +394,15 @@ func (s *Server) restoreNote(ctx context.Context, args *jsutil.Object, c caller)
 	if err := permissions.ValidateNamespace(targetNs); err != nil {
 		return "", err
 	}
+	fence, err := s.fence(ctx, c, targetNs, nil)
+	if err != nil {
+		return "", err
+	}
 	if err := s.Namespaces.RequireAccess(ctx, c.actorID, c.agent, targetNs, permissions.Write); err != nil {
 		return "", err
 	}
 	slug, _ := str(args, "slug")
-	doc, err := s.Notes.Restore(ctx, targetNs, slug)
+	doc, err := s.Notes.RestoreFor(ctx, targetNs, slug, fence)
 	if err != nil {
 		return "", err
 	}
@@ -375,6 +412,10 @@ func (s *Server) restoreNote(ctx context.Context, args *jsutil.Object, c caller)
 func (s *Server) editNote(ctx context.Context, args *jsutil.Object, c caller) (string, error) {
 	targetNs := orNamespace(args, "namespace", c.namespace)
 	if err := permissions.ValidateNamespace(targetNs); err != nil {
+		return "", err
+	}
+	fence, err := s.fence(ctx, c, targetNs, argSlug(args))
+	if err != nil {
 		return "", err
 	}
 	if err := s.noteAccess(ctx, c, targetNs, args, permissions.Write); err != nil {
@@ -391,6 +432,7 @@ func (s *Server) editNote(ctx context.Context, args *jsutil.Object, c caller) (s
 		OldString:  sanitize.Content(oldString),
 		NewString:  &newString,
 		ReplaceAll: replaceAll,
+		Fence:      fence,
 	})
 	if err != nil {
 		return "", err
@@ -418,18 +460,22 @@ func (s *Server) moveNote(ctx context.Context, args *jsutil.Object, c caller) (s
 			return "", err
 		}
 	}
-	// The target's actor, before the access checks (see saveNote); the move
-	// checks it, and the caller's access to the target, again under the
-	// folder-move lock.
-	var targetActorID int
-	if targetNs == c.agent {
-		targetActorID = c.actorID
-	} else {
-		id, err := memory.ReadTargetActor(ctx, s.DB, targetNs)
+	// The target's and the source's actors, before the access checks (see
+	// saveNote and fence); the move checks them, and the caller's access to
+	// both, again under the folder-move locks.
+	targetFence, err := s.fence(ctx, c, targetNs, nil)
+	if err != nil {
+		return "", err
+	}
+	targetActorID := targetFence.NamespaceActorID
+	// A rename in one namespace needs only the target's.
+	sourceActorID := 0
+	if sourceNs != targetNs {
+		sourceFence, err := s.fence(ctx, c, sourceNs, nil)
 		if err != nil {
 			return "", err
 		}
-		targetActorID = id
+		sourceActorID = sourceFence.NamespaceActorID
 	}
 	// Write on the source (to remove) and on the target (to create).
 	if err := s.Namespaces.RequireAccess(ctx, c.actorID, c.agent, sourceNs, permissions.Write); err != nil {
@@ -449,6 +495,7 @@ func (s *Server) moveNote(ctx context.Context, args *jsutil.Object, c caller) (s
 		NewSlug:       sanitize.Identifier(newSlug),
 		NewNamespace:  newNamespace,
 		TargetActorID: targetActorID,
+		SourceActorID: sourceActorID,
 		Writer:        &permissions.Writer{ActorID: c.actorID, ActorName: c.agent},
 	})
 	if err != nil {
@@ -466,13 +513,17 @@ func (s *Server) moveFolder(ctx context.Context, args *jsutil.Object, c caller) 
 	if err := permissions.ValidateNamespace(targetNs); err != nil {
 		return "", err
 	}
+	fence, err := s.fence(ctx, c, targetNs, nil)
+	if err != nil {
+		return "", err
+	}
 	// Moving notes rewrites slugs in place: a write on the namespace.
 	if err := s.Namespaces.RequireAccess(ctx, c.actorID, c.agent, targetNs, permissions.Write); err != nil {
 		return "", err
 	}
 	from, _ := str(args, "from_prefix")
 	to, _ := str(args, "to_prefix")
-	in := notes.MovePrefixInput{Namespace: targetNs, OldPrefix: from, NewPrefix: to}
+	in := notes.MovePrefixInput{Namespace: targetNs, OldPrefix: from, NewPrefix: to, Fence: fence}
 
 	if dryRun, _ := args.Value("dry_run").(bool); dryRun {
 		preview, err := s.Notes.PreviewMovePrefix(ctx, in)

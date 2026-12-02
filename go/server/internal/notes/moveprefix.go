@@ -10,6 +10,7 @@ import (
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 )
 
 // moveFolderLockClass is the first key of the two-key advisory lock of a
@@ -28,11 +29,20 @@ import (
 // delete holds it exclusive (memory.LockNamespacesExclusive) for each
 // namespace it empties, so it runs alone in them: it deletes chunks before
 // documents, the reverse of a folder move and of the ingest, and with the
-// lock shared it could deadlock with an ingest of a note there. Writes that
-// only remove notes or chunks (Delete, memory Delete and Cleanup, the
-// retention jobs, the admin reindex's delete) and writes that change no
-// slug, liveness or chunk key (Edit's update, last_accessed, metadata, the
-// re-embed) do not take it.
+// lock shared it could deadlock with an ingest of a note there. Delete,
+// Edit and the memory chunk delete and cleanup (memory.DeleteFor,
+// CleanupFor) hold it shared too, for the owner fence below, though they
+// change no slug or chunk key. The other writes that only remove notes or
+// chunks (the retention jobs, the admin reindex's delete) and writes that
+// change no slug, liveness or chunk key (last_accessed, enrichment
+// metadata, the re-embed) do not take it, and have no owner fence: they
+// write for no caller in a namespace. The retention jobs, last_accessed and
+// the re-embed write rows by id; the admin reindex rebuilds the index of
+// every namespace (or a slug prefix in all of them) from the live notes,
+// by id. The enrichment's metadata write runs in the background after a
+// save and finds the note by namespace and slug; a note that a new account
+// saved at that slug in the meantime gets the cognitive_type tag worked out
+// from the earlier text, a derived tag only (accepted, LLM-1103).
 //
 // The erasure fence. The admin actor delete removes every row keyed by the
 // names of the namespaces it empties (GDPR Art. 17): their documents and
@@ -72,6 +82,21 @@ import (
 // session actor id instead of a read by name (the session gives the id and
 // the name together), so a self-write is held to the caller's own account.
 //
+// The owner fence. A write on a note that already exists needs the same
+// check for another reason: after the delete's commit a new account can
+// register the name and write notes at the same slugs, and a request
+// checked before the commit would then act on them. So the routes that
+// delete, edit, restore, move or folder-move a note read the namespace's
+// actor the same way (the session's id in the caller's own namespace) and
+// pass it with the caller (Fence; MoveInput.SourceActorID for a move's
+// source). DeleteFor, Edit, RestoreFor and MovePrefix check it under the
+// lock, then the caller's access (below); Move checks the source's actor
+// with the target's. Refused: 409 NAMESPACE_DELETED or 403, nothing
+// changed. The REST, MCP and admin note routes and the memory sync's
+// prune pass it (a prune refused this way stops the sync), and the REST
+// memory delete and cleanup routes pass the same two values to
+// memory.DeleteFor and CleanupFor (memory.IngestFence).
+//
 // The grant re-check. Such a route's access check reads the caller's
 // grants before the write's transaction, with no lock, and the delete
 // removes the grants on the namespace and the shares out of it. A grantee
@@ -82,8 +107,10 @@ import (
 // writer, the share create), check the caller's access again against the
 // database under the lock, right after the owner check
 // (permissions.RecheckAccess): a grant on the namespace or a wildcard
-// grant with the operation's flag, or, for the admin and MCP note save, a
-// live share of the slug; a Move checks its target and its source. Nothing
+// grant with the operation's flag, or, for the admin and MCP note save,
+// delete and edit, a live share of the slug; a Move checks its target and
+// its source. The fenced writes on existing notes (Fence) re-check the
+// same way, delete with the delete flag. Nothing
 // left: 403, nothing written. This holds against the actor delete, which
 // holds the lock exclusive; a plain grant revoke takes no lock the write
 // holds, so one that commits after the re-check does not stop the write. A write into
@@ -148,11 +175,7 @@ import (
 // its namespaces in the order it reads them, not namespace order, each
 // after that namespace's documents, so it holds a usage row while it goes
 // on to the next namespace. The exclusive lock keeps out every Save,
-// Restore and Move that touches those namespaces. Delete and Edit take no
-// folder-move lock, but each locks its note's documents row before its
-// usage row, and the delete has deleted every documents row of a namespace
-// before it takes that namespace's usage row: such a write waits at the
-// documents row and holds no usage row. Retention takes no folder-move lock,
+// Restore, Move, Delete and Edit that touches those namespaces. Retention takes no folder-move lock,
 // but it holds the documents rows it retires in a namespace before it
 // takes that namespace's usage row, so the delete waits at that
 // namespace's documents and never holds a usage row retention holds or
@@ -217,6 +240,10 @@ type MovePrefixInput struct {
 	OldPrefix      string
 	NewPrefix      string
 	OverwriteSlugs []string
+	// Fence is who the move is for: the move changes nothing when its actor
+	// no longer holds the namespace or its writer no longer holds write
+	// there. The zero Fence checks nothing. The dry run ignores it.
+	Fence Fence
 }
 
 // prefixSources is the notes a prefix move takes: the id, stored slug and
@@ -345,6 +372,11 @@ func (s *Service) MovePrefix(ctx context.Context, in MovePrefixInput) (PrefixMov
 	// COMMITTED every statement after it sees what an earlier move
 	// committed.
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1, hashtext($2))", moveFolderLockClass, in.Namespace); err != nil {
+		return PrefixMoved{}, err
+	}
+	// The fence's checks, under the lock (exclusive here) and before the
+	// first row lock.
+	if err := in.Fence.check(ctx, tx, in.Namespace, permissions.Write); err != nil {
 		return PrefixMoved{}, err
 	}
 

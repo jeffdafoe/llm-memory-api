@@ -40,6 +40,30 @@ func (rt *Routes) access(r *http.Request, namespace string, op permissions.Opera
 	return rt.Namespaces.RequireAccess(r.Context(), a.ID, a.Name, namespace, op)
 }
 
+// fence is the Fence of a write on an existing note in namespace, read
+// before the route's access check (Fence says why): in the caller's own
+// namespace the caller's session actor id, else the namespace's actor read
+// now (memory.ReadTargetActor), and the caller as the writer. The namespace
+// is validated first, so an invalid one gets the same 400 as before,
+// before any read.
+func (rt *Routes) fence(r *http.Request, namespace string) (Fence, error) {
+	if err := permissions.ValidateNamespace(namespace); err != nil {
+		return Fence{}, err
+	}
+	a := httpapi.ActorOf(r)
+	f := Fence{Writer: &permissions.Writer{ActorID: a.ID, ActorName: a.Name}}
+	if a.ID != 0 && a.Name == namespace {
+		f.NamespaceActorID = a.ID
+		return f, nil
+	}
+	id, err := memory.ReadTargetActor(r.Context(), rt.Service.DB, namespace)
+	if err != nil {
+		return Fence{}, err
+	}
+	f.NamespaceActorID = id
+	return f, nil
+}
+
 // requireStrings reads the named fields as strings, after the route's
 // required check, in order.
 func requireStrings(f httpapi.Fields, names ...string) ([]string, error) {
@@ -191,10 +215,14 @@ func (rt *Routes) delete(w http.ResponseWriter, r *http.Request) error {
 	if done {
 		return err
 	}
+	fence, err := rt.fence(r, namespace)
+	if err != nil {
+		return err
+	}
 	if err := rt.access(r, namespace, permissions.Delete); err != nil {
 		return err
 	}
-	res, err := rt.Service.Delete(r.Context(), namespace, slug, nil)
+	res, err := rt.Service.DeleteFor(r.Context(), namespace, slug, nil, fence)
 	if err != nil {
 		return err
 	}
@@ -206,10 +234,14 @@ func (rt *Routes) restore(w http.ResponseWriter, r *http.Request) error {
 	if done {
 		return err
 	}
+	fence, err := rt.fence(r, namespace)
+	if err != nil {
+		return err
+	}
 	if err := rt.access(r, namespace, permissions.Write); err != nil {
 		return err
 	}
-	res, err := rt.Service.Restore(r.Context(), namespace, slug)
+	res, err := rt.Service.RestoreFor(r.Context(), namespace, slug, fence)
 	if err != nil {
 		return err
 	}
@@ -239,6 +271,9 @@ func (rt *Routes) edit(w http.ResponseWriter, r *http.Request) error {
 		in.NewString = &s
 	}
 
+	if in.Fence, err = rt.fence(r, in.Namespace); err != nil {
+		return err
+	}
 	if err := rt.access(r, in.Namespace, permissions.Write); err != nil {
 		return err
 	}
@@ -279,20 +314,26 @@ func (rt *Routes) move(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	// The target's actor, before the access checks (see save); the move
-	// checks it, and the caller's access to the target, again under the
-	// folder-move lock.
+	// The target's and the source's actors, before the access checks (see
+	// save and fence); the move checks them, and the caller's access to
+	// both, again under the folder-move locks.
 	a := httpapi.ActorOf(r)
 	target := in.NewNamespace
 	if target == "" {
 		target = in.Namespace
 	}
-	if a.ID != 0 && a.Name == target {
-		in.TargetActorID = a.ID
-	} else {
-		if in.TargetActorID, err = memory.ReadTargetActor(r.Context(), rt.Service.DB, target); err != nil {
+	targetFence, err := rt.fence(r, target)
+	if err != nil {
+		return err
+	}
+	in.TargetActorID = targetFence.NamespaceActorID
+	// A rename in one namespace needs only the target's.
+	if in.Namespace != target {
+		sourceFence, err := rt.fence(r, in.Namespace)
+		if err != nil {
 			return err
 		}
+		in.SourceActorID = sourceFence.NamespaceActorID
 	}
 	in.Writer = &permissions.Writer{ActorID: a.ID, ActorName: a.Name}
 	// Write on the source (to remove) and on the target (to create).
