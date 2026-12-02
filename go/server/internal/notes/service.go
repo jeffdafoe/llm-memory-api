@@ -620,7 +620,7 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int, owners me
 		// Unbounded: the classification is a provider call, which has its
 		// own timeout (virtual_agent_request_timeout, 120 s by default).
 		s.backgroundUnbounded("NOTE_ENRICHMENT_FAILED", namespace, slug, func(ctx context.Context) error {
-			return s.Enricher.Enrich(ctx, namespace, slug, title, content, meta)
+			return s.Enricher.Enrich(ctx, documentID, namespace, slug, title, content, meta)
 		})
 	}
 	return doc, nil

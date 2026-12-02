@@ -302,7 +302,7 @@ func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, use
 				// Unbounded: the provider call has its own timeout.
 				n := d
 				db.BackgroundUnbounded(func(ctx context.Context) {
-					rt.Notes.Enricher.Enrich(ctx, n.namespace, n.slug, title, n.content, metadata)
+					rt.Notes.Enricher.Enrich(ctx, n.id, n.namespace, n.slug, title, n.content, metadata)
 				})
 				select {
 				case <-ctx.Done():

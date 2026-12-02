@@ -34,11 +34,11 @@ type recordingEnricher struct {
 	slugs []string
 }
 
-func (r *recordingEnricher) Enrich(ctx context.Context, namespace, slug, title, content string, metadata []byte) error {
+func (r *recordingEnricher) Enrich(ctx context.Context, documentID int, namespace, slug, title, content string, metadata []byte) error {
 	r.mu.Lock()
 	r.slugs = append(r.slugs, namespace+":"+slug)
 	r.mu.Unlock()
-	return r.next.Enrich(ctx, namespace, slug, title, content, metadata)
+	return r.next.Enrich(ctx, documentID, namespace, slug, title, content, metadata)
 }
 
 func (r *recordingEnricher) seen() []string {
