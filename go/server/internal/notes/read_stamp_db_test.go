@@ -91,7 +91,7 @@ func lastAccessedOf(ctx context.Context, t *testing.T, pool *pgxpool.Pool, id in
 // before its stamp. The new note was not read, so the stamp leaves it
 // alone; the deleted note it read is not stamped either.
 func TestReadStampSkipsANoteSavedAgain(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	seedEditNote(t, pool, "alpha beta")
 	oldID := liveID(ctx, t, pool)
@@ -140,7 +140,7 @@ func TestReadStampSkipsANoteSavedAgain(t *testing.T) {
 // transaction stamps the row with a later time and commits. The read's
 // stamp then keeps that later time and does not write its own earlier one.
 func TestReadStampDoesNotMoveANewerStampBack(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	seedEditNote(t, pool, "alpha beta")
 	id := liveID(ctx, t, pool)

@@ -21,44 +21,17 @@ import (
 // chunks without embeddings during a provider outage, and the re-embed pass
 // fills them later.
 
-// fallbackSchema is simSearchSchema's tables without the agent tables (but
-// with actors, which Ingest reads for the namespace's actor), with
-// a fake <=> that, like pgvector's, gives NULL when either side is NULL
-// (STRICT). A chunk with an embedding scores similarity 0.5; one without
-// scores NULL, which ORDER BY ... DESC would put first.
-const fallbackSchema = `
-CREATE TABLE memory_chunks (
-	id serial PRIMARY KEY,
-	namespace text NOT NULL,
-	source_file text NOT NULL,
-	heading text,
-	chunk_text text NOT NULL,
-	embedding text,
-	tsv tsvector
-);
-CREATE FUNCTION memory_chunks_tsv_trigger() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-	NEW.tsv := to_tsvector('english', NEW.chunk_text);
-	RETURN NEW;
-END $$;
-CREATE TRIGGER trg_memory_chunks_tsv BEFORE INSERT OR UPDATE OF chunk_text ON memory_chunks
-	FOR EACH ROW EXECUTE FUNCTION memory_chunks_tsv_trigger();
+// fallbackSchema is chunksSchema with a fake <=> that, like pgvector's,
+// gives NULL when either side is NULL (STRICT). A chunk with an embedding
+// scores similarity 0.5; one without scores NULL, which ORDER BY ... DESC
+// would put first.
+func fallbackSchema(t *testing.T) []string {
+	t.Helper()
+	return append(chunksSchema(t), `
 CREATE FUNCTION fake_cosine_distance(text, text) RETURNS double precision
 	LANGUAGE sql IMMUTABLE STRICT AS 'SELECT 0.5::double precision';
-CREATE OPERATOR <=> (LEFTARG = text, RIGHTARG = text, FUNCTION = fake_cosine_distance);
-CREATE TABLE documents (
-	id serial PRIMARY KEY,
-	namespace text NOT NULL,
-	slug text NOT NULL,
-	content text NOT NULL,
-	kind text NOT NULL DEFAULT 'note',
-	metadata jsonb,
-	created_at timestamptz NOT NULL DEFAULT now(),
-	updated_at timestamptz,
-	last_accessed timestamptz,
-	deleted_at timestamptz
-);
-CREATE TABLE actors (id integer PRIMARY KEY, name text UNIQUE NOT NULL)`
+CREATE OPERATOR <=> (LEFTARG = text, RIGHTARG = text, FUNCTION = fake_cosine_distance);`)
+}
 
 // failingEmbedder fails every request with err.
 type failingEmbedder struct{ err error }
@@ -142,7 +115,7 @@ func (l *actionLog) count(action string) int {
 
 func fallbackService(t *testing.T, e Embedder) (*Service, *pgxpool.Pool, *actionLog) {
 	t.Helper()
-	pool := testutil.ScratchDB(t, fallbackSchema)
+	pool := testutil.ScratchDB(t, fallbackSchema(t)...)
 	store := searchConfigStore()
 	// Short, so the timeout tests do not wait the default 10 seconds.
 	store.Set("embedding_timeout_seconds", "0.05")

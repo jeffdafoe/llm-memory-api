@@ -90,7 +90,7 @@ func TestFailedEditDoesNotStamp(t *testing.T) {
 		{name: "keeps changing", content: "alpha beta", in: editIn("alpha", "A"), changeEachTime: true, wantStatus: http.StatusConflict},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, slugCaseSchema)
+			pool := testutil.ScratchDB(t, notesSchema(t)...)
 			ctx := testContext(t)
 			seedEditNote(t, pool, c.content)
 			id := liveID(ctx, t, pool)
@@ -121,7 +121,7 @@ func TestFailedEditDoesNotStamp(t *testing.T) {
 // back: the content and last_accessed keep their values from before the
 // edit, though the update had already set both.
 func TestEditThatDoesNotCommitDoesNotStamp(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	seedEditNote(t, pool, "alpha beta")
 	id := liveID(ctx, t, pool)
@@ -152,7 +152,7 @@ func TestEditThatDoesNotCommitDoesNotStamp(t *testing.T) {
 func TestEditOfANoteSavedAgainStampsNeither(t *testing.T) {
 	for _, content := range []string{"alpha beta again", "alpha beta"} {
 		t.Run(content, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, slugCaseSchema)
+			pool := testutil.ScratchDB(t, notesSchema(t)...)
 			ctx := testContext(t)
 			seedEditNote(t, pool, "alpha beta")
 			oldID := liveID(ctx, t, pool)
@@ -197,7 +197,7 @@ func TestEditOfANoteSavedAgainStampsNeither(t *testing.T) {
 // soft-deleted copy at the same slug (a restore point) is not stamped,
 // and no stamp runs in the background.
 func TestEditStampsTheRowItWrote(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, title, content, deleted_at)
@@ -230,7 +230,7 @@ func TestEditStampsTheRowItWrote(t *testing.T) {
 // its update. The edit's NOW() is the earlier time (its transaction's
 // start), so it keeps the read's stamp and does not move it back.
 func TestEditDoesNotMoveTheStampBack(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	seedEditNote(t, pool, "alpha beta")
 	id := liveID(ctx, t, pool)
@@ -275,7 +275,7 @@ func TestEditDoesNotMoveTheStampBack(t *testing.T) {
 // stamped once, by that second update, and no stamp runs in the
 // background for either read.
 func TestRetriedEditStampsOnce(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	seedEditNote(t, pool, "alpha beta")
 	id := liveID(ctx, t, pool)
@@ -315,7 +315,7 @@ func TestRetriedEditStampsOnce(t *testing.T) {
 // Read, which every other caller uses, still stamps the note it read in
 // the background.
 func TestReadStillStamps(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	seedEditNote(t, pool, "alpha beta")
 	id := liveID(ctx, t, pool)

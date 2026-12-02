@@ -16,7 +16,7 @@ import (
 // background job keyed by slug, it ran after the new note's re-index and
 // took its chunks; the note stayed live with nothing to search.
 func TestDeleteLeavesChunksOfANoteSavedAtTheSlugAfterIt(t *testing.T) {
-	pool := testutil.ScratchDB(t, deletedCopiesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, "INSERT INTO documents (namespace, slug, title, content) VALUES ('ns', 'notes/a', 'Old', 'old text')"); err != nil {
 		t.Fatal(err)

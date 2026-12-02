@@ -11,20 +11,16 @@ import (
 // trailing "/" is one note, a pattern with one is a folder, both compare
 // without case, and "_" or "%" in a pattern is a plain character.
 func TestHasNoteAccessShareCoverage(t *testing.T) {
-	pool := testutil.ScratchDB(t, `
-CREATE TABLE note_permissions (
-	owner_namespace text NOT NULL,
-	slug_pattern text NOT NULL,
-	grantee_actor_id integer,
-	can_read boolean NOT NULL DEFAULT false,
-	can_write boolean NOT NULL DEFAULT false,
-	can_delete boolean NOT NULL DEFAULT false,
-	revoked_at timestamptz
-);
-INSERT INTO note_permissions (owner_namespace, slug_pattern, grantee_actor_id, can_read) VALUES
-	('owner', 'notes/a', 7, true),
-	('owner', 'my_notes/', 7, true),
-	('owner', 'Public/', 7, true);`)
+	pool := testutil.ScratchDB(t, testutil.RealSchema(t)...)
+	// granted_by and grantee_actor_id reference actors.
+	if _, err := pool.Exec(context.Background(), `
+INSERT INTO actors (id, name) VALUES (1, 'owner'), (7, 'grantee'), (8, 'other');
+INSERT INTO note_permissions (owner_namespace, slug_pattern, grantee_actor_id, can_read, granted_by) VALUES
+	('owner', 'notes/a', 7, true, 1),
+	('owner', 'my_notes/', 7, true, 1),
+	('owner', 'Public/', 7, true, 1);`); err != nil {
+		t.Fatal(err)
+	}
 	shares := &NoteShares{DB: pool}
 
 	cases := []struct {

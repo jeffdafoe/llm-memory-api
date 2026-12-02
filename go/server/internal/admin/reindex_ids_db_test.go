@@ -20,7 +20,7 @@ import (
 // while the run embeds it), not even at its old key. Those ids, and an id
 // that never was a note, are reported in skipped_ids.
 func TestReindexOfNamedNotesDB(t *testing.T) {
-	pool := testutil.ScratchDB(t, reindexSchema(t))
+	pool := testutil.ScratchDB(t, reindexSchema(t)...)
 	ctx := context.Background()
 	ids := map[string]int{}
 	for _, n := range []struct{ slug, content string }{

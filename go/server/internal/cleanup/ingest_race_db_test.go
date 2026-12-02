@@ -57,7 +57,7 @@ func (t beforeChunkDeleteTx) Exec(ctx context.Context, sql string, args ...any) 
 }
 
 func TestRawIngestDuringTheDecayRetireIsRefused(t *testing.T) {
-	pool := testutil.ScratchDB(t, rescueSchema)
+	pool := testutil.ScratchDB(t, rescueSchema(t)...)
 	exec(t, pool, retireSeed+`
         INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('ns', 1, 8);`)
 	mem := &memory.Service{DB: pool, Config: memoryStore(), Embedder: noEmbeddings{}}

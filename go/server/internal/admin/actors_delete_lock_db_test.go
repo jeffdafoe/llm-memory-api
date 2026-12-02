@@ -250,7 +250,7 @@ func seed(t *testing.T, pool *pgxpool.Pool, sqls ...string) {
 // for the delete: Postgres reported "deadlock detected" and rolled one of
 // them back. Now the delete waits for the lock until the re-index commits.
 func TestActorDeleteWaitsForAReindexDB(t *testing.T) {
-	pool := testutil.ScratchDB(t, reindexSchema(t))
+	pool := testutil.ScratchDB(t, reindexSchema(t)...)
 	seed(t, pool,
 		`INSERT INTO actors (id, name) VALUES (2, 'admin'), (5, 'victim')`,
 		`INSERT INTO admin_permissions (actor_id, resource, action) VALUES (2, '*', '*')`,
@@ -302,7 +302,7 @@ func TestActorDeleteWaitsForAReindexDB(t *testing.T) {
 // lock taken after the actors row, the save would wait for the row and the
 // delete for the save: a deadlock.
 func TestActorDeleteWaitsForASaveDB(t *testing.T) {
-	pool := testutil.ScratchDB(t, reindexSchema(t))
+	pool := testutil.ScratchDB(t, reindexSchema(t)...)
 	seed(t, pool,
 		`INSERT INTO actors (id, name) VALUES (2, 'admin'), (5, 'victim')`,
 		`INSERT INTO admin_permissions (actor_id, resource, action) VALUES (2, '*', '*')`,
@@ -355,7 +355,7 @@ func TestActorDeleteWaitsForASaveDB(t *testing.T) {
 // second locks both namespaces before any actors row and deletes the new
 // agent with the rest.
 func TestActorDeleteRetriesForANewVirtualAgentDB(t *testing.T) {
-	pool := testutil.ScratchDB(t, reindexSchema(t))
+	pool := testutil.ScratchDB(t, reindexSchema(t)...)
 	seed(t, pool,
 		`INSERT INTO actors (id, name) VALUES (2, 'admin'), (5, 'victim')`,
 		`INSERT INTO admin_permissions (actor_id, resource, action) VALUES (2, '*', '*')`,

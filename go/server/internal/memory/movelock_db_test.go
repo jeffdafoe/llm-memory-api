@@ -90,7 +90,7 @@ func TestLockNamespacesSharedTakesEachKeyOnceInKeyOrder(t *testing.T) {
 // the write was meant for the deleted account. A name no actor held at the
 // read is not checked, and neither is the same actor still holding it.
 func TestCheckNamespaceOwnersDB(t *testing.T) {
-	pool := testutil.ScratchDB(t, `CREATE TABLE actors (id int PRIMARY KEY, name text UNIQUE NOT NULL)`)
+	pool := testutil.ScratchDB(t, testutil.RealSchema(t)...)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `INSERT INTO actors (id, name) VALUES (1, 'kept'), (2, 'gone'), (3, 'taken')`); err != nil {
 		t.Fatal(err)

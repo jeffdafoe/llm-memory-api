@@ -19,7 +19,7 @@ import (
 // testutil.ScratchDB says when they run.
 
 func TestTombstoneLeavesTheNewOwnersChunks(t *testing.T) {
-	pool := testutil.ScratchDB(t, retireSchema)
+	pool := testutil.ScratchDB(t, retireSchema(t)...)
 	ctx := context.Background()
 
 	// a/x: a conversation soft-deleted 40 days ago (past the 31-day purge

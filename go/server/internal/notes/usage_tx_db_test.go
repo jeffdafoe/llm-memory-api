@@ -62,7 +62,7 @@ func noLateUsage(t *testing.T, gate *usageGate) {
 // The save's charge commits with the note, so the delete's credit comes
 // after it and takes the counters back to 0.
 func TestSaveThenDeleteCountsInOrder(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	s, gate := newUsageTxService(t, pool)
 
@@ -81,7 +81,7 @@ func TestSaveThenDeleteCountsInOrder(t *testing.T) {
 // A deleted note restored and then deleted again, in a namespace whose
 // counters are at 0.
 func TestRestoreThenDeleteCountsInOrder(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content, deleted_at) VALUES ('ns', 'context/a', 'hello', now());
@@ -105,7 +105,7 @@ func TestRestoreThenDeleteCountsInOrder(t *testing.T) {
 // A new note saved and then made shorter by an edit. The edit's negative
 // delta comes after the save's charge, so the bytes end at the new size.
 func TestSaveThenShrinkingEditCountsInOrder(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	s, gate := newUsageTxService(t, pool)
 
@@ -126,7 +126,7 @@ func TestSaveThenShrinkingEditCountsInOrder(t *testing.T) {
 // move reads the size under its row lock and moves it all; the save's +4
 // is already in, so the source ends at 0 and the target holds the note.
 func TestSaveThenMoveCountsInOrder(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content) VALUES ('src', 'context/a', 'hello');
@@ -158,7 +158,7 @@ func TestSaveThenMoveCountsInOrder(t *testing.T) {
 // negative one: the INSERT branch of the upsert clamps too. Directly, and
 // through a delete of a note whose namespace has no row.
 func TestCreditWithNoUsageRowGivesZero(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, usageSQL, "direct", -1, -7); err != nil {
 		t.Fatal(err)
@@ -178,7 +178,7 @@ func TestCreditWithNoUsageRowGivesZero(t *testing.T) {
 // one. The upsert casts its parameters to the column types; without the
 // casts, GREATEST(0, $3) types $3 as integer and the write fails.
 func TestUsageDeltaPastInt32(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, "INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('big', 1, 5000000000)"); err != nil {
 		t.Fatal(err)
@@ -198,7 +198,7 @@ func TestUsageDeltaPastInt32(t *testing.T) {
 // back whole: the note is still live, its chunk is still there, and the
 // counters did not change.
 func TestDeleteRollsBackWhenItsUsageWriteFails(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'notes/a', 'hello');
@@ -271,7 +271,7 @@ func (t commitHoldTx) Commit(ctx context.Context) error {
 // notes. The namespace has no usage row: the second save's insert waits on
 // the first's, then takes the update branch.
 func TestConcurrentSavesInOneNamespaceQueueOnTheUsageRow(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 
 	var firstPID, secondPID int

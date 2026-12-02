@@ -41,7 +41,7 @@ func wantLiveUsage(t *testing.T, pool *pgxpool.Pool, namespace string, want [2]i
 // A decayed note of multibyte text ("😀 old", 8 bytes, 5 characters) is
 // credited by its bytes.
 func TestDecayRetireCreditsBytes(t *testing.T) {
-	pool := testutil.ScratchDB(t, retireSchema)
+	pool := testutil.ScratchDB(t, retireSchema(t)...)
 	exec(t, pool, `
         INSERT INTO documents (namespace, slug, content, created_at, updated_at)
         VALUES ('ns', 'notes/old', '😀 old', now() - interval '10 years', now() - interval '10 years');
@@ -56,7 +56,7 @@ func TestDecayRetireCreditsBytes(t *testing.T) {
 
 // Conversation retention credits each retired session's bytes.
 func TestRetentionCreditsBytes(t *testing.T) {
-	pool := testutil.ScratchDB(t, retireSchema)
+	pool := testutil.ScratchDB(t, retireSchema(t)...)
 	exec(t, pool, `
         INSERT INTO documents (namespace, slug, content, kind, created_at) VALUES
             ('ns', 'conversations/a', 'ça va 😀', 'conversation', now() - interval '10 years'),

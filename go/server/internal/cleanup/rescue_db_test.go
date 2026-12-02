@@ -21,26 +21,16 @@ import (
 // request that made the note young again keeps it live, with its chunks and
 // its usage. testutil.ScratchDB says when they run.
 
-// rescueSchema is retireSchema plus what the notes service's read, edit and
-// restore and the memory service's keyword search also use: actors (a
-// note's created_by), agent_configuration (the storage quota), and the tsv
-// column the keyword search matches, filled by a trigger as in production.
-// The <=> operator is a stand-in for pgvector's; the search here never gets
-// a query vector, so it does not run.
-const rescueSchema = retireSchema + `
-CREATE TABLE actors (id serial PRIMARY KEY, name text NOT NULL);
-CREATE TABLE agent_configuration (actor_id integer PRIMARY KEY, storage_quota bigint);
-ALTER TABLE memory_chunks ADD COLUMN tsv tsvector;
-CREATE FUNCTION memory_chunks_tsv_trigger() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-	NEW.tsv := to_tsvector('english', NEW.chunk_text);
-	RETURN NEW;
-END $$;
-CREATE TRIGGER trg_memory_chunks_tsv BEFORE INSERT OR UPDATE OF chunk_text ON memory_chunks
-	FOR EACH ROW EXECUTE FUNCTION memory_chunks_tsv_trigger();
+// rescueSchema is retireSchema with a stand-in for pgvector's <=>
+// operator, which the memory service's search names. The search here never
+// gets a query vector, so the operator does not run.
+func rescueSchema(t *testing.T) []string {
+	t.Helper()
+	return append(retireSchema(t), `
 CREATE FUNCTION fake_cosine_distance(text, text) RETURNS double precision
 	LANGUAGE sql IMMUTABLE STRICT AS 'SELECT 0.5::double precision';
-CREATE OPERATOR <=> (LEFTARG = text, RIGHTARG = text, FUNCTION = fake_cosine_distance);`
+CREATE OPERATOR <=> (LEFTARG = text, RIGHTARG = text, FUNCTION = fake_cosine_distance);`)
+}
 
 // noEmbeddings fails every embeddings request, as a provider outage does:
 // search falls back to its keyword search, and a re-index writes its chunks
@@ -241,7 +231,7 @@ func TestDecayRescuesANoteTouchedSinceTheCandidateQuery(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, rescueSchema)
+			pool := testutil.ScratchDB(t, rescueSchema(t)...)
 			exec(t, pool, retireSeed+`
                 INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('ns', 1, 8);`)
 			var id int
@@ -303,7 +293,7 @@ func TestDecayRescuesANoteTouchedSinceTheCandidateQuery(t *testing.T) {
 // candidate query's, so the note is only older. Its chunks are deleted and
 // its size credited back.
 func TestDecayRetiresAnUntouchedCandidate(t *testing.T) {
-	pool := testutil.ScratchDB(t, rescueSchema)
+	pool := testutil.ScratchDB(t, rescueSchema(t)...)
 	exec(t, pool, retireSeed+`
         INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('ns', 1, 8);`)
 	rec := &recorder{}
@@ -336,7 +326,7 @@ func TestDecayRetiresAnUntouchedCandidate(t *testing.T) {
 // at the delete and a restore does not re-index, so the retire deletes none;
 // the restore's usage is credited back.
 func TestDecayRetiresANoteRestoredSinceTheCandidateQuery(t *testing.T) {
-	pool := testutil.ScratchDB(t, rescueSchema)
+	pool := testutil.ScratchDB(t, rescueSchema(t)...)
 	exec(t, pool, retireSeed+`
         INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('ns', 1, 8);`)
 	m := &memory.Service{DB: pool, Config: memoryStore(), Embedder: noEmbeddings{}}
@@ -394,7 +384,7 @@ func enrichSQL(cognitiveType string) string {
 // not rescue the note: semantic is not excluded from the note rule, so the
 // note still meets it and is retired.
 func TestDecayRetiresANoteEnrichedToATypeThatStillDecays(t *testing.T) {
-	pool := testutil.ScratchDB(t, rescueSchema)
+	pool := testutil.ScratchDB(t, rescueSchema(t)...)
 	exec(t, pool, retireSeed+`
         INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('ns', 1, 8);`)
 	rec := &recorder{}
@@ -450,7 +440,7 @@ func TestDecayRetireWaitsForARequestHoldingTheRow(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, rescueSchema)
+			pool := testutil.ScratchDB(t, rescueSchema(t)...)
 			exec(t, pool, retireSeed+`
                 INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('ns', 1, 8);`)
 			// Bounds every statement, so a retire that never gets the lock

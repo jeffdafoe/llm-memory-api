@@ -20,19 +20,6 @@ import (
 // live note per (namespace, LOWER(slug)). These run on a real Postgres,
 // because the rule is the unique index and the SQL that must agree with it.
 
-// slugCaseSchema adds what Save's quota check and move_folder's sync
-// mappings read to the deleted-copies schema.
-const slugCaseSchema = deletedCopiesSchema + `
-CREATE TABLE agent_configuration (actor_id integer, storage_quota bigint);
-CREATE TABLE note_synchronization (
-	id serial PRIMARY KEY,
-	actor_id integer NOT NULL,
-	namespace text NOT NULL,
-	slug text NOT NULL,
-	local_path text,
-	UNIQUE (actor_id, namespace, slug)
-);`
-
 func liveSlugs(t *testing.T, pool *pgxpool.Pool, namespace string) []string {
 	t.Helper()
 	rows, err := pool.Query(context.Background(),
@@ -136,7 +123,7 @@ func wantStatus(t *testing.T, err error, status int) {
 // exact-case index it made a second live note, and a read or delete then
 // matched both.
 func TestSaveAtACaseVariantIsADuplicate(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	s := newDeletedCopiesService(pool)
 	ctx := context.Background()
 	if _, err := s.Save(ctx, SaveInput{Namespace: "ns", Slug: "notes/a", Title: "A", Content: "first"}); err != nil {
@@ -157,7 +144,7 @@ func TestSaveAtACaseVariantIsADuplicate(t *testing.T) {
 // IngestDocument re-reads the slug from the row by document id. The share
 // search and memory cleanup match chunk files to slugs, so they rely on it.
 func TestUpsertAndEditInAnotherCaseIndexUnderTheStoredSlug(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	s := newDeletedCopiesService(pool)
 	ctx := context.Background()
 	if _, err := s.Save(ctx, SaveInput{Namespace: "ns", Slug: "notes/a", Title: "A", Content: "first"}); err != nil {
@@ -187,7 +174,7 @@ func TestUpsertAndEditInAnotherCaseIndexUnderTheStoredSlug(t *testing.T) {
 // Restoring a deleted note while a live note holds the slug in another case
 // is a 409, not a second live note (and not a 500).
 func TestRestoreUnderALiveCaseVariantIsAConflict(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	s := newDeletedCopiesService(pool)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
@@ -206,7 +193,7 @@ func TestRestoreUnderALiveCaseVariantIsAConflict(t *testing.T) {
 // A move that only changes the case of the slug is allowed: the note is not
 // a conflict with itself. Its chunks follow.
 func TestMoveCanChangeOnlyTheCase(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	s := newDeletedCopiesService(pool)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
@@ -237,7 +224,7 @@ func TestMoveCanChangeOnlyTheCase(t *testing.T) {
 // a second live note (and is now a unique violation).
 func TestMovePrefixSeesACaseVariantConflict(t *testing.T) {
 	setup := func(t *testing.T) (*Service, *pgxpool.Pool) {
-		pool := testutil.ScratchDB(t, slugCaseSchema)
+		pool := testutil.ScratchDB(t, notesSchema(t)...)
 		if _, err := pool.Exec(context.Background(), `
             INSERT INTO documents (namespace, slug, title, content) VALUES ('ns', 'a/x', 'source x', 'x'), ('ns', 'a/y', 'source y', 'y'), ('ns', 'B/x', 'target x', 'bx');
             INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'a/x', 'x'), ('ns', 'a/y', 'y'), ('ns', 'B/x', 'bx');
@@ -296,13 +283,14 @@ func TestMovePrefixSeesACaseVariantConflict(t *testing.T) {
 // under it; a destination nested under the source in another case is still
 // refused.
 func TestMovePrefixCanChangeOnlyTheCase(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	s := newDeletedCopiesService(pool)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'notes/x', 'x'), ('ns', 'notes/y', 'y');
         INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'notes/x', 'x');
-        INSERT INTO note_synchronization (actor_id, namespace, slug) VALUES (1, 'ns', 'notes/x');
+        INSERT INTO actors (id, name) VALUES (1, 'syncer-1');
+        INSERT INTO note_synchronization (actor_id, namespace, slug, local_path) VALUES (1, 'ns', 'notes/x', 'notes/x.md');
     `); err != nil {
 		t.Fatal(err)
 	}
@@ -336,16 +324,17 @@ func TestMovePrefixCanChangeOnlyTheCase(t *testing.T) {
 // stays, so they cannot collide on the exact-case key. Chunks with no note
 // (raw ingests) move by the prefix.
 func TestMovePrefixChunksAndSyncMappingsFollowTheNote(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	s := newDeletedCopiesService(pool)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'a/x', 'x'), ('ns', 'a/y', 'y'), ('ns', 'B/x', 'bx');
         INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'a/x', 'x'), ('ns', 'A/Y', 'y'), ('ns', 'a/raw', 'raw');
-        INSERT INTO note_synchronization (actor_id, namespace, slug) VALUES
-            (1, 'ns', 'A/x'), (1, 'ns', 'a/y'), (1, 'ns', 'A/Y'),
-            (2, 'ns', 'A/Y'), (2, 'ns', 'a/y'),
-            (3, 'ns', 'A/Y');
+        INSERT INTO actors (id, name) VALUES (1, 'syncer-1'), (2, 'syncer-2'), (3, 'syncer-3');
+        INSERT INTO note_synchronization (actor_id, namespace, slug, local_path) VALUES
+            (1, 'ns', 'A/x', 'A/x.md'), (1, 'ns', 'a/y', 'a/y.md'), (1, 'ns', 'A/Y', 'A/Y.md'),
+            (2, 'ns', 'A/Y', 'A/Y.md'), (2, 'ns', 'a/y', 'a/y.md'),
+            (3, 'ns', 'A/Y', 'A/Y.md');
     `); err != nil {
 		t.Fatal(err)
 	}
@@ -378,7 +367,7 @@ func TestMovePrefixChunksAndSyncMappingsFollowTheNote(t *testing.T) {
 // overwrite list must follow Postgres, which picks the notes; with Go's rule
 // the guard refused this move and the overwrite missed its destination.
 func TestMovePrefixFollowsTheDatabaseCollation(t *testing.T) {
-	pool := testutil.ScratchDBICU(t, "tr-TR", slugCaseSchema)
+	pool := testutil.ScratchDBICU(t, "tr-TR", notesSchema(t)...)
 	s := newDeletedCopiesService(pool)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
@@ -437,7 +426,7 @@ func chunkTextsByFile(t *testing.T, pool *pgxpool.Pool, namespace string) map[st
 // chunk sits. Decided after the move, the raw chunk passed for the note's
 // and stayed at "a/x"; it belongs at "x".
 func TestMovePrefixDecidesRawChunksBeforeTheNotesMove(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	s := newDeletedCopiesService(pool)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
@@ -470,12 +459,13 @@ func TestMovePrefixDecidesRawChunksBeforeTheNotesMove(t *testing.T) {
 // moves there after the rename: "b/x" and its chunks must stay. A plan made
 // before the wait deleted them.
 func TestMovePrefixUsesTheSlugAfterAConcurrentRename(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'a/x', 'body'), ('ns', 'b/x', 'target');
         INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'a/x', 'body'), ('ns', 'b/x', 'target');
-        INSERT INTO note_synchronization (actor_id, namespace, slug) VALUES (1, 'ns', 'a/y');
+        INSERT INTO actors (id, name) VALUES (1, 'syncer-1');
+        INSERT INTO note_synchronization (actor_id, namespace, slug, local_path) VALUES (1, 'ns', 'a/y', 'a/y.md');
     `); err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +522,7 @@ func TestMovePrefixUsesTheSlugAfterAConcurrentRename(t *testing.T) {
 // length, the rest of "İ/x" was "", so the note moved to "b/". The note,
 // the conflict check and the raw chunk must all cut after the stored copy.
 func TestMovePrefixCutsAfterTheStoredCopyOfThePrefix(t *testing.T) {
-	pool := testutil.ScratchDBICU(t, "en-US", slugCaseSchema)
+	pool := testutil.ScratchDBICU(t, "en-US", notesSchema(t)...)
 	s := newDeletedCopiesService(pool)
 	ctx := context.Background()
 	// Byte escapes, because a combining dot is hard to see in source: U+0130
@@ -587,7 +577,7 @@ func TestMovePrefixOverwriteChain(t *testing.T) {
 		{"one named", []string{"a/x"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, slugCaseSchema)
+			pool := testutil.ScratchDB(t, notesSchema(t)...)
 			s := newDeletedCopiesService(pool)
 			ctx := context.Background()
 			if _, err := pool.Exec(ctx, `
@@ -619,7 +609,7 @@ func TestMovePrefixOverwriteChain(t *testing.T) {
 // The move must not delete the new note, which the caller did not see: the
 // source stays where it is.
 func TestMovePrefixKeepsANoteThatReplacedANamedOverwrite(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'a/x', 'source'), ('ns', 'b/x', 'old target');
@@ -670,12 +660,13 @@ func TestMovePrefixKeepsANoteThatReplacedANamedOverwrite(t *testing.T) {
 // the move fail on the unique index. The move then leaves everything as it
 // was, the overwrite it had already applied included.
 func TestMovePrefixRollsBackWhenADestinationAppears(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'a/x', 'x'), ('ns', 'a/y', 'y'), ('ns', 'b/x', 'target');
         INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'a/x', 'x'), ('ns', 'a/y', 'y'), ('ns', 'b/x', 'target');
-        INSERT INTO note_synchronization (actor_id, namespace, slug) VALUES (1, 'ns', 'a/y');
+        INSERT INTO actors (id, name) VALUES (1, 'syncer-1');
+        INSERT INTO note_synchronization (actor_id, namespace, slug, local_path) VALUES (1, 'ns', 'a/y', 'a/y.md');
     `); err != nil {
 		t.Fatal(err)
 	}
@@ -719,7 +710,7 @@ func TestMovePrefixRollsBackWhenADestinationAppears(t *testing.T) {
 // lowers to "ος", with a final sigma. Neither the note nor the raw chunk
 // under it has a copy of the prefix to cut, so both stay where they are.
 func TestMovePrefixLeavesASlugWithNoCopyOfThePrefix(t *testing.T) {
-	pool := testutil.ScratchDBICU(t, "en-US", slugCaseSchema)
+	pool := testutil.ScratchDBICU(t, "en-US", notesSchema(t)...)
 	s := newDeletedCopiesService(pool)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `

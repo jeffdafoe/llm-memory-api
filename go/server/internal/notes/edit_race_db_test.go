@@ -151,7 +151,7 @@ func statusOf(err error) int {
 // a different amount, so the bytes show that each delta is counted once,
 // and that the retry's delta is from the content it replaced.
 func TestConcurrentEditsBothLand(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	seedEditNote(t, pool, "alpha beta")
 	second, _ := newEditRaceService(pool)
@@ -198,7 +198,7 @@ func TestEditWaitsForAWriteThatHoldsItsRow(t *testing.T) {
 		{name: "rollback", commit: false, wantContent: "A beta", wantUpdates: 1, wantUsage: [2]int64{1, 6}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, slugCaseSchema)
+			pool := testutil.ScratchDB(t, notesSchema(t)...)
 			ctx := testContext(t)
 			seedEditNote(t, pool, "alpha beta")
 			// The other write changes the content (and, on commit, the bytes
@@ -314,7 +314,7 @@ func waitBlockedOn(pool *pgxpool.Pool, waiter, holder int) error {
 // Two edits of one note started at the same time, many rounds. Each can
 // lose the race to the other only once, so both always land.
 func TestParallelEditsBothLand(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	seedEditNote(t, pool, "")
 	s, _ := newEditRaceService(pool)
@@ -353,7 +353,7 @@ func TestParallelEditsBothLand(t *testing.T) {
 // search text is not in the note, and writes nothing: the second one's
 // content stays.
 func TestEditWhoseTextWasRemovedAnswersNotFound(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	seedEditNote(t, pool, "alpha beta")
 	second, _ := newEditRaceService(pool)
@@ -438,7 +438,7 @@ func TestEditDoesNotWriteWhenItsNoteIsGone(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, slugCaseSchema)
+			pool := testutil.ScratchDB(t, notesSchema(t)...)
 			ctx := testContext(t)
 			seedEditNote(t, pool, "alpha beta")
 			other, _ := newEditRaceService(pool)
@@ -498,7 +498,7 @@ func TestEditDoesNotWriteWhenItsNoteIsGone(t *testing.T) {
 // keeps the search text in it. After maxEditAttempts updates that match
 // no row the edit answers 409 and has written nothing.
 func TestEditGivesConflictWhenTheNoteKeepsChanging(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	seedEditNote(t, pool, "alpha beta")
 	var hookErr error

@@ -13,7 +13,7 @@ import (
 )
 
 // These run move_folder against a note save or a raw ingest on a real
-// Postgres, with the slug-case schema of slug_case_db_test.go. The move
+// Postgres, with notesSchema (deleted_copies_db_test.go). The move
 // pauses at its chunk update, after all its checks, and the write starts in
 // that pause. The write must wait for the move (it takes the folder-move
 // lock, shared), so it lands after the move as if it had started after it.
@@ -123,7 +123,7 @@ func TestMovePrefixHoldsASaveOrIngestUntilItCommits(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, slugCaseSchema)
+			pool := testutil.ScratchDB(t, notesSchema(t)...)
 			if _, err := pool.Exec(context.Background(), c.seed); err != nil {
 				t.Fatal(err)
 			}
@@ -196,7 +196,7 @@ func TestMovePrefixHoldsARestoreAndANoteMove(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, slugCaseSchema)
+			pool := testutil.ScratchDB(t, notesSchema(t)...)
 			if _, err := pool.Exec(context.Background(),
 				`INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'a/x', 'raw');`+c.seed); err != nil {
 				t.Fatal(err)
@@ -239,7 +239,7 @@ func TestMovePrefixHoldsARestoreAndANoteMove(t *testing.T) {
 // Released after the move, the ingest writes the note's chunks where the
 // note now is.
 func TestMovePrefixRunsWhileAnIngestWaitsForTheFolderLock(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	// Bounded, so a regression that leaves a session waiting ends the
 	// test's workers instead of hanging the run.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -305,7 +305,7 @@ func TestSaveUpsertDoesNotWriteANoteMovedAwayFromItsSlug(t *testing.T) {
 		{name: "moved and deleted", deleteInOther: true, wantOther: []string{}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, slugCaseSchema)
+			pool := testutil.ScratchDB(t, notesSchema(t)...)
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			if _, err := pool.Exec(ctx, `INSERT INTO documents (namespace, slug, title, content) VALUES ('ns', 'a/x', 'Old', 'old')`); err != nil {
@@ -363,7 +363,7 @@ func TestSaveUpsertDoesNotWriteANoteMovedAwayFromItsSlug(t *testing.T) {
 // the row lock, starts again, and indexes the note where it now is. The
 // ingest pauses before its first lock, and the note moves in that pause.
 func TestIngestDocumentFollowsANoteMovedToAnotherNamespace(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := context.Background()
 	var id int
 	if err := pool.QueryRow(ctx, `INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'a/n', 'new text') RETURNING id`).Scan(&id); err != nil {

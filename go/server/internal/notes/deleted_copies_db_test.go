@@ -15,41 +15,14 @@ import (
 // an UPDATE touches, which a mock that matches SQL text cannot show.
 // testutil.ScratchDB says when they run.
 
-// deletedCopiesSchema has the columns Read, Edit and Move use, the
-// tables their background work writes, and production's one-live-note-per-
-// slug index, which a save at a slug being deleted waits on.
-const deletedCopiesSchema = `
-CREATE TABLE actors (id serial PRIMARY KEY, name text NOT NULL);
-CREATE TABLE documents (
-	id serial PRIMARY KEY,
-	namespace text NOT NULL,
-	slug text NOT NULL,
-	title text,
-	content text NOT NULL,
-	created_at timestamptz DEFAULT now(),
-	updated_at timestamptz DEFAULT now(),
-	deleted_at timestamptz,
-	created_by_actor_id integer,
-	kind text NOT NULL DEFAULT 'note',
-	last_accessed timestamptz,
-	metadata jsonb,
-	extension text
-);
-CREATE UNIQUE INDEX documents_namespace_lower_slug_active_key ON documents (namespace, LOWER(slug)) WHERE deleted_at IS NULL;
-CREATE TABLE namespace_usage (
-	namespace text PRIMARY KEY,
-	note_count integer NOT NULL DEFAULT 0,
-	total_bytes bigint NOT NULL DEFAULT 0,
-	updated_at timestamptz
-);
-CREATE TABLE memory_chunks (
-	id serial PRIMARY KEY,
-	namespace text NOT NULL,
-	source_file text NOT NULL,
-	heading text,
-	chunk_text text NOT NULL,
-	embedding text
-);`
+// notesSchema is the production schema (testutil.RealSchema) with the
+// embedding stored as text (testutil.TextEmbeddings): the background
+// re-index that Save, Edit and Move start writes chunks, and the test
+// Postgres need not have pgvector.
+func notesSchema(t *testing.T) []string {
+	t.Helper()
+	return testutil.TextEmbeddings(t, testutil.RealSchema(t))
+}
 
 type zeroEmbedder struct{}
 
@@ -106,7 +79,7 @@ func readRow(t *testing.T, pool *pgxpool.Pool, id int) deletedRow {
 // every soft-deleted copy of the slug too, so a restore gave back today's
 // note instead of the old version.
 func TestEditLeavesDeletedCopiesAlone(t *testing.T) {
-	pool := testutil.ScratchDB(t, deletedCopiesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	deleted := seedNoteWithDeletedCopies(t, pool)
 	s := newDeletedCopiesService(pool)
 
@@ -140,7 +113,7 @@ func TestEditLeavesDeletedCopiesAlone(t *testing.T) {
 // A move renames only the live note; its soft-deleted copies stay at the old
 // slug, as move_folder leaves them.
 func TestMoveLeavesDeletedCopiesAlone(t *testing.T) {
-	pool := testutil.ScratchDB(t, deletedCopiesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	deleted := seedNoteWithDeletedCopies(t, pool)
 	s := newDeletedCopiesService(pool)
 

@@ -13,36 +13,6 @@ import (
 // check is which rows the SQL picks and that the invite_codes foreign key
 // holds, which a mock cannot show. testutil.ScratchDB says when they run.
 
-// retentionSchema is the four tables the purges touch, cut to the columns
-// they read, with production's foreign key from invites to requests (NO
-// ACTION, so deleting a request an invite still points at fails).
-const retentionSchema = `
-CREATE TABLE access_requests (
-    id serial PRIMARY KEY,
-    email text NOT NULL,
-    status text NOT NULL DEFAULT 'pending',
-    created_at timestamptz DEFAULT now(),
-    reviewed_at timestamptz
-);
-CREATE TABLE invite_codes (
-    id serial PRIMARY KEY,
-    code text NOT NULL,
-    access_request_id integer REFERENCES access_requests(id),
-    used_by text,
-    used_at timestamptz,
-    expires_at timestamptz
-);
-CREATE TABLE error_log (
-    id serial PRIMARY KEY,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    error_message text NOT NULL
-);
-CREATE TABLE system_errors (
-    id serial PRIMARY KEY,
-    error_code text NOT NULL,
-    reported_at timestamptz DEFAULT now()
-);`
-
 func retentionKeys(access, pending, errors string) map[string]string {
 	return map[string]string{
 		"access_request_retention_days":         access,
@@ -57,8 +27,8 @@ func retentionKeys(access, pending, errors string) map[string]string {
 func request(t *testing.T, pool *pgxpool.Pool, email, status, createdAgo, reviewedAgo string) int {
 	t.Helper()
 	var id int
-	sql := `INSERT INTO access_requests (email, status, created_at, reviewed_at)
-            VALUES ($1, $2, now() - $3::interval,
+	sql := `INSERT INTO access_requests (email, usage_description, status, created_at, reviewed_at)
+            VALUES ($1, 'testing', $2, now() - $3::interval,
                     CASE WHEN $4 = '' THEN NULL ELSE now() - $4::interval END)
             RETURNING id`
 	if err := pool.QueryRow(context.Background(), sql, email, status, createdAgo, reviewedAgo).Scan(&id); err != nil {
@@ -115,7 +85,7 @@ func sameSet(got []string, want ...string) bool {
 }
 
 func TestPurgeAccessRequestsRules(t *testing.T) {
-	pool := testutil.ScratchDB(t, retentionSchema)
+	pool := testutil.ScratchDB(t, testutil.RealSchema(t)...)
 	ctx := context.Background()
 
 	// Open signup: approved at once, invite valid 7 days, never used.
@@ -183,7 +153,7 @@ func TestPurgeAccessRequestsRules(t *testing.T) {
 }
 
 func TestPurgeAccessRequestsKeysOff(t *testing.T) {
-	pool := testutil.ScratchDB(t, retentionSchema)
+	pool := testutil.ScratchDB(t, testutil.RealSchema(t)...)
 	ctx := context.Background()
 	stale := request(t, pool, "stale@x", "approved", "45 days", "45 days")
 	invite(t, pool, "stale-code", stale, "", "38 days")
@@ -206,17 +176,17 @@ func TestPurgeAccessRequestsKeysOff(t *testing.T) {
 }
 
 func TestPurgeErrorLogs(t *testing.T) {
-	pool := testutil.ScratchDB(t, retentionSchema)
+	pool := testutil.ScratchDB(t, testutil.RealSchema(t)...)
 	ctx := context.Background()
 	// One more old error_log row than a batch, so the batch loop runs twice.
 	seed := []string{
-		`INSERT INTO error_log (created_at, error_message)
-         SELECT now() - interval '91 days', 'old' FROM generate_series(1, 5001)`,
-		`INSERT INTO error_log (created_at, error_message) VALUES (now() - interval '10 days', 'new')`,
-		`INSERT INTO system_errors (error_code, reported_at) VALUES
-             ('old', now() - interval '120 days'),
-             ('new', now() - interval '1 day'),
-             ('undated', NULL)`,
+		`INSERT INTO error_log (created_at, subsystem, action, error_message)
+         SELECT now() - interval '91 days', 'test', 'test', 'old' FROM generate_series(1, 5001)`,
+		`INSERT INTO error_log (created_at, subsystem, action, error_message) VALUES (now() - interval '10 days', 'test', 'test', 'new')`,
+		`INSERT INTO system_errors (source, error_code, reported_at) VALUES
+             ('test', 'old', now() - interval '120 days'),
+             ('test', 'new', now() - interval '1 day'),
+             ('test', 'undated', NULL)`,
 	}
 	for _, s := range seed {
 		if _, err := pool.Exec(ctx, s); err != nil {
@@ -240,7 +210,7 @@ func TestPurgeErrorLogs(t *testing.T) {
 	}
 
 	// Off: an eligible row is there and stays.
-	if _, err := pool.Exec(ctx, `INSERT INTO error_log (created_at, error_message) VALUES (now() - interval '200 days', 'old again')`); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO error_log (created_at, subsystem, action, error_message) VALUES (now() - interval '200 days', 'test', 'test', 'old again')`); err != nil {
 		t.Fatal(err)
 	}
 	j.Config = storeOf(retentionKeys("0", "0", "0"))

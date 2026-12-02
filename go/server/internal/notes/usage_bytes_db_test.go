@@ -27,10 +27,6 @@ import (
 // testutil.ScratchDB says when they run. The notes are under context/,
 // which the ingest does not index.
 
-// usageBytesSchema is the slug-case schema: it has the storage quota table
-// that chargeUsage reads.
-const usageBytesSchema = slugCaseSchema
-
 // quotaConfig is usageTxConfig with a default storage quota of quota bytes.
 func quotaConfig(quota string) *config.Store {
 	cfg := usageTxConfig()
@@ -140,7 +136,7 @@ func (r stepRow) Scan(dest ...any) error {
 // code units and 1 character. Save, Edit and Delete all count bytes, so the
 // counters follow the stored size and end at 0.
 func TestNonBMPNoteCountsItsBytesAndEndsAtZero(t *testing.T) {
-	pool := testutil.ScratchDB(t, usageBytesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	s, gate := newUsageTxService(t, pool)
 
@@ -172,7 +168,7 @@ func TestNonBMPNoteCountsItsBytesAndEndsAtZero(t *testing.T) {
 // replaces the edited note, so its delta is from the edited size, which it
 // reads under the row lock, not the size the lookup saw.
 func TestUpsertCountsFromTheSizeItReplaces(t *testing.T) {
-	pool := testutil.ScratchDB(t, usageBytesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'context/a', 'hello');
@@ -203,7 +199,7 @@ func TestUpsertCountsFromTheSizeItReplaces(t *testing.T) {
 // its write. The restore must not bring back the empty tombstone: it is a
 // 410, and the note and the counters stay as the purge left them.
 func TestRestoreRefusesANotePurgedAfterItsRead(t *testing.T) {
-	pool := testutil.ScratchDB(t, usageBytesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content, kind, deleted_at) VALUES ('ns', 'context/a', 'hello', 'conversation', now());
@@ -245,7 +241,7 @@ func TestRestoreRefusesANotePurgedAfterItsRead(t *testing.T) {
 // waits for the row, sees the first one's total and gets a 413, and
 // nothing of it lands.
 func TestTwoGrowingSavesOnlyTheOneThatFitsLands(t *testing.T) {
-	pool := testutil.ScratchDB(t, usageBytesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	reached := make(chan struct{})
 	release := make(chan struct{})
@@ -315,7 +311,7 @@ func TestTwoGrowingSavesOnlyTheOneThatFitsLands(t *testing.T) {
 // quota already, and stays over it: an upsert that shrinks a note, and one
 // of the same size. A write that grows is refused.
 func TestShrinkingWriteIsAllowedOverQuota(t *testing.T) {
-	pool := testutil.ScratchDB(t, usageBytesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'context/a', 'hello world');
@@ -344,7 +340,7 @@ func TestShrinkingWriteIsAllowedOverQuota(t *testing.T) {
 // namespace order, so its credit is already written in the transaction when
 // the target's charge is refused; the rollback takes it back.
 func TestMoveRefusedAtItsTargetChangesNothing(t *testing.T) {
-	pool := testutil.ScratchDB(t, usageBytesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, `
         INSERT INTO actors (name) VALUES ('z-dst');
@@ -392,7 +388,7 @@ func TestMoveRefusedAtItsTargetChangesNothing(t *testing.T) {
 
 // A Move of multibyte text to another namespace moves its bytes.
 func TestMoveMovesBytes(t *testing.T) {
-	pool := testutil.ScratchDB(t, usageBytesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content) VALUES ('src', 'notes/a', '😀é'), ('src', 'notes/b', 'b');
@@ -410,7 +406,7 @@ func TestMoveMovesBytes(t *testing.T) {
 // An Edit that grows a multibyte note past the quota, and a Restore that
 // does not fit, are 413 and leave the notes and the counters as they were.
 func TestGrowingEditAndRestoreAreRefusedOverQuota(t *testing.T) {
-	pool := testutil.ScratchDB(t, usageBytesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'context/a', '😀');
@@ -440,7 +436,7 @@ func TestGrowingEditAndRestoreAreRefusedOverQuota(t *testing.T) {
 // A folder move that overwrites notes takes them out of the counters, by
 // their stored bytes.
 func TestMovePrefixOverwriteCreditsTheOverwrittenNotes(t *testing.T) {
-	pool := testutil.ScratchDB(t, usageBytesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content) VALUES
@@ -461,18 +457,13 @@ func TestMovePrefixOverwriteCreditsTheOverwrittenNotes(t *testing.T) {
 
 // RecountUsage sets drifted counters to the live notes, creates a missing
 // row, takes a namespace with no live note to 0, and a second run changes
-// nothing. It runs on the fixture schema and on the production schema
-// (migrations/schema.sql): there namespace is character varying(64), not
-// text, and Postgres deduces a parameter's type from it. A statement whose
-// parameter gets two different types fails with 42P08 only there
-// (LLM-1084: the first production recount failed on every namespace).
+// nothing. On the production schema namespace is character varying(64),
+// and Postgres deduces a parameter's type from it. A statement whose
+// parameter gets two different types fails with 42P08 there (LLM-1084: the
+// first production recount failed on every namespace), though a fixture
+// that says text passes it.
 func TestRecountRepairsDriftedCounters(t *testing.T) {
-	t.Run("fixture", func(t *testing.T) {
-		recountRepairsDriftedCounters(t, testutil.ScratchDB(t, usageBytesSchema))
-	})
-	t.Run("production", func(t *testing.T) {
-		recountRepairsDriftedCounters(t, testutil.ScratchDB(t, testutil.RealSchema(t)))
-	})
+	recountRepairsDriftedCounters(t, testutil.ScratchDB(t, notesSchema(t)...))
 }
 
 func recountRepairsDriftedCounters(t *testing.T, pool *pgxpool.Pool) {
@@ -526,7 +517,7 @@ func recountRepairsDriftedCounters(t *testing.T, pool *pgxpool.Pool) {
 // The second save is released only once the recount has ended, or once the
 // recount's own backend is seen waiting on the second save's backend.
 func TestRecountSkipsANamespaceWhoseRowItCouldNotLock(t *testing.T) {
-	pool := testutil.ScratchDB(t, usageBytesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	workCtx, cancelWork := context.WithTimeout(ctx, 10*time.Second)
 	// A row for m, so the recount lists m. The first step removes it again
@@ -669,7 +660,7 @@ func releaseWhenDoneOrBlocked(pool *pgxpool.Pool, waiter, holder int, done <-cha
 // backends): its note is not in the recount's count, and its charge lands
 // after the recount, on the right total.
 func TestRecountWithASaveWaitingBehindIt(t *testing.T) {
-	pool := testutil.ScratchDB(t, usageBytesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	workCtx, cancelWork := context.WithTimeout(ctx, 10*time.Second)
 	if _, err := pool.Exec(ctx, `
@@ -814,7 +805,7 @@ func (p *pidDB) Begin(ctx context.Context) (pgx.Tx, error) {
 // uncommitted. The recount waits for that save (checked by both backends),
 // and its count, a new statement after the wait, includes the saved note.
 func TestRecountWaitsForASaveAndCountsIt(t *testing.T) {
-	pool := testutil.ScratchDB(t, usageBytesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content) VALUES ('r', 'context/a', 'abc');

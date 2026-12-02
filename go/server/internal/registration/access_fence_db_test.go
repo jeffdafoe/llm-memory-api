@@ -27,23 +27,6 @@ import (
 // transaction of its own: the namespace's folder-move lock exclusive, the
 // actor's row deleted, and its name cleared from the invites.
 
-const fenceSchema = `
-CREATE TABLE actors (id integer PRIMARY KEY, name text UNIQUE NOT NULL);
-CREATE TABLE access_requests (
-	id serial PRIMARY KEY,
-	email text NOT NULL,
-	usage_description text NOT NULL,
-	status text NOT NULL DEFAULT 'pending',
-	reviewed_at timestamptz
-);
-CREATE TABLE invite_codes (
-	id serial PRIMARY KEY,
-	code text NOT NULL,
-	created_by text,
-	access_request_id integer REFERENCES access_requests (id),
-	expires_at timestamptz
-)`
-
 const fenceDeadline = 20 * time.Second
 
 // openRegistrationHandler is the routes with open registration on, over
@@ -99,7 +82,7 @@ func rollbackBounded(tx pgx.Tx) {
 // access request, no invite) and answers 409. Before the fix it wrote at
 // once, and its invite kept the deleted name after the delete's commit.
 func TestAutoApprovedInviteRacesTheSystemActorDeleteDB(t *testing.T) {
-	pool := testutil.ScratchDB(t, fenceSchema)
+	pool := testutil.ScratchDB(t, testutil.RealSchema(t)...)
 	ctx, cancel := context.WithTimeout(context.Background(), fenceDeadline)
 	defer cancel()
 	if _, err := pool.Exec(ctx, `INSERT INTO actors (id, name) VALUES (1, 'system')`); err != nil {
@@ -197,7 +180,7 @@ func TestAutoApprovedInviteRacesTheSystemActorDeleteDB(t *testing.T) {
 // before.
 func TestAutoApprovedInviteWithoutADeleteDB(t *testing.T) {
 	for _, withActor := range []bool{true, false} {
-		pool := testutil.ScratchDB(t, fenceSchema)
+		pool := testutil.ScratchDB(t, testutil.RealSchema(t)...)
 		if withActor {
 			if _, err := pool.Exec(context.Background(), `INSERT INTO actors (id, name) VALUES (1, 'system')`); err != nil {
 				t.Fatal(err)
