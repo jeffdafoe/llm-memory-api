@@ -341,9 +341,15 @@ func TestIngestDuringOutageIsFoundAndReembedded(t *testing.T) {
 	embedder := &switchEmbedder{e: failingEmbedder{outage}}
 	s, pool, log := fallbackService(t, embedder)
 	ctx := context.Background()
-	exec(t, pool, "INSERT INTO documents (namespace, slug, content) VALUES ('agent-a', 'notes/heron', 'x')")
+	// The note's own re-index (IngestDocument): a live note owns its key, so
+	// a raw Ingest there is refused (LLM-1080).
+	content := "# Herons\n\nThe heron fished the pond.\n\n# Frogs\n\nThe frogs hid from the heron."
+	var id int
+	if err := pool.QueryRow(ctx, "INSERT INTO documents (namespace, slug, content) VALUES ('agent-a', 'notes/heron', $1) RETURNING id", content).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
 
-	res, err := s.Ingest(ctx, "agent-a", "notes/heron", "# Herons\n\nThe heron fished the pond.\n\n# Frogs\n\nThe frogs hid from the heron.")
+	res, err := s.IngestDocument(ctx, id, "agent-a", "notes/heron", content)
 	if err != nil {
 		t.Fatal(err)
 	}
