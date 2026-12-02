@@ -3,9 +3,7 @@ package admin
 import (
 	"context"
 	"net/http/httptest"
-	"os"
 	"regexp"
-	"strings"
 	"testing"
 	"time"
 
@@ -27,29 +25,11 @@ import (
 // backstop only sees what the fixture put in; a table this test does not
 // seed is not covered. testutil.ScratchDB says when it runs.
 
-// fullSchema is migrations/schema.sql made loadable on any Postgres 17: the
-// psql-only \restrict lines go, the search_path reset goes (it would stick
-// to the pooled connection and break unqualified queries), and pgvector is
-// replaced by a plain array, since no test here reads an embedding.
+// fullSchema is migrations/schema.sql made loadable on any Postgres 17
+// (testutil.RealSchema).
 func fullSchema(t *testing.T) string {
 	t.Helper()
-	raw, err := os.ReadFile("../../../../migrations/schema.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var keep []string
-	for _, line := range strings.Split(string(raw), "\n") {
-		switch {
-		case strings.HasPrefix(line, `\`),
-			strings.Contains(line, "set_config('search_path'"),
-			strings.Contains(line, "EXTENSION IF NOT EXISTS vector"),
-			strings.Contains(line, "COMMENT ON EXTENSION vector"),
-			strings.Contains(line, "USING ivfflat"):
-			continue
-		}
-		keep = append(keep, line)
-	}
-	return regexp.MustCompile(`public\.vector\(\d+\)`).ReplaceAllString(strings.Join(keep, "\n"), "real[]")
+	return testutil.RealSchema(t)
 }
 
 // dbRoutes is newRoutes on a real pool, for the handlers a test runs end to

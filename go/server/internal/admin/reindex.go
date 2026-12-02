@@ -2,6 +2,8 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
+	"math"
 	"net/http"
 	"sync"
 	"time"
@@ -38,6 +40,12 @@ type reindexResult struct {
 	DocsIndexed   int            `json:"docs_indexed"`
 	ChunksCreated int            `json:"chunks_created"`
 	Errors        []reindexError `json:"errors"`
+	// SkippedIDs is every note the run wrote nothing for because it was not
+	// live, or no longer held the content the run read: deleted, retired or
+	// edited since (an edit queues its own re-index). With ids it also
+	// holds each id that named no live note when the run read its list.
+	// omitempty keeps the answer as it was when nothing was skipped.
+	SkippedIDs []int `json:"skipped_ids,omitempty"`
 }
 
 type reindexFailure struct {
@@ -50,6 +58,7 @@ type reindexProgress struct {
 	total         int
 	chunksCreated int
 	errors        []reindexError
+	skippedIDs    []int
 	result        any // nil, reindexResult or reindexFailure
 }
 
@@ -72,14 +81,45 @@ type reindexStatus struct {
 // folder is indexed, such as a sim NPC's context/people/ impressions
 // (LLM-1033), where re-embedding every note would be wasted provider calls.
 // The match is case-sensitive, as the folder rules are.
+//
+// An optional ids (a non-empty array of documents ids) limits the run to
+// those notes and deletes nothing first: each live one is indexed again at
+// its current key, through IngestDocument like every note. It is the
+// operator's re-index of named notes (LLM-1080). A raw ingest
+// (POST /memory/ingest) is refused with 409 when a live note is at its key
+// at the time it looks (memory.refuseANotesKey has what that promises),
+// because a live note owns its key. A re-index by id follows each note to
+// its current key (a note moved since the operator listed it is indexed at
+// its new key, or not at all when the new path is not indexed) and never
+// writes at a key the note left; a note deleted, retired or edited since
+// gets nothing written. Such a note, and an id with no live note, is
+// reported in skipped_ids. A named note whose path is not indexed
+// (context/, except a sim NPC's impressions) gets 0 chunks created, its
+// existing chunks left alone, and is counted in docs_indexed as in a full
+// run; IngestDocument returns for such a path before it checks the row, so
+// that count does not say the note was still live. ids and slug_prefix
+// cannot be combined.
 func (rt *ContentRoutes) notesReindex(w http.ResponseWriter, r *http.Request) error {
 	prefix := ""
-	if f, ok := httpapi.BodyFields(r); ok && f.Raw("slug_prefix") != nil {
-		s, isString := f.String("slug_prefix")
-		if !isString || s == "" {
-			return httpapi.BadRequest(w, "slug_prefix must be a non-empty string")
+	var ids []int
+	if f, ok := httpapi.BodyFields(r); ok {
+		if f.Raw("slug_prefix") != nil {
+			s, isString := f.String("slug_prefix")
+			if !isString || s == "" {
+				return httpapi.BadRequest(w, "slug_prefix must be a non-empty string")
+			}
+			prefix = s
 		}
-		prefix = s
+		if f.Raw("ids") != nil {
+			parsed, ok := reindexIDs(f)
+			if !ok {
+				return httpapi.BadRequest(w, "ids must be a non-empty array of note ids (positive integers)")
+			}
+			ids = parsed
+		}
+	}
+	if prefix != "" && ids != nil {
+		return httpapi.BadRequest(w, "ids and slug_prefix cannot be combined")
 	}
 
 	rt.reindex.mu.Lock()
@@ -98,7 +138,7 @@ func (rt *ContentRoutes) notesReindex(w http.ResponseWriter, r *http.Request) er
 	// behind it. Node's run had no bound; each step waits on the embeddings
 	// API.
 	if !db.BackgroundUnbounded(func(ctx context.Context) {
-		rt.runReindex(ctx, progress, userID, prefix)
+		rt.runReindex(ctx, progress, userID, prefix, ids)
 	}) {
 		// Shutting down: nothing will run, so nothing is running.
 		rt.reindex.mu.Lock()
@@ -109,7 +149,27 @@ func (rt *ContentRoutes) notesReindex(w http.ResponseWriter, r *http.Request) er
 	return httpapi.WriteJSON(w, http.StatusOK, map[string]bool{"started": true})
 }
 
-func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, userID int, prefix string) {
+// reindexIDs reads the ids field: a non-empty JSON array whose every
+// element is a whole number from 1 to the largest documents id (int4).
+func reindexIDs(f httpapi.Fields) ([]int, bool) {
+	elems, isArray := f.Array("ids")
+	if !isArray || len(elems) == 0 {
+		return nil, false
+	}
+	ids := make([]int, 0, len(elems))
+	for _, raw := range elems {
+		// Unmarshal into an int64 refuses a string, a fraction (1.5) and an
+		// exponent form, so only a plain whole number gets through.
+		var id int64
+		if err := json.Unmarshal(raw, &id); err != nil || id < 1 || id > math.MaxInt32 {
+			return nil, false
+		}
+		ids = append(ids, int(id))
+	}
+	return ids, true
+}
+
+func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, userID int, prefix string, ids []int) {
 	fail := func(err error) {
 		rt.Log.Errorf("Admin notes reindex error: %s", err)
 		rt.reindex.mu.Lock()
@@ -129,12 +189,26 @@ func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, use
             WHERE deleted_at IS NULL AND slug LIKE $1 ESCAPE '\'
             ORDER BY namespace, slug`
 	}
-	tag, err := rt.DB.Exec(ctx, deleteSQL, args...)
-	if err != nil {
-		fail(err)
-		return
+	if ids != nil {
+		// No delete first: each note's IngestDocument replaces the chunks at
+		// its own key in the transaction that writes them, so a note keeps
+		// its old chunks until its new ones land, and nothing else is
+		// touched.
+		args = []any{ids}
+		deleteSQL = ""
+		selectSQL = `SELECT id, namespace, slug, content, title, metadata FROM documents
+            WHERE deleted_at IS NULL AND id = ANY($1::int[])
+            ORDER BY namespace, slug`
 	}
-	chunksDeleted := tag.RowsAffected()
+	var chunksDeleted int64
+	if deleteSQL != "" {
+		tag, err := rt.DB.Exec(ctx, deleteSQL, args...)
+		if err != nil {
+			fail(err)
+			return
+		}
+		chunksDeleted = tag.RowsAffected()
+	}
 
 	type doc struct {
 		id                       int
@@ -162,8 +236,25 @@ func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, use
 		fail(err)
 		return
 	}
+	// With ids, each id the list read found no live note for is skipped
+	// (deleted, retired, or never a note). A map[int]bool is Go's set; an id
+	// given twice is reported once.
+	var missing []int
+	if ids != nil {
+		found := map[int]bool{}
+		for _, d := range docs {
+			found[d.id] = true
+		}
+		for _, id := range ids {
+			if !found[id] {
+				found[id] = true
+				missing = append(missing, id)
+			}
+		}
+	}
 	rt.reindex.mu.Lock()
 	p.total = len(docs)
+	p.skippedIDs = append(p.skippedIDs, missing...)
 	rt.reindex.mu.Unlock()
 
 	// config.get threw on a missing key, outside the per-note try: the
@@ -174,6 +265,9 @@ func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, use
 		return
 	}
 	enrich := enabled == "true"
+	// skipped counts the notes of docs that IngestDocument skipped, so
+	// docs_indexed counts only notes the run indexed.
+	skipped := 0
 	for _, d := range docs {
 		// IngestDocument, not Ingest: the list above is a snapshot, and a
 		// note can be deleted, edited or moved while the run embeds it. The
@@ -183,11 +277,14 @@ func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, use
 		rt.reindex.mu.Lock()
 		if err != nil {
 			p.errors = append(p.errors, reindexError{Namespace: d.namespace, Slug: d.slug, Error: err.Error()})
+		} else if res.Skipped {
+			skipped++
+			p.skippedIDs = append(p.skippedIDs, d.id)
 		} else {
 			p.chunksCreated += res.ChunksCreated
 		}
 		rt.reindex.mu.Unlock()
-		if err == nil && enrich && rt.Notes.Enricher != nil {
+		if err == nil && !res.Skipped && enrich && rt.Notes.Enricher != nil {
 			metadata, perr := notes.EnrichMetadata(d.metadata)
 			if perr != nil {
 				// JSON.parse threw inside the per-note try: the note counts
@@ -221,9 +318,10 @@ func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, use
 	rt.reindex.mu.Lock()
 	result := reindexResult{
 		ChunksDeleted: chunksDeleted,
-		DocsIndexed:   p.current - len(p.errors),
+		DocsIndexed:   p.current - len(p.errors) - skipped,
 		ChunksCreated: p.chunksCreated,
 		Errors:        p.errors,
+		SkippedIDs:    p.skippedIDs,
 	}
 	p.running = false
 	p.result = result
@@ -231,6 +329,8 @@ func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, use
 	rt.LogAdmin("notes_reindex", logger.Fields{
 		{Key: "user_id", Value: userID},
 		{Key: "slug_prefix", Value: prefix},
+		{Key: "ids", Value: len(ids)},
+		{Key: "skipped", Value: len(result.SkippedIDs)},
 		{Key: "chunks_deleted", Value: result.ChunksDeleted},
 		{Key: "docs_indexed", Value: result.DocsIndexed},
 		{Key: "chunks_created", Value: result.ChunksCreated},

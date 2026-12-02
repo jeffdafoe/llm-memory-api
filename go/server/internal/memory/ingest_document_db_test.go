@@ -12,15 +12,8 @@ import (
 )
 
 // documentsAndChunksSchema is the documents columns IngestDocument checks,
-// plus memory_chunks.
-const documentsAndChunksSchema = chunksSchema + `;
-CREATE TABLE documents (
-	id serial PRIMARY KEY,
-	namespace text NOT NULL,
-	slug text NOT NULL,
-	content text NOT NULL,
-	deleted_at timestamptz
-)`
+// plus memory_chunks; chunksSchema has both.
+const documentsAndChunksSchema = chunksSchema
 
 // duringEmbed runs its hook inside the embedding call, then answers like
 // fixedEmbedder. The embedding call is the slow step between a background
