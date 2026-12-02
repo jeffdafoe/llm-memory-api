@@ -22,7 +22,11 @@ type authCode struct {
 	codeChallengeMethod string
 	// agent is set only for a public client: the agent who logged in. The
 	// token endpoint issues that agent's token and asks for no secret.
-	agent     string
+	agent string
+	// actorID is the account that logged in, with agent. The token is
+	// issued for that account only: if it was deleted before the code is
+	// spent, a new account with the same name gets nothing (LLM-1113).
+	actorID   int
 	expiresAt time.Time
 }
 

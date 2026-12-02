@@ -11,7 +11,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/pashagolub/pgxmock/v6"
 
-	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
@@ -49,8 +48,9 @@ func TestHashMatchesNode(t *testing.T) {
 	if TokenLookupHash(vectorToken) != vectorSHA {
 		t.Fatalf("TokenLookupHash = %s", TokenLookupHash(vectorToken))
 	}
-	if HMACToken("test-secret", "work") != "work:"+vectorHMAC {
-		t.Fatalf("HMACToken = %s", HMACToken("test-secret", "work"))
+	// A NULL oauth_salt ("") gives the token every pre-LLM-1113 actor holds.
+	if HMACToken("test-secret", "work", "") != "work:"+vectorHMAC {
+		t.Fatalf("HMACToken = %s", HMACToken("test-secret", "work", ""))
 	}
 }
 
@@ -326,7 +326,6 @@ func newMCPAuth(t *testing.T, mock pgxmock.PgxPoolIface, configRows map[string]s
 	return &MCPAuth{
 		DB:      mock,
 		Config:  store,
-		Actors:  actors.NewCache(mock),
 		APIKeys: &APIKeys{DB: mock},
 		Events:  ev,
 		BaseURL: "https://memory.example.org",
@@ -359,6 +358,13 @@ func mcpRequest(header string) *http.Request {
 	return r
 }
 
+// expectHolder expects the token check's actor read (actors.OAuthHolderByName)
+// and answers it with one actor.
+func expectHolder(mock pgxmock.PgxPoolIface, name string, id int, salt string) {
+	mock.ExpectQuery("FROM actors WHERE name").WithArgs(name).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "salt"}).AddRow(id, name, salt))
+}
+
 const challenge = `Bearer resource_metadata="https://memory.example.org/.well-known/oauth-protected-resource"`
 
 func TestMCPAuthMissingToken(t *testing.T) {
@@ -384,15 +390,14 @@ func TestMCPAuthChallengeFromHost(t *testing.T) {
 func TestMCPAuthValidHMAC(t *testing.T) {
 	mock := testutil.NewMock(t)
 	m, ev := newMCPAuth(t, mock, standardConfig)
-	mock.ExpectQuery("SELECT id, name FROM actors WHERE name").WithArgs("work").
-		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(4, "work"))
+	expectHolder(mock, "work", 4, "")
 	mock.ExpectQuery("FROM agent_permissions").WithArgs(4).
 		WillReturnRows(pgxmock.NewRows([]string{"name"}).AddRow("notes").AddRow("mail"))
 	since := "2026-10-01T00:00:00Z"
 	mock.ExpectQuery("UPDATE actors").WithArgs(4, &since).
 		WillReturnRows(pgxmock.NewRows([]string{"was_active"}).AddRow(true))
 
-	rec, st, reached := serveMCP(m, mcpRequest("Bearer "+HMACToken("test-secret", "work")))
+	rec, st, reached := serveMCP(m, mcpRequest("Bearer "+HMACToken("test-secret", "work", "")))
 	if !reached || rec.Code != 204 {
 		t.Fatalf("reached=%v code=%d body=%s", reached, rec.Code, rec.Body.String())
 	}
@@ -418,13 +423,12 @@ func TestMCPAuthValidHMAC(t *testing.T) {
 func TestMCPAuthQueryToken(t *testing.T) {
 	mock := testutil.NewMock(t)
 	m, _ := newMCPAuth(t, mock, standardConfig)
-	mock.ExpectQuery("SELECT id, name FROM actors WHERE name").WithArgs("work").
-		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(4, "work"))
+	expectHolder(mock, "work", 4, "")
 	mock.ExpectQuery("FROM agent_permissions").WithArgs(4).WillReturnRows(pgxmock.NewRows([]string{"name"}))
 	mock.ExpectQuery("UPDATE actors").WithArgs(4, pgxmock.AnyArg()).
 		WillReturnRows(pgxmock.NewRows([]string{"was_active"}).AddRow(false))
 
-	r := httptest.NewRequest("POST", "/mcp?token="+HMACToken("test-secret", "work"), nil)
+	r := httptest.NewRequest("POST", "/mcp?token="+HMACToken("test-secret", "work", ""), nil)
 	_, st, reached := serveMCP(m, r)
 	if !reached || st.MCPAgent != "work" {
 		t.Fatalf("reached=%v state=%+v", reached, st)
@@ -435,7 +439,8 @@ func TestMCPAuthQueryToken(t *testing.T) {
 func TestMCPAuthForgedHMAC(t *testing.T) {
 	mock := testutil.NewMock(t)
 	m, _ := newMCPAuth(t, mock, standardConfig)
-	forged := HMACToken("wrong-secret", "work")
+	forged := HMACToken("wrong-secret", "work", "")
+	expectHolder(mock, "work", 4, "")
 	rec, _, reached := serveMCP(m, mcpRequest("Bearer "+forged))
 	want := `{"error":"invalid_token","error_description":"Invalid token or API key"}`
 	if reached || rec.Code != 401 || rec.Body.String() != want || rec.Header().Get("WWW-Authenticate") != challenge {
@@ -449,9 +454,9 @@ func TestMCPAuthForgedHMAC(t *testing.T) {
 func TestMCPAuthHMACForUnknownAgent(t *testing.T) {
 	mock := testutil.NewMock(t)
 	m, _ := newMCPAuth(t, mock, standardConfig)
-	mock.ExpectQuery("SELECT id, name FROM actors WHERE name").WithArgs("ghost").
-		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}))
-	rec, _, reached := serveMCP(m, mcpRequest("Bearer "+HMACToken("test-secret", "ghost")))
+	mock.ExpectQuery("FROM actors WHERE name").WithArgs("ghost").
+		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "salt"}))
+	rec, _, reached := serveMCP(m, mcpRequest("Bearer "+HMACToken("test-secret", "ghost", "")))
 	want := `{"error":"invalid_token","error_description":"Agent not found in actors"}`
 	if reached || rec.Code != 401 || rec.Body.String() != want || rec.Header().Get("WWW-Authenticate") != "" {
 		t.Fatalf("got %d %s %q", rec.Code, rec.Body.String(), rec.Header().Get("WWW-Authenticate"))

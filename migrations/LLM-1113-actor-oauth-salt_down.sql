@@ -1,0 +1,5 @@
+BEGIN;
+
+ALTER TABLE actors DROP COLUMN oauth_salt;
+
+COMMIT;

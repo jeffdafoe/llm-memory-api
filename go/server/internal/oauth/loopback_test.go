@@ -181,9 +181,10 @@ func TestDCRLoopbackLoginAndExchange(t *testing.T) {
 	if loc.Scheme+"://"+loc.Host+loc.Path != requested || loc.Query().Get("state") != `st<"&>` {
 		t.Fatal(loc)
 	}
+	hs.expectHolder(7, "alice", "")
 	tok := hs.exchange(url.Values{"code": {code}, "code_verifier": {verifier}, "client_id": {id}, "redirect_uri": {requested}})
 	body := decode(t, tok)
-	if _, has := body["expires_in"]; tok.Code != 200 || body["access_token"] != expectedToken("alice") || has {
+	if _, has := body["expires_in"]; tok.Code != 200 || body["access_token"] != expectedToken("alice", "") || has {
 		t.Fatalf("%d %s", tok.Code, tok.Body.String())
 	}
 
@@ -225,15 +226,17 @@ func TestClaudeCodeCIMDLoopback(t *testing.T) {
 	if loc.Scheme+"://"+loc.Host+loc.Path != claudeCodeCallback {
 		t.Fatal(loc)
 	}
+	hs.expectHolder(8, "bob", "")
 	tok := hs.exchange(url.Values{"code": {code}, "code_verifier": {verifier}, "client_id": {claudeCodeCIMDClientID}, "redirect_uri": {claudeCodeCallback}})
 	body := decode(t, tok)
-	if _, has := body["expires_in"]; tok.Code != 200 || body["access_token"] != expectedToken("bob") || has {
+	if _, has := body["expires_in"]; tok.Code != 200 || body["access_token"] != expectedToken("bob", "") || has {
 		t.Fatalf("%d %s", tok.Code, tok.Body.String())
 	}
 
 	// The same client_id on the claude.ai callback still gets the lifetime.
 	verifier, challenge = pkce()
 	code, _ = codeFrom(t, hs.login(authorizeParams(claudeCodeCIMDClientID, challenge, nil), "bob", password, ""))
+	hs.expectHolder(8, "bob", "")
 	tok = hs.exchange(url.Values{"code": {code}, "code_verifier": {verifier}, "client_id": {claudeCodeCIMDClientID}, "redirect_uri": {claudeCallback}})
 	if tok.Code != 200 || decode(t, tok)["expires_in"] != float64(tokenTTLSeconds) {
 		t.Fatalf("%d %s", tok.Code, tok.Body.String())

@@ -13,7 +13,9 @@
 //     clients use loopback redirect URIs (loopback.go).
 //
 // The tokens are deterministic HMACs ("agent:hmac_hex", auth.HMACToken) that
-// never expire server-side.
+// never expire server-side. Each is computed with the account's own
+// oauth_salt (actors.OAuthHolder), so it is valid only while that account
+// holds the name.
 package oauth
 
 import (
@@ -544,7 +546,8 @@ func (rt *Routes) authorizePost(w http.ResponseWriter, r *http.Request) {
 	method, _ := body.String("code_challenge_method")
 	// 303: the browser follows a POST's redirect with a GET.
 	rt.mintAndRedirect(w, r, http.StatusSeeOther, authCode{
-		clientID: clientID, redirectURI: redirectURI, codeChallenge: challenge, codeChallengeMethod: method, agent: login.Name,
+		clientID: clientID, redirectURI: redirectURI, codeChallenge: challenge, codeChallengeMethod: method,
+		agent: login.Name, actorID: login.ID,
 	}, body["state"])
 }
 
@@ -555,36 +558,53 @@ type tokenResponse struct {
 	ExpiresIn   int    `json:"expires_in,omitempty"`
 }
 
-// issueToken is the deterministic bearer token for an agent.
-func (rt *Routes) issueToken(agent string) (tokenResponse, error) {
+// errAgentGone: the account the client proved it is was deleted before the
+// token was issued (LLM-1113). Its name may already belong to a new
+// account, which must not get a token through the old account's login.
+var errAgentGone = errors.New("the account was deleted")
+
+// issueToken is the deterministic bearer token for the account the client
+// proved it is: actorID, as the API key or the password login resolved it.
+// The salt is read by that id, so a token is never computed for whoever
+// holds the name now if that is a different account. An account deleted
+// just after this read still gets its own token, computed with its own
+// salt; /mcp refuses that token for any later holder of the name.
+func (rt *Routes) issueToken(ctx context.Context, actorID int, agent string) (tokenResponse, error) {
 	secret, err := rt.Config.Get("mcp_oauth_bearer_secret")
 	if err != nil {
 		return tokenResponse{}, err
 	}
-	return tokenResponse{auth.HMACToken(secret, agent), "Bearer", tokenTTLSeconds}, nil
+	holder, found, err := actors.OAuthHolderByID(ctx, rt.DB, actorID)
+	if err != nil {
+		return tokenResponse{}, err
+	}
+	if !found || holder.Name != agent {
+		return tokenResponse{}, errAgentGone
+	}
+	return tokenResponse{auth.HMACToken(secret, agent, holder.Salt), "Bearer", tokenTTLSeconds}, nil
 }
 
 // validateClient checks a client_id + client_secret pair: the agent's
-// unrevoked API keys, by the indexed lookup. Returns the agent name, or ""
-// on a mismatch. A client_id that is not a string never names an actor here.
-func (rt *Routes) validateClient(ctx context.Context, clientID, secret any) (string, error) {
+// unrevoked API keys, by the indexed lookup. Returns the actor, or false on
+// a mismatch. A client_id that is not a string never names an actor here.
+func (rt *Routes) validateClient(ctx context.Context, clientID, secret any) (actors.Actor, bool, error) {
 	name, ok := clientID.(string)
 	if !ok {
-		return "", nil
+		return actors.Actor{}, false, nil
 	}
 	actor, found, err := rt.Actors.ResolveByName(ctx, name)
 	if err != nil || !found {
-		return "", err
+		return actors.Actor{}, false, err
 	}
 	token, ok := secret.(string)
 	if !ok {
-		return "", nil
+		return actors.Actor{}, false, nil
 	}
 	match, err := rt.APIKeys.Find(ctx, token, actor.ID)
 	if err != nil || match == nil {
-		return "", err
+		return actors.Actor{}, false, err
 	}
-	return name, nil
+	return actor, true, nil
 }
 
 // token is the token endpoint for both grant types.
@@ -623,16 +643,20 @@ func (rt *Routes) clientCredentials(w http.ResponseWriter, r *http.Request, body
 		rt.Log.LogError("oauth", "client-credentials", logger.ErrorOpts{Agent: agentText(body["client_id"]), Message: err.Error(), Detail: fmt.Sprintf("%+v", err), StatusCode: 500})
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "Token generation failed")
 	}
-	agent, err := rt.validateClient(r.Context(), body["client_id"], body["client_secret"])
+	actor, ok, err := rt.validateClient(r.Context(), body["client_id"], body["client_secret"])
 	if err != nil {
 		fail(err)
 		return
 	}
-	if agent == "" {
+	if !ok {
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "Invalid client_id or client_secret")
 		return
 	}
-	tok, err := rt.issueToken(agent)
+	tok, err := rt.issueToken(r.Context(), actor.ID, actor.Name)
+	if errors.Is(err, errAgentGone) {
+		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "Invalid client_id or client_secret")
+		return
+	}
 	if err != nil {
 		fail(err)
 		return
@@ -686,7 +710,11 @@ func (rt *Routes) authorizationCode(w http.ResponseWriter, r *http.Request, body
 	// that flow. The token is for the agent bound into the code, never one
 	// the client names.
 	if data.agent != "" {
-		tok, err := rt.issueToken(data.agent)
+		tok, err := rt.issueToken(r.Context(), data.actorID, data.agent)
+		if errors.Is(err, errAgentGone) {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "Invalid or expired authorization code")
+			return
+		}
 		if err != nil {
 			rt.Log.LogError("oauth", "authorization-code", logger.ErrorOpts{Agent: data.agent, Message: err.Error(), Detail: fmt.Sprintf("%+v", err), StatusCode: 500})
 			writeOAuthError(w, http.StatusInternalServerError, "server_error", "Token generation failed")
@@ -710,16 +738,20 @@ func (rt *Routes) authorizationCode(w http.ResponseWriter, r *http.Request, body
 		rt.Log.LogError("oauth", "authorization-code", logger.ErrorOpts{Agent: agentText(body["client_id"]), Message: err.Error(), Detail: fmt.Sprintf("%+v", err), StatusCode: 500})
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "Token generation failed")
 	}
-	agent, err := rt.validateClient(r.Context(), data.clientID, body["client_secret"])
+	actor, ok, err := rt.validateClient(r.Context(), data.clientID, body["client_secret"])
 	if err != nil {
 		fail(err)
 		return
 	}
-	if agent == "" {
+	if !ok {
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "Invalid client_secret")
 		return
 	}
-	tok, err := rt.issueToken(data.clientID)
+	tok, err := rt.issueToken(r.Context(), actor.ID, actor.Name)
+	if errors.Is(err, errAgentGone) {
+		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "Invalid client_secret")
+		return
+	}
 	if err != nil {
 		fail(err)
 		return
