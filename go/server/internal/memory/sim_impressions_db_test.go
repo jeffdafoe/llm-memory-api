@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"net/http"
 	"sort"
 	"sync"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/dockind"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
@@ -172,11 +174,13 @@ func TestSimImpressionsAreIndexedAndRecalled(t *testing.T) {
 		{"salem-vendor", "lewis-walker/context/people/josiah-thorne", true},
 	}
 	for i, n := range notes {
-		id := seedNote(t, pool, n.namespace, n.slug, impression)
 		// The notes service indexes a saved note with IngestDocument; the
-		// admin reindex uses Ingest. Both paths must apply the rule.
+		// REST ingest route writes a raw file with Ingest. Both paths must
+		// apply the rule. A raw file goes to a key with no note, since a
+		// live note owns its key (LLM-1080).
 		var err error
 		if i%2 == 0 {
+			id := seedNote(t, pool, n.namespace, n.slug, impression)
 			_, err = s.IngestDocument(ctx, id, n.namespace, n.slug, impression)
 		} else {
 			_, err = s.Ingest(ctx, n.namespace, n.slug, impression)
@@ -225,7 +229,12 @@ func TestSimImpressionNotWrittenWhenTheAgentStopsBeingSimMidIngest(t *testing.T)
 		pool := testutil.ScratchDB(t, simSearchSchema)
 		seedAgent(t, pool, "zbbs-hannah", "sim")
 		content := "# Josiah Thorne\n\nThe blacksmith."
-		id := seedNote(t, pool, "zbbs-hannah", "context/people/josiah-thorne", content)
+		// The plain Ingest writes a raw file, at a key with no note: a live
+		// note owns its key (LLM-1080).
+		id := 0
+		if guarded {
+			id = seedNote(t, pool, "zbbs-hannah", "context/people/josiah-thorne", content)
+		}
 		var once sync.Once
 		s := &Service{DB: pool, Embedder: duringEmbed{hook: func() {
 			once.Do(func() {
@@ -245,6 +254,30 @@ func TestSimImpressionNotWrittenWhenTheAgentStopsBeingSimMidIngest(t *testing.T)
 		if n := chunkCount(t, pool, "zbbs-hannah", "context/people/josiah-thorne"); n != 0 {
 			t.Errorf("guarded=%v: %d chunks written for an agent that is no longer a sim NPC", guarded, n)
 		}
+	}
+}
+
+// The same change of policy for a raw ingest at a live impression's key
+// (LLM-1080): it writes nothing, as above, and answers 409 NOTE_OWNS_KEY
+// as the write path would, and the impression's chunks stay as they were.
+func TestRawIngestAtAnImpressionWhenTheAgentStopsBeingSimMidIngest(t *testing.T) {
+	pool := testutil.ScratchDB(t, simSearchSchema)
+	seedAgent(t, pool, "zbbs-hannah", "sim")
+	seedNote(t, pool, "zbbs-hannah", "context/people/josiah-thorne", "# Josiah Thorne\n\nThe blacksmith.")
+	exec(t, pool, "INSERT INTO memory_chunks (namespace, source_file, heading, chunk_text) VALUES ('zbbs-hannah', 'context/people/josiah-thorne', 'Josiah Thorne', 'the note')")
+	var once sync.Once
+	s := &Service{DB: pool, Embedder: duringEmbed{hook: func() {
+		once.Do(func() {
+			exec(t, pool, "UPDATE agent_configuration SET dream_mode = 'companion'")
+		})
+	}}}
+
+	_, err := s.Ingest(context.Background(), "zbbs-hannah", "context/people/josiah-thorne", "# Raw\n\nraw text")
+	if status, code := apierr.StatusAndCode(err); err == nil || status != http.StatusConflict || code != "NOTE_OWNS_KEY" {
+		t.Fatalf("err = %v, want 409 NOTE_OWNS_KEY", err)
+	}
+	if n := chunkCount(t, pool, "zbbs-hannah", "context/people/josiah-thorne"); n != 1 {
+		t.Errorf("%d chunks, want the impression's 1 unchanged", n)
 	}
 }
 

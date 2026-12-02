@@ -29,6 +29,7 @@ const (
 	ingestInsertSQL  = "INSERT INTO memory_chunks (namespace, source_file, heading, chunk_text, embedding) VALUES ($1, $2, $3, $4, $5)"
 	ownersReadSQL    = "SELECT name, id FROM actors WHERE name = ANY($1::text[])"
 	ownersCheckSQL   = "SELECT id, name FROM actors WHERE id = ANY($1::int[])"
+	noteOwnsKeySQL   = "SELECT EXISTS (SELECT 1 FROM documents WHERE namespace = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NULL)"
 )
 
 // Ingest takes the per-file lock inside its transaction, before it deletes
@@ -47,6 +48,9 @@ func TestIngestLocksBeforeDelete(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(4, "agent"))
 	mock.ExpectExec(regexp.QuoteMeta(ingestLockSQL)).WithArgs(919001, "agent", "Notes/Race.md").
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))
+	// No live note owns the key (LLM-1080), looked up after the key lock.
+	mock.ExpectQuery(regexp.QuoteMeta(noteOwnsKeySQL)).WithArgs("agent", "Notes/Race.md").
+		WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec(regexp.QuoteMeta(ingestDeleteSQL)).WithArgs("agent", "Notes/Race.md").
 		WillReturnResult(pgxmock.NewResult("DELETE", 0))
 	for range 2 {

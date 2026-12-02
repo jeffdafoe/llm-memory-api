@@ -19,10 +19,11 @@ import (
 // (LLM-919) is behavior a mock cannot show. testutil.ScratchDB says when they
 // run.
 
-// chunksSchema has the memory_chunks columns Ingest writes, and the actors
-// Ingest reads for the namespace's actor. The embedding is text, not
-// pgvector's vector: the lock does not depend on the type, and plain
-// Postgres can then run the tests.
+// chunksSchema has the memory_chunks columns Ingest writes, the actors
+// Ingest reads for the namespace's actor, and the documents columns a raw
+// Ingest looks up for a live note at its key (and IngestDocument checks).
+// The embedding is text, not pgvector's vector: the lock does not depend on
+// the type, and plain Postgres can then run the tests.
 const chunksSchema = `CREATE TABLE memory_chunks (
 	id serial PRIMARY KEY,
 	namespace text NOT NULL,
@@ -31,7 +32,14 @@ const chunksSchema = `CREATE TABLE memory_chunks (
 	chunk_text text NOT NULL,
 	embedding text
 );
-CREATE TABLE actors (id integer PRIMARY KEY, name text UNIQUE NOT NULL)`
+CREATE TABLE actors (id integer PRIMARY KEY, name text UNIQUE NOT NULL);
+CREATE TABLE documents (
+	id serial PRIMARY KEY,
+	namespace text NOT NULL,
+	slug text NOT NULL,
+	content text NOT NULL,
+	deleted_at timestamptz
+)`
 
 // raceIngests is how many ingests of one file run at once.
 const raceIngests = 12
