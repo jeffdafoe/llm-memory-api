@@ -461,9 +461,21 @@ func TestMovePrefixOverwriteCreditsTheOverwrittenNotes(t *testing.T) {
 
 // RecountUsage sets drifted counters to the live notes, creates a missing
 // row, takes a namespace with no live note to 0, and a second run changes
-// nothing.
+// nothing. It runs on the fixture schema and on the production schema
+// (migrations/schema.sql): there namespace is character varying(64), not
+// text, and Postgres deduces a parameter's type from it. A statement whose
+// parameter gets two different types fails with 42P08 only there
+// (LLM-1084: the first production recount failed on every namespace).
 func TestRecountRepairsDriftedCounters(t *testing.T) {
-	pool := testutil.ScratchDB(t, usageBytesSchema)
+	t.Run("fixture", func(t *testing.T) {
+		recountRepairsDriftedCounters(t, testutil.ScratchDB(t, usageBytesSchema))
+	})
+	t.Run("production", func(t *testing.T) {
+		recountRepairsDriftedCounters(t, testutil.ScratchDB(t, testutil.RealSchema(t)))
+	})
+}
+
+func recountRepairsDriftedCounters(t *testing.T, pool *pgxpool.Pool) {
 	ctx := testContext(t)
 	if _, err := pool.Exec(ctx, `
         INSERT INTO documents (namespace, slug, content) VALUES ('drift', 'a', 'abc'), ('drift', 'b', '😀');

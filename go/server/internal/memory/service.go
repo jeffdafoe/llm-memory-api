@@ -94,6 +94,10 @@ type IngestResult struct {
 // rows keyed by a namespace name (CheckNamespaceOwners): ingestOnce reads
 // the namespace's actor before the slow embedding and checks it again
 // under the folder-move lock.
+//
+// A live note owns its key: Ingest at a key that holds a live note writes
+// nothing and returns ErrNoteOwnsKey (409), on an indexed path or not. See
+// refuseANotesKey for what the check promises.
 func (s *Service) Ingest(ctx context.Context, namespace, sourceFile, content string) (IngestResult, error) {
 	return s.IngestFor(ctx, namespace, sourceFile, content, IngestFence{})
 }
@@ -245,6 +249,11 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 		return IngestResult{}, false, err
 	}
 	if early == notIndexed {
+		// A raw ingest writes nothing here either way; it only gives the
+		// caller the same answer at a live note's key as on an indexed path.
+		if documentID == 0 {
+			return IngestResult{}, false, s.refuseANotesKeyFenced(ctx, namespace, sourceFile, fence)
+		}
 		return IngestResult{}, false, nil
 	}
 	// A plain Ingest (no documents row) reads the namespace's actor now,
@@ -252,16 +261,11 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 	// lock (CheckNamespaceOwners). A note's re-index needs no check: it
 	// re-reads the note's documents row under the lock, and the actor
 	// delete removes that row. Its owners stay nil, which checks nothing.
-	// The route's id, when it gives one, is used instead of a read here.
 	var owners NamespaceOwners
 	if documentID == 0 {
-		if fence.NamespaceActorID != 0 {
-			owners = NamespaceOwners{namespace: fence.NamespaceActorID}
-		} else {
-			owners, err = ReadNamespaceOwners(ctx, s.DB, namespace)
-			if err != nil {
-				return IngestResult{}, false, err
-			}
+		owners, err = rawIngestOwners(ctx, s.DB, namespace, fence)
+		if err != nil {
+			return IngestResult{}, false, err
 		}
 	}
 	if documentID != 0 {
@@ -390,7 +394,11 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 			return IngestResult{}, true, nil
 		}
 		// A plain Ingest has a fixed path, so only the agent can have
-		// changed the policy: it left sim, and nothing is written.
+		// changed the policy: it left sim, and nothing is written. The
+		// lookup gives the same answer at a live note's key as below.
+		if err := refuseANotesKey(ctx, tx, namespace, sourceFile); err != nil {
+			return IngestResult{}, false, err
+		}
 		return IngestResult{}, false, nil
 	}
 	// Two ingests of one file at once would both run their DELETE before
@@ -403,6 +411,11 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 		"SELECT pg_advisory_xact_lock($1, hashtext($2::text || '/' || LOWER($3::text)))",
 		ingestLockClass, namespace, sourceFile); err != nil {
 		return IngestResult{}, false, err
+	}
+	if documentID == 0 {
+		if err := refuseANotesKey(ctx, tx, namespace, sourceFile); err != nil {
+			return IngestResult{}, false, err
+		}
 	}
 	if _, err := tx.Exec(ctx,
 		"DELETE FROM memory_chunks WHERE namespace = $1 AND LOWER(source_file) = LOWER($2)",
@@ -430,6 +443,95 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 		s.embedsSettled.Store(false)
 	}
 	return IngestResult{ChunksCreated: len(chunks), SourceFile: sourceFile, Namespace: namespace, EmbeddingDeferred: deferred}, false, nil
+}
+
+// ErrNoteOwnsKey is the answer to a raw ingest (no documents row) at a key
+// that holds a live note. Note chunks and raw-file chunks share one key
+// space, (namespace, LOWER(source_file)), and every note write treats all
+// chunks at its note's key as the note's own; so a live note owns its key,
+// and a raw ingest there would replace the note's search content with text
+// nothing checks against the note. A note is re-indexed through
+// IngestDocument instead (POST /admin/notes/reindex with ids).
+var ErrNoteOwnsKey = apierr.WithCode(http.StatusConflict, "NOTE_OWNS_KEY",
+	"A note is saved at this source_file; re-index the note with POST /admin/notes/reindex and its id instead")
+
+// refuseANotesKey returns ErrNoteOwnsKey when a live note sits at the key a
+// raw ingest is about to write. It runs after the per-key lock, as a new
+// statement: under READ COMMITTED a statement sees every commit before it
+// started, so it sees a note whose save committed while the ingest waited
+// for the lock.
+//
+// The lookup takes no row lock, on purpose. IngestDocument locks the
+// note's row first and then waits for the key lock; a FOR UPDATE here,
+// after the key lock, would take the two in the other order and could
+// deadlock with it.
+//
+// The contract is: refused when a live note is at the key when this
+// statement starts. A note save does not take the key lock, so a note can
+// still claim the key after the lookup:
+//   - A note that is live before this statement starts is seen, and the
+//     ingest is refused. A retire, delete or move of the note that has not
+//     committed yet does not change that: the committed row is still live.
+//   - A note saved after this statement starts has its re-index queued.
+//     That re-index waits for this ingest's key lock and then replaces the
+//     raw chunks with the note's. Until it does (or if it fails) the raw
+//     chunks sit at the note's key, the same state as a note saved where an
+//     older raw file already was. If that note is deleted or retired before
+//     this ingest commits, the raw chunks stay as a raw file at a key no
+//     live note holds, which is what the caller asked for.
+//
+// The match is the key's: the namespace as is, the slug lowercased, which
+// the documents (namespace, LOWER(slug)) unique index serves.
+func refuseANotesKey(ctx context.Context, q rowQuerier, namespace, sourceFile string) error {
+	var owned bool
+	err := q.QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM documents WHERE namespace = $1 AND LOWER(slug) = LOWER($2) AND deleted_at IS NULL)",
+		namespace, sourceFile).Scan(&owned)
+	if err != nil {
+		return err
+	}
+	if owned {
+		return ErrNoteOwnsKey
+	}
+	return nil
+}
+
+// rawIngestOwners is the namespace's actor a raw ingest checks under the
+// folder-move lock: the route's id when it gives one, else read now.
+func rawIngestOwners(ctx context.Context, q querier, namespace string, fence IngestFence) (NamespaceOwners, error) {
+	if fence.NamespaceActorID != 0 {
+		return NamespaceOwners{namespace: fence.NamespaceActorID}, nil
+	}
+	return ReadNamespaceOwners(ctx, q, namespace)
+}
+
+// refuseANotesKeyFenced is refuseANotesKey for a raw ingest on a path that
+// is not indexed, which writes nothing. The lookup still runs behind the
+// same fence as a write (the folder-move lock, the owner check, the grant
+// re-check), so the answer says nothing about the documents of a namespace
+// that was erased or re-registered, or whose grant was dropped, since the
+// route's access check. It needs no key lock: nothing is written. The
+// transaction is read-only and is rolled back.
+func (s *Service) refuseANotesKeyFenced(ctx context.Context, namespace, sourceFile string, fence IngestFence) error {
+	owners, err := rawIngestOwners(ctx, s.DB, namespace, fence)
+	if err != nil {
+		return err
+	}
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := LockNamespacesShared(ctx, tx, namespace); err != nil {
+		return err
+	}
+	if err := CheckNamespaceOwners(ctx, tx, owners); err != nil {
+		return err
+	}
+	if err := permissions.RecheckAccess(ctx, tx, fence.Writer, namespace, permissions.Write); err != nil {
+		return err
+	}
+	return refuseANotesKey(ctx, tx, namespace, sourceFile)
 }
 
 // isConversationSource reports a conversation log, chunked by message window:
