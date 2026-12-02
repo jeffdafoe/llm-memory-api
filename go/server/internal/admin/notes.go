@@ -75,6 +75,10 @@ func (rt *ContentRoutes) notesList(w http.ResponseWriter, r *http.Request) error
 		if err != nil {
 			return err
 		}
+		fence, err := rt.startRead(r, names...)
+		if err != nil {
+			return err
+		}
 		// One query per namespace, in sequence, as Node held one connection.
 		results := make([]listResult, 0, len(names))
 		for _, ns := range names {
@@ -85,6 +89,13 @@ func (rt *ContentRoutes) notesList(w http.ResponseWriter, r *http.Request) error
 				return err
 			}
 			results = append(results, listResult{Namespace: ns, Notes: rows})
+		}
+		items := make([]permissions.ReadItem, 0, len(names))
+		for _, ns := range names {
+			items = append(items, permissions.ReadItem{Namespace: ns})
+		}
+		if err := fence.Check(r.Context(), items...); err != nil {
+			return err
 		}
 		return httpapi.WriteJSON(w, http.StatusOK, map[string][]listResult{"results": results})
 	}
@@ -105,10 +116,17 @@ func (rt *ContentRoutes) notesList(w http.ResponseWriter, r *http.Request) error
 	if err != nil {
 		return err
 	}
+	fence, err := rt.startRead(r, namespace)
+	if err != nil {
+		return err
+	}
 	res, err := rt.Notes.List(r.Context(), notes.ListInput{
 		Namespace: namespace, Limit: adminListLimit(f), Offset: f.Raw("offset"), Prefix: prefix,
 	})
 	if err != nil {
+		return err
+	}
+	if err := fence.Check(r.Context(), permissions.ReadItem{Namespace: namespace}); err != nil {
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, res)
@@ -161,8 +179,18 @@ func (rt *ContentRoutes) notesRead(w http.ResponseWriter, r *http.Request) error
 	if ok, err := rt.noteAccess(w, r, namespace, slug, permissions.Read); !ok {
 		return err
 	}
+	fence, err := rt.startRead(r, namespace)
+	if err != nil {
+		return err
+	}
+	// The access check also accepts a share of the note, so the fence does
+	// too, with the same slug.
+	item := permissions.ReadItem{Namespace: namespace, ShareSlug: &slug}
 	note, err := rt.Notes.Read(r.Context(), namespace, slug)
 	if err != nil {
+		return fence.CheckNotFound(r.Context(), err, item)
+	}
+	if err := fence.Check(r.Context(), item); err != nil {
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, map[string]notes.Note{"note": note})
@@ -382,8 +410,15 @@ func (rt *ContentRoutes) notesSearch(w http.ResponseWriter, r *http.Request) err
 		in.Readable = readable
 		in.FilterReadable = !all
 	}
+	fence, err := rt.startRead(r, memory.SearchNamespaces(in)...)
+	if err != nil {
+		return err
+	}
 	res, err := rt.Memory.Search(r.Context(), in)
 	if err != nil {
+		return err
+	}
+	if err := fence.Check(r.Context(), memory.SearchReadItems(in, res)...); err != nil {
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, res)
@@ -392,6 +427,18 @@ func (rt *ContentRoutes) notesSearch(w http.ResponseWriter, r *http.Request) err
 // notesNamespaces is POST /admin/notes/namespaces: live note counts and
 // stored bytes per namespace, limited to the readable ones.
 func (rt *ContentRoutes) notesNamespaces(w http.ResponseWriter, r *http.Request) error {
+	// The counts are filtered by the caller's readable namespaces, which may
+	// come from grants cached before an actor delete, so the read is held to
+	// those namespaces' accounts (permissions.ReadFence). The readable list
+	// is read first so that the fence starts before the counts are read.
+	readable, all, err := rt.readable(r)
+	if err != nil {
+		return err
+	}
+	fence, err := rt.startRead(r, readable...)
+	if err != nil {
+		return err
+	}
 	rows, err := pgjson.Query(r.Context(), rt.DB,
 		`SELECT d.namespace, COUNT(*) AS count, COALESCE(nu.total_bytes, 0) AS total_bytes
          FROM documents d
@@ -402,12 +449,17 @@ func (rt *ContentRoutes) notesNamespaces(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		return err
 	}
-	readable, all, err := rt.readable(r)
-	if err != nil {
-		return err
-	}
 	if !all {
 		rows = filterRows(rows, "namespace", readable)
+	}
+	items := make([]permissions.ReadItem, 0, len(rows))
+	for _, row := range rows {
+		if ns, ok := row.String("namespace"); ok {
+			items = append(items, permissions.ReadItem{Namespace: ns})
+		}
+	}
+	if err := fence.Check(r.Context(), items...); err != nil {
+		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, map[string][]pgjson.Row{"namespaces": rows})
 }

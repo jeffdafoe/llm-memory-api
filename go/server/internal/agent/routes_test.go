@@ -464,6 +464,7 @@ func TestInstructionsRead(t *testing.T) {
 		mock.ExpectQuery(regexp.QuoteMeta("SELECT startup_instructions, dream_mode FROM agent_configuration WHERE actor_id = $1")).
 			WithArgs(11).WillReturnRows(instructionRows(c.startup, c.mode))
 		expectSoul(mock, c.soul)
+		expectOwnHeld(mock)
 		rec := httptest.NewRecorder()
 		if err := rt.instructionsRead(rec, request(``, "agent-a", 11)); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
@@ -473,6 +474,13 @@ func TestInstructionsRead(t *testing.T) {
 		}
 		testutil.WaitMet(t, mock)
 	}
+}
+
+// expectOwnHeld is the read fence's check that the session's actor (11)
+// still holds its name, "agent-a" (permissions.ReadFence).
+func expectOwnHeld(mock pgxmock.PgxPoolIface) {
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT name FROM actors WHERE id = $1")).
+		WithArgs(11).WillReturnRows(pgxmock.NewRows([]string{"name"}).AddRow("agent-a"))
 }
 
 // A missing dream_bootstrap key threw in config.get: the route fails.

@@ -243,6 +243,10 @@ func (rt *ContentRoutes) sharesList(w http.ResponseWriter, r *http.Request) erro
 	if err := rt.requireAccess(r, owner, permissions.Read); err != nil {
 		return err
 	}
+	fence, err := rt.startRead(r, owner)
+	if err != nil {
+		return err
+	}
 	shares, err := pgjson.Query(r.Context(), rt.DB,
 		`SELECT np.*, a.name AS grantee_name, g.name AS granted_by_name
          FROM note_permissions np
@@ -251,6 +255,9 @@ func (rt *ContentRoutes) sharesList(w http.ResponseWriter, r *http.Request) erro
          WHERE np.owner_namespace = $1 AND np.revoked_at IS NULL
          ORDER BY np.slug_pattern, np.grantee_actor_id`, owner)
 	if err != nil {
+		return err
+	}
+	if err := fence.Check(r.Context(), permissions.ReadItem{Namespace: owner}); err != nil {
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, map[string][]pgjson.Row{"shares": shares})
@@ -321,6 +328,10 @@ func (rt *ContentRoutes) sharesForSlug(w http.ResponseWriter, r *http.Request) e
 	if err := rt.requireAccess(r, owner, permissions.Read); err != nil {
 		return err
 	}
+	fence, err := rt.startRead(r, owner)
+	if err != nil {
+		return err
+	}
 	shares, err := pgjson.Query(r.Context(), rt.DB,
 		`SELECT np.*, a.name AS grantee_name
          FROM note_permissions np
@@ -328,6 +339,9 @@ func (rt *ContentRoutes) sharesForSlug(w http.ResponseWriter, r *http.Request) e
          WHERE np.owner_namespace = $1 AND np.slug_pattern = $2 AND np.revoked_at IS NULL
          ORDER BY np.grantee_actor_id`, owner, pattern)
 	if err != nil {
+		return err
+	}
+	if err := fence.Check(r.Context(), permissions.ReadItem{Namespace: owner}); err != nil {
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, map[string][]pgjson.Row{"shares": shares})

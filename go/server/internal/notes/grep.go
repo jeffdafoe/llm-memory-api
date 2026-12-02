@@ -8,6 +8,7 @@ import (
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsregex"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/pgbind"
 )
 
@@ -224,4 +225,28 @@ func nonNil(s []string) []string {
 		return []string{}
 	}
 	return s
+}
+
+// GrepNamespaces is what a grep will read, for permissions.StartRead: the
+// namespace asked for, or the readable list of a grep across namespaces
+// (none for a wildcard reader, which reads every namespace).
+func GrepNamespaces(in GrepInput) []string {
+	if in.Namespace != "" && in.Namespace != "*" {
+		return []string{in.Namespace}
+	}
+	return in.Readable
+}
+
+// GrepReadItems is what a grep's answer holds, for permissions.ReadFence:
+// the namespace it was asked for, or, across namespaces, each namespace its
+// results come from. A grep accepts no note share, so no item has a slug.
+func GrepReadItems(in GrepInput, results []GrepResult) []permissions.ReadItem {
+	if in.Namespace != "" && in.Namespace != "*" {
+		return []permissions.ReadItem{{Namespace: in.Namespace}}
+	}
+	items := make([]permissions.ReadItem, 0, len(results))
+	for _, res := range results {
+		items = append(items, permissions.ReadItem{Namespace: res.Namespace})
+	}
+	return items
 }

@@ -112,6 +112,13 @@ func (s *Server) fence(ctx context.Context, c caller, ns string, shareSlug *stri
 	return f, nil
 }
 
+// startRead begins the caller's read fence (permissions.ReadFence says
+// why) right before a read of namespaces; the tool checks it after its
+// read, before the answer goes out.
+func (s *Server) startRead(ctx context.Context, c caller, namespaces ...string) (*permissions.ReadFence, error) {
+	return permissions.StartRead(ctx, s.DB, c.actorID, c.agent, namespaces...)
+}
+
 // argSlug is the slug argument as noteAccess reads it, or nil when it is
 // not a string.
 func argSlug(args *jsutil.Object) *string {
@@ -154,8 +161,15 @@ func (s *Server) search(ctx context.Context, args *jsutil.Object, c caller) (str
 		}
 		in.Readable, in.FilterReadable = readable, filter
 	}
+	fence, err := s.startRead(ctx, c, memory.SearchNamespaces(in)...)
+	if err != nil {
+		return "", err
+	}
 	data, err := s.Memory.Search(ctx, in)
 	if err != nil {
+		return "", err
+	}
+	if err := fence.Check(ctx, memory.SearchReadItems(in, data)...); err != nil {
 		return "", err
 	}
 	return searchText(data), nil
@@ -296,6 +310,10 @@ func (s *Server) listNotes(ctx context.Context, args *jsutil.Object, c caller) (
 		return "", err
 	}
 	prefix, _ := str(args, "prefix")
+	fence, err := s.startRead(ctx, c, targetNs)
+	if err != nil {
+		return "", err
+	}
 	listed, err := s.Notes.ListLive(ctx, notes.ListInput{
 		Namespace: targetNs, Limit: raw(args, "limit"), Offset: raw(args, "offset"), Prefix: prefix,
 	})
@@ -303,12 +321,18 @@ func (s *Server) listNotes(ctx context.Context, args *jsutil.Object, c caller) (
 		return "", err
 	}
 	if len(listed) == 0 {
+		if err := fence.Check(ctx, permissions.ReadItem{Namespace: targetNs}); err != nil {
+			return "", err
+		}
 		return "No notes found.", nil
 	}
 
 	// Notes under a live share are marked.
 	shares, err := s.Shares.ListSharesByOwner(ctx, targetNs)
 	if err != nil {
+		return "", err
+	}
+	if err := fence.Check(ctx, permissions.ReadItem{Namespace: targetNs}); err != nil {
 		return "", err
 	}
 	lines := make([]string, len(listed))
@@ -355,8 +379,18 @@ func (s *Server) readNote(ctx context.Context, args *jsutil.Object, c caller) (s
 		return "", err
 	}
 	slug, _ := str(args, "slug")
+	fence, err := s.startRead(ctx, c, targetNs)
+	if err != nil {
+		return "", err
+	}
+	// The access check also accepts a share of the note, so the fence does
+	// too, with the same slug.
+	item := permissions.ReadItem{Namespace: targetNs, ShareSlug: argSlug(args)}
 	doc, err := s.Notes.Read(ctx, targetNs, slug)
 	if err != nil {
+		return "", fence.CheckNotFound(ctx, err, item)
+	}
+	if err := fence.Check(ctx, item); err != nil {
 		return "", err
 	}
 	// Neither offset nor limit returns the content as is.
@@ -615,8 +649,15 @@ func (s *Server) grep(ctx context.Context, args *jsutil.Object, c caller) (strin
 		}
 		in.Readable, in.FilterReadable = readable, filter
 	}
+	fence, err := s.startRead(ctx, c, notes.GrepNamespaces(in)...)
+	if err != nil {
+		return "", err
+	}
 	results, err := s.Notes.Grep(ctx, in)
 	if err != nil {
+		return "", err
+	}
+	if err := fence.Check(ctx, notes.GrepReadItems(in, results)...); err != nil {
 		return "", err
 	}
 	if len(results) == 0 {
@@ -679,6 +720,15 @@ func (s *Server) readInstructions(ctx context.Context, args *jsutil.Object, c ca
 	// not exist (or any read failure) is skipped.
 	if soul, err := s.Notes.Read(ctx, c.namespace, "context/soul"); err == nil && soul.Content != "" {
 		parts = append(parts, soul.Content)
+	}
+	// The soul note is read by name; held to the session's account
+	// (permissions.ReadFence: the own namespace needs no read before).
+	fence, err := s.startRead(ctx, c, c.namespace)
+	if err != nil {
+		return "", err
+	}
+	if err := fence.Check(ctx, permissions.ReadItem{Namespace: c.namespace}); err != nil {
+		return "", err
 	}
 	if len(parts) == 0 {
 		return "(no instructions set)", nil
