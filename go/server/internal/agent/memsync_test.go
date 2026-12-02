@@ -346,6 +346,7 @@ func TestMemorySyncMemory(t *testing.T) {
 	expectRead(mock, "instructions/memory/rewritten.md", true, nil, "W", "2026-11-06T11:30:00Z")
 	expectDelete(mock, "instructions/memory/gone.md", "2026-11-05T00:00:01.000000Z", "gone")
 	expectDelete(mock, "instructions/memory/dup.md", "2026-11-04T00:00:00.000900Z", "ok")
+	expectOwnHeld(mock)
 
 	body := `{"memory":{"prune":true,"scan_age_ms":1000,"files":[
         {"filename":"remote-newer.md","content":"local","mtime":"2026-11-06T10:00:00Z"},
@@ -566,6 +567,7 @@ func TestMemorySyncSurvivesHangUp(t *testing.T) {
 		WithArgs("agent-a", pgxmock.AnyArg(), pgxmock.AnyArg(), "instructions/memory/%").
 		WillReturnRows(rows)
 	expectRead(mock, "instructions/memory/remote.md", true, nil, "R", "2026-11-06T11:00:00Z")
+	expectOwnHeld(mock)
 
 	r := request(`{"memory":{"files":[]}}`, "agent-a", 11)
 	ctx, cancel := context.WithCancel(r.Context())

@@ -342,3 +342,34 @@ func nonNil(s []string) []string {
 	}
 	return s
 }
+
+// SearchNamespaces is what a search will read, for permissions.StartRead:
+// the namespace asked for, or the readable list of a search across
+// namespaces (none for a wildcard reader). Notes shared with the actor come
+// with their share in the search's own statement, so they need no holder.
+func SearchNamespaces(in SearchInput) []string {
+	if !in.wildcard() {
+		return []string{in.Namespace}
+	}
+	return in.Readable
+}
+
+// SearchReadItems is what a search's answer holds, for
+// permissions.ReadFence: the namespace it was asked for, or, across
+// namespaces, each namespace its results come from. A search across
+// namespaces for an actor (in.ActorID) also returns notes shared with it, so
+// each of those results carries its slug, which a share may cover.
+func SearchReadItems(in SearchInput, res SearchResults) []permissions.ReadItem {
+	if !in.wildcard() {
+		return []permissions.ReadItem{{Namespace: in.Namespace}}
+	}
+	items := make([]permissions.ReadItem, 0, len(res.Results))
+	for i := range res.Results {
+		item := permissions.ReadItem{Namespace: res.Results[i].Namespace}
+		if in.ActorID != 0 {
+			item.ShareSlug = &res.Results[i].SourceFile
+		}
+		items = append(items, item)
+	}
+	return items
+}

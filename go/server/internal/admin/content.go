@@ -115,6 +115,14 @@ func (rt *ContentRoutes) fence(r *http.Request, namespace string, shareSlug *str
 	}, nil
 }
 
+// startRead begins the caller's read fence (permissions.ReadFence says
+// why) right before a read of namespaces; the route checks it after its
+// read, before the answer goes out.
+func (rt *ContentRoutes) startRead(r *http.Request, namespaces ...string) (*permissions.ReadFence, error) {
+	id, name := caller(r)
+	return permissions.StartRead(r.Context(), rt.DB, id, name, namespaces...)
+}
+
 // readable is getReadableNamespaces for the caller: nil and all true for a
 // wildcard reader (Node's null).
 func (rt *ContentRoutes) readable(r *http.Request) (namespaces []string, all bool, err error) {

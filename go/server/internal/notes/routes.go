@@ -40,6 +40,14 @@ func (rt *Routes) access(r *http.Request, namespace string, op permissions.Opera
 	return rt.Namespaces.RequireAccess(r.Context(), a.ID, a.Name, namespace, op)
 }
 
+// startRead begins the caller's read fence (permissions.ReadFence says
+// why) right before a read of namespaces; the route checks it after its
+// read, before the answer goes out.
+func (rt *Routes) startRead(r *http.Request, namespaces ...string) (*permissions.ReadFence, error) {
+	a := httpapi.ActorOf(r)
+	return permissions.StartRead(r.Context(), rt.Service.DB, a.ID, a.Name, namespaces...)
+}
+
 // fence is the Fence of a write on an existing note in namespace, read
 // before the route's access check (Fence says why): in the caller's own
 // namespace the caller's session actor id, else the namespace's actor read
@@ -161,8 +169,15 @@ func (rt *Routes) list(w http.ResponseWriter, r *http.Request) error {
 	if err := rt.access(r, namespace, permissions.Read); err != nil {
 		return err
 	}
+	fence, err := rt.startRead(r, namespace)
+	if err != nil {
+		return err
+	}
 	res, err := rt.Service.List(r.Context(), in)
 	if err != nil {
+		return err
+	}
+	if err := fence.Check(r.Context(), permissions.ReadItem{Namespace: namespace}); err != nil {
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, res)
@@ -193,8 +208,16 @@ func (rt *Routes) read(w http.ResponseWriter, r *http.Request) error {
 	if err := rt.access(r, namespace, permissions.Read); err != nil {
 		return err
 	}
+	fence, err := rt.startRead(r, namespace)
+	if err != nil {
+		return err
+	}
+	item := permissions.ReadItem{Namespace: namespace}
 	note, err := rt.Service.Read(r.Context(), namespace, slug)
 	if err != nil {
+		return fence.CheckNotFound(r.Context(), err, item)
+	}
+	if err := fence.Check(r.Context(), item); err != nil {
 		return err
 	}
 	// Without offset or limit the content goes out whole, as before
@@ -387,8 +410,15 @@ func (rt *Routes) grep(w http.ResponseWriter, r *http.Request) error {
 		}
 		in.Readable, in.FilterReadable = readable, !all
 	}
+	fence, err := rt.startRead(r, GrepNamespaces(in)...)
+	if err != nil {
+		return err
+	}
 	results, err := rt.Service.Grep(r.Context(), in)
 	if err != nil {
+		return err
+	}
+	if err := fence.Check(r.Context(), GrepReadItems(in, results)...); err != nil {
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, struct {
