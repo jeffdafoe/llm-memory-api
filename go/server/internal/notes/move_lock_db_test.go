@@ -165,11 +165,17 @@ func TestMovePrefixHoldsASaveOrIngestUntilItCommits(t *testing.T) {
 
 // A restore and a note move also make a note live at a slug, so they wait
 // for a running folder move too. The move here is paused after its checks;
-// each write must not finish until the move is released.
+// each write must not finish until the move is released. The folder move
+// takes the raw file "a/x" to "b/x"; the note move, which then runs, finds
+// it there and is refused (checkMoveOntoRawFile), so it does not take the
+// raw chunks as the note's.
 func TestMovePrefixHoldsARestoreAndANoteMove(t *testing.T) {
 	for _, c := range []struct {
 		name, seed string
 		write      func(s *Service) error
+		// refused is the 409 message the write must end with; "" means
+		// it must succeed.
+		refused string
 	}{
 		{
 			name: "restore",
@@ -186,6 +192,7 @@ func TestMovePrefixHoldsARestoreAndANoteMove(t *testing.T) {
 				_, err := s.Move(context.Background(), MoveInput{Namespace: "other", Slug: "c/y", NewSlug: "b/x", NewNamespace: "ns"})
 				return err
 			},
+			refused: "Target slug holds a raw chunk file: ns/b/x",
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -210,6 +217,10 @@ func TestMovePrefixHoldsARestoreAndANoteMove(t *testing.T) {
 			waitClosed(t, writeDone, "the "+c.name)
 			if *moveErr != nil {
 				t.Fatalf("move: %v", *moveErr)
+			}
+			if c.refused != "" {
+				wantRefused(t, c.name, writeErr, c.refused)
+				return
 			}
 			if writeErr != nil {
 				t.Fatalf("%s: %v", c.name, writeErr)

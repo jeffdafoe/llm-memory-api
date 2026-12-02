@@ -115,7 +115,9 @@ import (
 //     created_by_actor_id waits for a locked actors row;
 //  3. documents rows (UPDATE, FOR UPDATE) and, in the ingest, the agent's
 //     agent_configuration row (FOR SHARE);
-//  4. the ingest's per-file lock (memory ingestLockClass);
+//  4. the ingest's per-file lock (memory ingestLockClass), which the ingest
+//     takes for its one key and a note Move for its source and target keys
+//     (memory.LockIngestKeys, in the order of their hashed keys);
 //  5. memory_chunks rows;
 //  6. namespace_usage rows, last. Every usage write happens inside the
 //     transaction that changes the documents, after its document and chunk
