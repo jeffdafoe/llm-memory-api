@@ -185,10 +185,6 @@
      ]
     },
     {
-     "match": "DELETE FROM memory_chunks",
-     "rowCount": 0
-    },
-    {
      "match": "SELECT id FROM actors WHERE name = $1",
      "columns": [
       "id"
@@ -310,16 +306,9 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1\n         RETURNING namespace, slug",
+     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1",
      "params": [
       "31"
-     ]
-    },
-    {
-     "sql": "DELETE FROM memory_chunks WHERE namespace = $1 AND LOWER(source_file) = LOWER($2)",
-     "params": [
-      "agent-a",
-      "conversations/old"
      ]
     },
     {
@@ -862,7 +851,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1\n         RETURNING namespace, slug",
+     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1",
      "params": [
       "31"
      ]
@@ -2058,14 +2047,6 @@
        "conversations/y"
       ]
      ]
-    },
-    {
-     "match": "DELETE FROM memory_chunks",
-     "rowCount": 1
-    },
-    {
-     "match": "DELETE FROM memory_chunks",
-     "rowCount": 1
     }
    ],
    "unused": 0,
@@ -2077,23 +2058,9 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1\n         RETURNING namespace, slug",
+     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1",
      "params": [
       "1"
-     ]
-    },
-    {
-     "sql": "DELETE FROM memory_chunks WHERE namespace = $1 AND LOWER(source_file) = LOWER($2)",
-     "params": [
-      "a",
-      "conversations/x"
-     ]
-    },
-    {
-     "sql": "DELETE FROM memory_chunks WHERE namespace = $1 AND LOWER(source_file) = LOWER($2)",
-     "params": [
-      "b",
-      "conversations/y"
      ]
     }
    ],
@@ -3896,7 +3863,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1\n         RETURNING namespace, slug",
+     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1",
      "params": [
       "1e+21"
      ]
@@ -4001,7 +3968,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1\n         RETURNING namespace, slug",
+     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1",
      "params": [
       "1"
      ]
@@ -4106,7 +4073,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1\n         RETURNING namespace, slug",
+     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1",
      "params": [
       "8"
      ]
@@ -4211,7 +4178,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1\n         RETURNING namespace, slug",
+     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1",
      "params": [
       "17"
      ]
@@ -4449,7 +4416,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1\n         RETURNING namespace, slug",
+     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1",
      "params": [
       "101"
      ]
@@ -4537,7 +4504,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1\n         RETURNING namespace, slug",
+     "sql": "UPDATE documents\n         SET content = '',\n             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('purged_at', NOW())\n         WHERE kind = 'conversation' AND deleted_at IS NOT NULL\n           AND metadata->>'purged_at' IS NULL\n           AND deleted_at < NOW() - INTERVAL '1 day' * $1",
      "params": [
       "8"
      ]

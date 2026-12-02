@@ -29,7 +29,10 @@ import (
 // namespace and slug, and the chunk delete comes before the usage credit,
 // which a failed chunk delete never reaches (see retireNote). The usage
 // upsert inserts a missing row with each delta at least zero, in the decay
-// retire and in the retention stage (usageSQL).
+// retire and in the retention stage (usageSQL). Retention stage 2 (the
+// tombstone UPDATE) was edited too: it returns no rows and deletes no
+// chunks, because by then a new note or a raw file may own the tombstone's
+// key (LLM-1105).
 type goldens struct {
 	Pass []struct {
 		Name    string            `json:"name"`
@@ -373,8 +376,9 @@ func deref(params []*string) []string {
 }
 
 // The statements match Node's; the transactions are the port's own. Each
-// decay note is one transaction, and so is each retention stage. The sim
-// chat purge runs outside any transaction: each batch is one statement.
+// decay note is one transaction, and so is retention stage 1. Retention
+// stage 2 is one statement with no transaction, and so is each sim chat
+// purge batch.
 func TestPassTransactions(t *testing.T) {
 	g := loadGoldens(t)
 	for _, sc := range g.Pass {
@@ -388,7 +392,7 @@ func TestPassTransactions(t *testing.T) {
 		// note's lock finds it deleted (a request deleted it), so its
 		// transaction writes nothing and rolls back.
 		want := "SELECT BEGIN SELECT UPDATE DELETE INSERT COMMIT BEGIN SELECT ROLLBACK DELETE " +
-			"BEGIN UPDATE DELETE DELETE DELETE INSERT INSERT COMMIT BEGIN UPDATE DELETE COMMIT SELECT WITH"
+			"BEGIN UPDATE DELETE DELETE DELETE INSERT INSERT COMMIT UPDATE SELECT WITH"
 		if got := strings.Join(db.marks, " "); got != want {
 			t.Errorf("marks\n got %s\nwant %s", got, want)
 		}
