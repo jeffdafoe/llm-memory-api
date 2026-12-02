@@ -194,7 +194,7 @@ func TestMoveHoldsARawIngestAtItsKeys(t *testing.T) {
 		{name: "source", key: "a/x", want: map[string][]string{"a/x": {"ingested"}, "b/x": {"note"}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, slugCaseSchema)
+			pool := testutil.ScratchDB(t, notesSchema(t)...)
 			if _, err := pool.Exec(context.Background(), moveRawSeed); err != nil {
 				t.Fatal(err)
 			}
@@ -239,7 +239,7 @@ func TestMoveHoldsARawIngestAtItsKeys(t *testing.T) {
 // then see the chunks the ingest committed: 409, the note stays at "a/x"
 // with its chunks, and the raw file stays at "b/x".
 func TestMoveSeesARawFileAnIngestCommitsWhileItWaits(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	if _, err := pool.Exec(context.Background(), moveRawSeed); err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +299,7 @@ func TestMoveRacingAnotherMoveToOneTarget(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, slugCaseSchema)
+			pool := testutil.ScratchDB(t, notesSchema(t)...)
 			if _, err := pool.Exec(context.Background(), moveRawSeed+
 				`INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'c/y', 'first');`); err != nil {
 				t.Fatal(err)

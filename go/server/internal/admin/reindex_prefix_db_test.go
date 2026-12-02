@@ -100,13 +100,13 @@ func searchStore() *config.Store {
 // reindexSchema is fullSchema with the embedding stored as text and
 // pgvector's <=> replaced by an operator on text that gives distance 0, so
 // ingest and search run on plain Postgres.
-func reindexSchema(t *testing.T) string {
+func reindexSchema(t *testing.T) []string {
 	t.Helper()
-	schema := strings.Replace(fullSchema(t), "embedding real[]", "embedding text", 1)
-	return schema + `;
+	schema := testutil.TextEmbeddings(t, fullSchema(t))
+	return append(schema, `
 CREATE FUNCTION fake_cosine_distance(text, text) RETURNS double precision
 	LANGUAGE sql IMMUTABLE AS 'SELECT 0.0::double precision';
-CREATE OPERATOR <=> (LEFTARG = text, RIGHTARG = text, FUNCTION = fake_cosine_distance);`
+CREATE OPERATOR <=> (LEFTARG = text, RIGHTARG = text, FUNCTION = fake_cosine_distance);`)
 }
 
 func chunkRows(t *testing.T, pool *pgxpool.Pool, namespace, sourceFile string) []string {
@@ -125,7 +125,7 @@ func chunkRows(t *testing.T, pool *pgxpool.Pool, namespace, sourceFile string) [
 }
 
 func TestScopedReindexOfImpressionsDB(t *testing.T) {
-	pool := testutil.ScratchDB(t, reindexSchema(t))
+	pool := testutil.ScratchDB(t, reindexSchema(t)...)
 	ctx := context.Background()
 	for _, sql := range []string{
 		`INSERT INTO actors (id, name) VALUES (2, 'admin'), (10, 'zbbs-hannah'), (11, 'wendy')`,

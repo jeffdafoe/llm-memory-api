@@ -25,9 +25,9 @@ import (
 // backstop only sees what the fixture put in; a table this test does not
 // seed is not covered. testutil.ScratchDB says when it runs.
 
-// fullSchema is migrations/schema.sql made loadable on any Postgres 17
-// (testutil.RealSchema).
-func fullSchema(t *testing.T) string {
+// fullSchema is the production schema, the baseline and every migration
+// after it (testutil.RealSchema says what the server needs).
+func fullSchema(t *testing.T) []string {
 	t.Helper()
 	return testutil.RealSchema(t)
 }
@@ -56,7 +56,7 @@ func dbRoutes(pool *pgxpool.Pool) *Routes {
 // (LLM-1090). 7's grant on another namespace is dropped from the cache too,
 // and still allows the write, read again from its row.
 func TestDeleteDropsCachedGrantsDB(t *testing.T) {
-	pool := testutil.ScratchDB(t, fullSchema(t))
+	pool := testutil.ScratchDB(t, fullSchema(t)...)
 	ctx, cancel := context.WithTimeout(context.Background(), testDeadline)
 	defer cancel()
 	for _, sql := range []string{
@@ -112,7 +112,7 @@ func TestDeleteDropsCachedGrantsDB(t *testing.T) {
 // then sees the invite as another account's, so that invite and its request
 // survive. Only the account's own invite goes.
 func TestDeleteWaitsForRedemptionDB(t *testing.T) {
-	pool := testutil.ScratchDB(t, fullSchema(t))
+	pool := testutil.ScratchDB(t, fullSchema(t)...)
 	ctx := context.Background()
 	for _, sql := range []string{
 		`INSERT INTO actors (id, name) VALUES (2, 'admin'), (5, 'victim')`,
@@ -194,7 +194,7 @@ func TestDeleteWaitsForRedemptionDB(t *testing.T) {
 }
 
 func TestDeleteLeavesNoTraceDB(t *testing.T) {
-	pool := testutil.ScratchDB(t, fullSchema(t))
+	pool := testutil.ScratchDB(t, fullSchema(t)...)
 	ctx := context.Background()
 	exec := func(sql string, args ...any) {
 		t.Helper()

@@ -132,7 +132,7 @@ func chunkSlugs(t *testing.T, pool *pgxpool.Pool) []string {
 // ends up. As two separate writes, the second move moved the note to c
 // with no chunks at b to take, and the first then left the chunks at b.
 func TestMoveKeepsChunksWithTheNoteUnderAConcurrentMove(t *testing.T) {
-	pool := testutil.ScratchDB(t, deletedCopiesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, "INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'notes/a', 'text')"); err != nil {
 		t.Fatal(err)
@@ -186,7 +186,7 @@ func TestMoveKeepsChunksWithTheNoteUnderAConcurrentMove(t *testing.T) {
 // appear with the new text. (IngestDocument's own tests cover the re-index
 // losing to a delete, move or later edit.)
 func TestEditReindexesTheLiveNote(t *testing.T) {
-	pool := testutil.ScratchDB(t, deletedCopiesSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	seedNoteWithDeletedCopies(t, pool)
 	s := newDeletedCopiesService(pool)
 

@@ -161,9 +161,11 @@ jobs:
       - name: Load the baseline
         run: cat migrations/schema.sql migrations/seed.sql | $PSQL -d memory_api --single-transaction -f -
 
+      # LC_ALL=C sorts by byte, as the deploy's Ansible sort does. A locale
+      # sort can ignore the hyphen and put LLM-948b-... before LLM-948-...
       - name: Apply migrations after the baseline
         run: |
-          for f in $(ls migrations/*_up.sql 2>/dev/null | sort); do
+          for f in $(ls migrations/*_up.sql 2>/dev/null | LC_ALL=C sort); do
             echo "applying $f"
             $PSQL -d memory_api -f - < "$f"
           done

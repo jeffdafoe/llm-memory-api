@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,12 +18,18 @@ import (
 const PGURLVar = "TEST_PG_URL"
 
 // ScratchDB returns a pool on a new, empty database that is dropped when the
-// test ends, after running schema in it. These tests check lock behavior a
-// mock cannot show. Without PGURLVar they skip, so `go test ./...` works on
-// a box with no Postgres. In CI (GitHub Actions sets CI=true) they fail
+// test ends, after running schema in it: each part in its own Exec, in
+// order, so the statements of two parts never share a transaction. A part
+// may hold many statements. Postgres runs a multi-statement part as one
+// implicit transaction, unless the part has its own BEGIN/COMMIT; psql -f
+// (CI and the deploy) commits each statement on its own instead. So a
+// migration file that mixes CREATE INDEX CONCURRENTLY (not allowed in a
+// transaction) with other statements would load in CI and fail here.
+// These tests check lock behavior a mock cannot show. Without PGURLVar
+// they skip, so `go test ./...` works on a box with no Postgres. In CI (GitHub Actions sets CI=true) they fail
 // instead, because a skip there would hide the guarantee they exist to
 // check.
-func ScratchDB(t *testing.T, schema string) *pgxpool.Pool {
+func ScratchDB(t *testing.T, schema ...string) *pgxpool.Pool {
 	t.Helper()
 	return scratchDB(t, "", schema)
 }
@@ -30,12 +37,12 @@ func ScratchDB(t *testing.T, schema string) *pgxpool.Pool {
 // ScratchDBICU is ScratchDB on a database whose default collation is the
 // ICU locale given (for example "tr-TR"), for rules that depend on the
 // collation, such as LOWER. The server must be built with ICU.
-func ScratchDBICU(t *testing.T, icuLocale, schema string) *pgxpool.Pool {
+func ScratchDBICU(t *testing.T, icuLocale string, schema ...string) *pgxpool.Pool {
 	t.Helper()
 	return scratchDB(t, " TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE '"+icuLocale+"' LOCALE 'C.UTF-8'", schema)
 }
 
-func scratchDB(t *testing.T, createOptions, schema string) *pgxpool.Pool {
+func scratchDB(t *testing.T, createOptions string, schema []string) *pgxpool.Pool {
 	t.Helper()
 	url := os.Getenv(PGURLVar)
 	if url == "" {
@@ -72,10 +79,25 @@ func scratchDB(t *testing.T, createOptions, schema string) *pgxpool.Pool {
 		admin.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)")
 		admin.Close(ctx)
 	})
-	if _, err := pool.Exec(ctx, schema); err != nil {
-		t.Fatal(err)
+	for i, part := range schema {
+		// Exec with no arguments uses the simple query protocol, which
+		// takes many statements in one string.
+		if _, err := pool.Exec(ctx, part); err != nil {
+			t.Fatalf("testutil: schema part %d (%s): %v", i+1, firstLine(part), err)
+		}
 	}
 	return pool
+}
+
+// firstLine is the first non-empty line of a schema part, which names it in
+// an error. RealSchema starts each part with the file's name.
+func firstLine(part string) string {
+	for _, line := range strings.Split(part, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			return line
+		}
+	}
+	return ""
 }
 
 // WaitBlocked returns once some session in the scratch database waits on a

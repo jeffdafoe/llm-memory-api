@@ -13,7 +13,7 @@ import (
 // note's. A note move onto the key of a raw file (chunks with no live note)
 // would make the raw file's chunks part of the moved note, so Move refuses
 // it with a 409, the rule move_folder has (checkLandingOnStationaryRaw).
-// These run on a real Postgres, with the slug-case schema.
+// These run on a real Postgres, with notesSchema.
 
 const moveRawSeed = `
     INSERT INTO documents (namespace, slug, content) VALUES ('ns', 'a/x', 'note');
@@ -48,7 +48,7 @@ func TestMoveRefusesALandingOnARawFile(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, slugCaseSchema)
+			pool := testutil.ScratchDB(t, notesSchema(t)...)
 			s := newDeletedCopiesService(pool)
 			ctx := context.Background()
 			if _, err := pool.Exec(ctx, moveRawSeed+c.seed); err != nil {
@@ -94,7 +94,7 @@ func TestMoveToAKeyWithNoRawFile(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, slugCaseSchema)
+			pool := testutil.ScratchDB(t, notesSchema(t)...)
 			s := newDeletedCopiesService(pool)
 			ctx := context.Background()
 			if _, err := pool.Exec(ctx, moveRawSeed+

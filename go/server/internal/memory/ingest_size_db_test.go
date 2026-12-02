@@ -38,7 +38,7 @@ func storedChunks(t *testing.T, s *Service, namespace, sourceFile string) []stri
 // a note with one huge section (wendy's notes/active-work) and a salem
 // sim-day under an agent folder. Both must ingest into chunks under the cap.
 func TestIngestKeepsEveryChunkUnderTheCap(t *testing.T) {
-	pool := testutil.ScratchDB(t, chunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	e := &countingEmbedder{}
 	s := &Service{DB: pool, Config: conversationConfig(), Embedder: e}
 

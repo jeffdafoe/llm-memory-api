@@ -11,7 +11,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
 )
 
-// These run move_folder on a real Postgres, with the slug-case schema and
+// These run move_folder on a real Postgres, with notesSchema and the
 // helpers of slug_case_db_test.go.
 
 // A prefix without a trailing "/" can make a destination that is not a
@@ -38,7 +38,7 @@ func TestMovePrefixRefusesAnInvalidDestination(t *testing.T) {
 			`Cannot move prefix "raw/fo" to "archive/": "raw/fo/x" would move to "archive//x", which is not a valid slug (Slug must not contain //).`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, slugCaseSchema)
+			pool := testutil.ScratchDB(t, notesSchema(t)...)
 			s := newDeletedCopiesService(pool)
 			ctx := context.Background()
 			if _, err := pool.Exec(ctx, c.seed); err != nil {
@@ -65,7 +65,7 @@ func TestMovePrefixRefusesAnInvalidDestination(t *testing.T) {
 	}
 
 	t.Run("raw file already invalid", func(t *testing.T) {
-		pool := testutil.ScratchDB(t, slugCaseSchema)
+		pool := testutil.ScratchDB(t, notesSchema(t)...)
 		s := newDeletedCopiesService(pool)
 		ctx := context.Background()
 		if _, err := pool.Exec(ctx, `
@@ -89,7 +89,7 @@ func TestMovePrefixRefusesAnInvalidDestination(t *testing.T) {
 // show the clash, and the move must leave both notes where they are and
 // move the rest, not fail on the unique index.
 func TestMovePrefixReportsTwoSourcesWithOneDestinationKey(t *testing.T) {
-	pool := testutil.ScratchDBICU(t, "en-US", slugCaseSchema)
+	pool := testutil.ScratchDBICU(t, "en-US", notesSchema(t)...)
 	s := newDeletedCopiesService(pool)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
@@ -133,7 +133,7 @@ func TestMovePrefixReportsTwoSourcesWithOneDestinationKey(t *testing.T) {
 // the first committed, and the result "x", "a/x" matched neither order.
 // It must wait for the first and then move "a/y" to "y".
 func TestMovePrefixWaitsForAnotherFolderMove(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
         INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'a/x', 'x'), ('ns', 'a/a/x', 'deep');
@@ -192,7 +192,7 @@ func wantRefused(t *testing.T, what string, err error, message string) {
 // the note at the raw chunk's destination move away lets the move go on.
 func TestMovePrefixRefusesARawChunkOntoALiveNote(t *testing.T) {
 	t.Run("note outside the folder", func(t *testing.T) {
-		pool := testutil.ScratchDB(t, slugCaseSchema)
+		pool := testutil.ScratchDB(t, notesSchema(t)...)
 		s := newDeletedCopiesService(pool)
 		ctx := context.Background()
 		if _, err := pool.Exec(ctx, `
@@ -220,7 +220,7 @@ func TestMovePrefixRefusesARawChunkOntoALiveNote(t *testing.T) {
         INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'a/a/x', 'raw'), ('ns', 'a/x', 'mid'), ('ns', 'x', 'root');
     `
 	t.Run("source that stays", func(t *testing.T) {
-		pool := testutil.ScratchDB(t, slugCaseSchema)
+		pool := testutil.ScratchDB(t, notesSchema(t)...)
 		s := newDeletedCopiesService(pool)
 		ctx := context.Background()
 		if _, err := pool.Exec(ctx, chain); err != nil {
@@ -238,7 +238,7 @@ func TestMovePrefixRefusesARawChunkOntoALiveNote(t *testing.T) {
 		}
 	})
 	t.Run("source that an overwrite lets move away", func(t *testing.T) {
-		pool := testutil.ScratchDB(t, slugCaseSchema)
+		pool := testutil.ScratchDB(t, notesSchema(t)...)
 		s := newDeletedCopiesService(pool)
 		ctx := context.Background()
 		if _, err := pool.Exec(ctx, chain); err != nil {
@@ -257,7 +257,7 @@ func TestMovePrefixRefusesARawChunkOntoALiveNote(t *testing.T) {
 		}
 	})
 	t.Run("source that moves away", func(t *testing.T) {
-		pool := testutil.ScratchDB(t, slugCaseSchema)
+		pool := testutil.ScratchDB(t, notesSchema(t)...)
 		s := newDeletedCopiesService(pool)
 		ctx := context.Background()
 		if _, err := pool.Exec(ctx, `
@@ -302,7 +302,7 @@ func TestMovePrefixRefusesALandingOnARawFileThatStays(t *testing.T) {
 			map[string][]string{"a/x": {"note"}, "B/X": {"staying"}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, slugCaseSchema)
+			pool := testutil.ScratchDB(t, notesSchema(t)...)
 			s := newDeletedCopiesService(pool)
 			ctx := context.Background()
 			if _, err := pool.Exec(ctx, c.seed); err != nil {
@@ -327,7 +327,7 @@ func TestMovePrefixRefusesALandingOnARawFileThatStays(t *testing.T) {
 	// root takes the raw "a/x" to "x", and the raw "a/a/x" and the note
 	// "a/a/y" onto keys under "a/" that the move empties.
 	t.Run("raw file that moves away", func(t *testing.T) {
-		pool := testutil.ScratchDB(t, slugCaseSchema)
+		pool := testutil.ScratchDB(t, notesSchema(t)...)
 		s := newDeletedCopiesService(pool)
 		ctx := context.Background()
 		if _, err := pool.Exec(ctx, `
@@ -359,7 +359,7 @@ func TestMovePrefixLandingOnARawFileThatStaysUnderICU(t *testing.T) {
 	// the key of "aΣx". The file that stays is told from the one that moves
 	// by its exact name.
 	t.Run("one key, one spelling stays", func(t *testing.T) {
-		pool := testutil.ScratchDBICU(t, "en-US", slugCaseSchema)
+		pool := testutil.ScratchDBICU(t, "en-US", notesSchema(t)...)
 		s := newDeletedCopiesService(pool)
 		ctx := context.Background()
 		if _, err := pool.Exec(ctx, `
@@ -383,7 +383,7 @@ func TestMovePrefixLandingOnARawFileThatStaysUnderICU(t *testing.T) {
 	// a raw file holds. The two notes hold each other in place (an incoming
 	// conflict), so neither lands on it, and the check must not refuse.
 	t.Run("notes held by an incoming conflict", func(t *testing.T) {
-		pool := testutil.ScratchDBICU(t, "en-US", slugCaseSchema)
+		pool := testutil.ScratchDBICU(t, "en-US", notesSchema(t)...)
 		s := newDeletedCopiesService(pool)
 		ctx := context.Background()
 		if _, err := pool.Exec(ctx, `
@@ -433,7 +433,7 @@ func TestMovePrefixRefusesARawChunkOntoOneKeyUnderICU(t *testing.T) {
 			map[string][]string{"a/Σ": {"capital"}, "a/ς": {"final"}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDBICU(t, "en-US", slugCaseSchema)
+			pool := testutil.ScratchDBICU(t, "en-US", notesSchema(t)...)
 			s := newDeletedCopiesService(pool)
 			ctx := context.Background()
 			if _, err := pool.Exec(ctx, c.seed); err != nil {
@@ -456,7 +456,7 @@ func TestMovePrefixRefusesARawChunkOntoOneKeyUnderICU(t *testing.T) {
 // with the prefix "aσ", but "aΣ" alone lowers to "aς", so prefixCut drops
 // the note. The raw "aσσx" moves from "aσ" to "a" as "aσx", onto it.
 func TestMovePrefixRefusesARawChunkOntoANoteWithNoCopyOfThePrefix(t *testing.T) {
-	pool := testutil.ScratchDBICU(t, "en-US", slugCaseSchema)
+	pool := testutil.ScratchDBICU(t, "en-US", notesSchema(t)...)
 	s := newDeletedCopiesService(pool)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
@@ -482,7 +482,7 @@ func TestMovePrefixRefusesARawChunkOntoANoteWithNoCopyOfThePrefix(t *testing.T) 
 // update, after every check; a note and its chunk are saved at the raw
 // file "a/x" and committed; then the move goes on.
 func TestMovePrefixLeavesChunksOfANoteSavedAtARawFile(t *testing.T) {
-	pool := testutil.ScratchDB(t, slugCaseSchema)
+	pool := testutil.ScratchDB(t, notesSchema(t)...)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
         INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('ns', 'a/x', 'raw');
@@ -524,7 +524,7 @@ func TestMovePrefixLeavesChunksOfANoteSavedAtARawFile(t *testing.T) {
 // on a free "bς/x". With "bς/x" named, "bς/Σ/x" moves onto it, and the raw
 // file would land on that note.
 func TestMovePrefixPreviewSeesARawCollisionAnOverwriteMakes(t *testing.T) {
-	pool := testutil.ScratchDBICU(t, "en-US", slugCaseSchema)
+	pool := testutil.ScratchDBICU(t, "en-US", notesSchema(t)...)
 	s := newDeletedCopiesService(pool)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `

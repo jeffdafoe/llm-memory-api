@@ -55,7 +55,7 @@ func keyChunks(t *testing.T, s *Service, sourceFile string) []string {
 }
 
 func TestRawIngestRefusesALiveNotesKey(t *testing.T) {
-	pool := testutil.ScratchDB(t, documentsAndChunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	seedDocument(t, pool, "notes/doc", "# Note\n\nthe note")
 	exec(t, pool, "INSERT INTO memory_chunks (namespace, source_file, heading, chunk_text) VALUES ('ns', 'notes/doc', 'Note', 'the note')")
 	s := &Service{DB: pool, Embedder: fixedEmbedder{}}
@@ -77,7 +77,7 @@ func TestRawIngestRefusesALiveNotesKey(t *testing.T) {
 // there gets the same 409 as on an indexed path; at a free key it is the
 // usual no-op.
 func TestRawIngestAtAnUnindexedPath(t *testing.T) {
-	pool := testutil.ScratchDB(t, documentsAndChunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	seedDocument(t, pool, "context/soul", "# Soul\n\nthe soul")
 	s := &Service{DB: pool, Embedder: fixedEmbedder{}}
 
@@ -100,7 +100,7 @@ func TestRawIngestAtAnUnindexedPath(t *testing.T) {
 // fence's 409 NAMESPACE_DELETED, and says nothing about the namespace's
 // notes.
 func TestRawIngestAtAnUnindexedPathIsFenced(t *testing.T) {
-	pool := testutil.ScratchDB(t, documentsAndChunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	// The name is held by actor 8 now; the route read actor 7.
 	exec(t, pool, "INSERT INTO actors (id, name) VALUES (8, 'ns')")
 	seedDocument(t, pool, "context/soul", "# Soul\n\nthe soul")
@@ -113,7 +113,7 @@ func TestRawIngestAtAnUnindexedPathIsFenced(t *testing.T) {
 }
 
 func TestRawIngestWritesAFreeKey(t *testing.T) {
-	pool := testutil.ScratchDB(t, documentsAndChunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	// A note in another namespace and one at another slug do not own the
 	// key.
 	exec(t, pool, "INSERT INTO documents (namespace, slug, content) VALUES ('other', 'notes/doc', 'x'), ('ns', 'notes/doc2', 'y')")
@@ -126,7 +126,7 @@ func TestRawIngestWritesAFreeKey(t *testing.T) {
 }
 
 func TestRawIngestWritesARetiredNotesKey(t *testing.T) {
-	pool := testutil.ScratchDB(t, documentsAndChunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	id := seedDocument(t, pool, "notes/doc", "# Note\n\nretired")
 	exec(t, pool, "UPDATE documents SET deleted_at = now() WHERE id = $1", id)
 	s := &Service{DB: pool, Embedder: fixedEmbedder{}}
@@ -142,7 +142,7 @@ func TestRawIngestWritesARetiredNotesKey(t *testing.T) {
 // A holder takes the key's lock, a note is saved at the key, and only then
 // is the lock released: the waiting raw ingest must refuse.
 func TestRawIngestChecksForTheNoteAfterTheKeyLock(t *testing.T) {
-	pool := testutil.ScratchDB(t, documentsAndChunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	s := &Service{DB: pool, Embedder: fixedEmbedder{}}
 
 	holder, err := pool.Begin(context.Background())
@@ -189,7 +189,7 @@ func TestRawIngestChecksForTheNoteAfterTheKeyLock(t *testing.T) {
 // A note's re-index (IngestDocument) is not a raw ingest: the key it writes
 // is its own note's.
 func TestIngestDocumentStillWritesItsNotesKey(t *testing.T) {
-	pool := testutil.ScratchDB(t, documentsAndChunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	content := "# Note\n\nlive text"
 	id := seedDocument(t, pool, "notes/doc", content)
 	s := &Service{DB: pool, Embedder: fixedEmbedder{}}
@@ -217,7 +217,7 @@ func (discardExec) Exec(context.Context, string, ...any) (pgconn.CommandTag, err
 // the error into the response. The caller writes in its own namespace
 // (actor 7, "ns"), so no grant is read.
 func TestIngestRouteRefusesALiveNotesKey(t *testing.T) {
-	pool := testutil.ScratchDB(t, documentsAndChunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	exec(t, pool, "INSERT INTO actors (id, name) VALUES (7, 'ns')")
 	seedDocument(t, pool, "notes/doc", "# Note\n\nthe note")
 	seedDocument(t, pool, "context/soul", "# Soul\n\nthe soul")

@@ -66,7 +66,7 @@ type fenceFixture struct {
 // chunk in "shared" per target namespace the move.
 func newFenceFixture(t *testing.T) *fenceFixture {
 	t.Helper()
-	pool := testutil.ScratchDB(t, reindexSchema(t))
+	pool := testutil.ScratchDB(t, reindexSchema(t)...)
 	seed(t, pool,
 		`INSERT INTO actors (id, name) VALUES (2, 'admin'), (5, 'victim'), (7, 'grantee'), (8, '123')`,
 		`INSERT INTO admin_permissions (actor_id, resource, action) VALUES (2, '*', '*')`,

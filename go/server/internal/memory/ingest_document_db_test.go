@@ -11,10 +11,6 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
 )
 
-// documentsAndChunksSchema is the documents columns IngestDocument checks,
-// plus memory_chunks; chunksSchema has both.
-const documentsAndChunksSchema = chunksSchema
-
 // duringEmbed runs its hook inside the embedding call, then answers like
 // fixedEmbedder. The embedding call is the slow step between a background
 // re-index starting and its chunks being written, so a hook here is a
@@ -46,7 +42,7 @@ func exec(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
 }
 
 func TestIngestDocumentWritesALiveNote(t *testing.T) {
-	pool := testutil.ScratchDB(t, documentsAndChunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	content := "# Note\n\nlive text"
 	id := seedDocument(t, pool, "notes/doc", content)
 	s := &Service{DB: pool, Embedder: fixedEmbedder{}}
@@ -63,7 +59,7 @@ func TestIngestDocumentWritesALiveNote(t *testing.T) {
 // The delete lands while the re-index is embedding: after any check the
 // re-index could make up front, before it writes. It must write nothing.
 func TestIngestDocumentSkipsANoteDeletedMidIngest(t *testing.T) {
-	pool := testutil.ScratchDB(t, documentsAndChunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	content := "# Note\n\nabout to be deleted"
 	id := seedDocument(t, pool, "notes/doc", content)
 	s := &Service{DB: pool, Embedder: duringEmbed{hook: func() {
@@ -85,7 +81,7 @@ func TestIngestDocumentSkipsANoteDeletedMidIngest(t *testing.T) {
 // A newer edit lands mid-ingest: this re-index holds the old text and must
 // not overwrite the chunks the newer edit's own re-index writes.
 func TestIngestDocumentSkipsANoteEditedMidIngest(t *testing.T) {
-	pool := testutil.ScratchDB(t, documentsAndChunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	old := "# Note\n\nold text"
 	id := seedDocument(t, pool, "notes/doc", old)
 	s := &Service{DB: pool, Embedder: duringEmbed{hook: func() {
@@ -104,7 +100,7 @@ func TestIngestDocumentSkipsANoteEditedMidIngest(t *testing.T) {
 // A move lands mid-ingest: the chunks go to the note's current slug, not
 // to the slug it had when the re-index started.
 func TestIngestDocumentFollowsANoteMovedMidIngest(t *testing.T) {
-	pool := testutil.ScratchDB(t, documentsAndChunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	content := "# Note\n\nmoving text"
 	id := seedDocument(t, pool, "notes/doc", content)
 	s := &Service{DB: pool, Embedder: duringEmbed{hook: func() {
@@ -129,7 +125,7 @@ func TestIngestDocumentFollowsANoteMovedMidIngest(t *testing.T) {
 // message windows (each carries the day's header line), not the heading
 // chunk prepared for the old slug.
 func TestIngestDocumentReindexesANoteMovedAcrossIndexingRules(t *testing.T) {
-	pool := testutil.ScratchDB(t, documentsAndChunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	var day strings.Builder
 	day.WriteString("Day: 2026-11-24 — Constance Scott\n\n")
 	for i := range 12 {
@@ -168,7 +164,7 @@ func TestIngestDocumentReindexesANoteMovedAcrossIndexingRules(t *testing.T) {
 // A note moved into context/ during the embedding is no longer searched:
 // nothing is written for it.
 func TestIngestDocumentWritesNothingForANoteMovedIntoContext(t *testing.T) {
-	pool := testutil.ScratchDB(t, documentsAndChunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	content := "# Soul\n\nwho I am"
 	id := seedDocument(t, pool, "notes/soul", content)
 	var once sync.Once

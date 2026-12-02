@@ -19,27 +19,14 @@ import (
 // (LLM-919) is behavior a mock cannot show. testutil.ScratchDB says when they
 // run.
 
-// chunksSchema has the memory_chunks columns Ingest writes, the actors
-// Ingest reads for the namespace's actor, and the documents columns a raw
-// Ingest looks up for a live note at its key (and IngestDocument checks).
-// The embedding is text, not pgvector's vector: the lock does not depend on
-// the type, and plain Postgres can then run the tests.
-const chunksSchema = `CREATE TABLE memory_chunks (
-	id serial PRIMARY KEY,
-	namespace text NOT NULL,
-	source_file text NOT NULL,
-	heading text,
-	chunk_text text NOT NULL,
-	embedding text
-);
-CREATE TABLE actors (id integer PRIMARY KEY, name text UNIQUE NOT NULL);
-CREATE TABLE documents (
-	id serial PRIMARY KEY,
-	namespace text NOT NULL,
-	slug text NOT NULL,
-	content text NOT NULL,
-	deleted_at timestamptz
-)`
+// chunksSchema is the production schema (testutil.RealSchema) with the
+// embedding stored as text (testutil.TextEmbeddings), so Ingest runs on a
+// Postgres without pgvector. The per-file lock does not depend on the
+// embedding's type.
+func chunksSchema(t *testing.T) []string {
+	t.Helper()
+	return testutil.TextEmbeddings(t, testutil.RealSchema(t))
+}
 
 // raceIngests is how many ingests of one file run at once.
 const raceIngests = 12
@@ -71,7 +58,7 @@ func raceChunks(t *testing.T, pool *pgxpool.Pool) []string {
 // insert, and several versions stay. The file name alternates case because
 // the lock key lowercases it, as the DELETE does.
 func TestIngestConcurrentKeepsOneVersion(t *testing.T) {
-	pool := testutil.ScratchDB(t, chunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	s := &Service{DB: pool, Embedder: fixedEmbedder{}}
 
 	errs := make([]error, raceIngests)
@@ -116,7 +103,7 @@ func TestIngestConcurrentKeepsOneVersion(t *testing.T) {
 // outside, and an ingest must wait on it until the holder commits, then
 // replace the old version.
 func TestIngestWaitsForTheFileLock(t *testing.T) {
-	pool := testutil.ScratchDB(t, chunksSchema)
+	pool := testutil.ScratchDB(t, chunksSchema(t)...)
 	s := &Service{DB: pool, Embedder: fixedEmbedder{}}
 	ctx := context.Background()
 

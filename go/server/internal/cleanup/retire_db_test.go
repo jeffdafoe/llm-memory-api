@@ -24,48 +24,14 @@ import (
 // on where the note is when the retire runs. testutil.ScratchDB says when
 // they run.
 
-// retireSchema is the tables the decay cleanup and the notes service's
-// move_note, move_folder and delete touch, cut to the columns they use,
-// with production's one-live-note-per-slug index.
-const retireSchema = `
-CREATE TABLE documents (
-	id serial PRIMARY KEY,
-	namespace text NOT NULL,
-	slug text NOT NULL,
-	title text,
-	content text NOT NULL,
-	created_at timestamptz DEFAULT now(),
-	updated_at timestamptz DEFAULT now(),
-	deleted_at timestamptz,
-	created_by_actor_id integer,
-	kind text NOT NULL DEFAULT 'note',
-	last_accessed timestamptz,
-	metadata jsonb,
-	extension text
-);
-CREATE UNIQUE INDEX documents_namespace_lower_slug_active_key ON documents (namespace, LOWER(slug)) WHERE deleted_at IS NULL;
-CREATE TABLE namespace_usage (
-	namespace text PRIMARY KEY,
-	note_count integer NOT NULL DEFAULT 0,
-	total_bytes bigint NOT NULL DEFAULT 0,
-	updated_at timestamptz
-);
-CREATE TABLE memory_chunks (
-	id serial PRIMARY KEY,
-	namespace text NOT NULL,
-	source_file text NOT NULL,
-	heading text,
-	chunk_text text NOT NULL,
-	embedding text
-);
-CREATE TABLE note_synchronization (
-	id serial PRIMARY KEY,
-	actor_id integer NOT NULL,
-	namespace text NOT NULL,
-	slug text NOT NULL,
-	local_path text,
-	UNIQUE (actor_id, namespace, slug)
-);`
+// retireSchema is the production schema (testutil.RealSchema) with the
+// embedding stored as text (testutil.TextEmbeddings): the notes service's
+// move and the memory service's re-index write chunks, and the test
+// Postgres need not have pgvector.
+func retireSchema(t *testing.T) []string {
+	t.Helper()
+	return testutil.TextEmbeddings(t, testutil.RealSchema(t))
+}
 
 // retireSeed is one decay candidate, ns/notes/old ("old text", 8 bytes,
 // untouched for ten years), with two chunks.
@@ -254,7 +220,7 @@ func TestDecayRetiresARenamedNoteAtItsNewKey(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pool := testutil.ScratchDB(t, retireSchema)
+			pool := testutil.ScratchDB(t, retireSchema(t)...)
 			exec(t, pool, retireSeed+`
                 INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('ns', 1, 8);`)
 			var id int
@@ -298,7 +264,7 @@ func TestDecayRetiresARenamedNoteAtItsNewKey(t *testing.T) {
 // file put at the note's old slug since keeps its chunks. The note still
 // counts as retired, as in Node.
 func TestDecayRetireOfANoteDeletedSinceTouchesNothing(t *testing.T) {
-	pool := testutil.ScratchDB(t, retireSchema)
+	pool := testutil.ScratchDB(t, retireSchema(t)...)
 	// Two notes' worth of usage, so a second credit for the deleted note
 	// would show.
 	exec(t, pool, retireSeed+`
@@ -336,7 +302,7 @@ func TestDecayRetireOfANoteDeletedSinceTouchesNothing(t *testing.T) {
 // A credit to a namespace with no usage row gives a row at 0, not a
 // negative one: the INSERT branch of the upsert clamps too.
 func TestCreditWithNoUsageRowGivesZero(t *testing.T) {
-	pool := testutil.ScratchDB(t, retireSchema)
+	pool := testutil.ScratchDB(t, retireSchema(t)...)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, usageSQL, "none", -1, -7); err != nil {
 		t.Fatal(err)

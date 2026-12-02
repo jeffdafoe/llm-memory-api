@@ -11,13 +11,10 @@ import (
 // check is lock behavior a mock cannot show (LLM-931). testutil.ScratchDB
 // says when they run.
 
-// claimSchema is the one table ClaimNamespace reads and locks.
-const claimSchema = "CREATE TABLE documents (id serial PRIMARY KEY, namespace text NOT NULL)"
-
 // A note save still in flight when the claim starts: the claim waits for it
 // to commit and then sees the note.
 func TestClaimNamespaceWaitsForASaveInFlight(t *testing.T) {
-	pool := testutil.ScratchDB(t, claimSchema)
+	pool := testutil.ScratchDB(t, testutil.RealSchema(t)...)
 	ctx := context.Background()
 
 	save, err := pool.Begin(ctx)
@@ -25,7 +22,7 @@ func TestClaimNamespaceWaitsForASaveInFlight(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer save.Rollback(ctx)
-	if _, err := save.Exec(ctx, "INSERT INTO documents (namespace) VALUES ('newcomer')"); err != nil {
+	if _, err := save.Exec(ctx, "INSERT INTO documents (namespace, slug, content) VALUES ('newcomer', 'notes/a', '')"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -60,7 +57,7 @@ func TestClaimNamespaceWaitsForASaveInFlight(t *testing.T) {
 // transaction ends, so it cannot land in the namespace before the actor
 // exists.
 func TestClaimNamespaceHoldsOffALaterSave(t *testing.T) {
-	pool := testutil.ScratchDB(t, claimSchema)
+	pool := testutil.ScratchDB(t, testutil.RealSchema(t)...)
 	ctx := context.Background()
 
 	tx, err := pool.Begin(ctx)
@@ -80,7 +77,7 @@ func TestClaimNamespaceHoldsOffALaterSave(t *testing.T) {
 	var saveErr error
 	go func() {
 		defer close(done)
-		_, saveErr = pool.Exec(ctx, "INSERT INTO documents (namespace) VALUES ('newcomer')")
+		_, saveErr = pool.Exec(ctx, "INSERT INTO documents (namespace, slug, content) VALUES ('newcomer', 'notes/a', '')")
 	}()
 
 	testutil.WaitBlocked(t, pool, done, "the save")

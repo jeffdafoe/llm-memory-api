@@ -99,7 +99,7 @@ func lastAccessedOf(ctx context.Context, t *testing.T, pool *pgxpool.Pool, id in
 // The stamp sets last_accessed on the note a result's id names, where it was
 // NULL, and not on a soft-deleted copy at the same slug.
 func TestSearchStampSetsANullStamp(t *testing.T) {
-	pool := testutil.ScratchDB(t, fallbackSchema)
+	pool := testutil.ScratchDB(t, fallbackSchema(t)...)
 	ctx := stampTestContext(t)
 	var copyID, id int
 	if err := pool.QueryRow(ctx,
@@ -135,7 +135,7 @@ func TestSearchStampSetsANullStamp(t *testing.T) {
 // search's stamp then keeps that later time and does not write its own
 // earlier one.
 func TestSearchStampDoesNotMoveANewerStampBack(t *testing.T) {
-	pool := testutil.ScratchDB(t, fallbackSchema)
+	pool := testutil.ScratchDB(t, fallbackSchema(t)...)
 	ctx := stampTestContext(t)
 	var id int
 	if err := pool.QueryRow(ctx,

@@ -176,7 +176,7 @@ func pgCode(err error) string {
 // returned "deadlock detected"; now it runs again, sees the new actor and
 // clears its created_by.
 func TestActorDeleteRetriesAfterADeadlockWithACreationDB(t *testing.T) {
-	pool := testutil.ScratchDB(t, fullSchema(t))
+	pool := testutil.ScratchDB(t, fullSchema(t)...)
 	seed(t, pool,
 		`INSERT INTO actors (id, name) VALUES (2, 'admin'), (5, 'victim')`,
 		`INSERT INTO admin_permissions (actor_id, resource, action) VALUES (2, '*', '*')`,
@@ -245,7 +245,7 @@ func TestActorDeleteRetriesAfterADeadlockWithACreationDB(t *testing.T) {
 // namespace's notes and waits for the other: a cycle. Before, one delete
 // returned "deadlock detected"; now it runs again after the other commits.
 func TestActorDeletesRetryAfterADeadlockOverNotesDB(t *testing.T) {
-	pool := testutil.ScratchDB(t, fullSchema(t))
+	pool := testutil.ScratchDB(t, fullSchema(t)...)
 	seed(t, pool,
 		`INSERT INTO actors (id, name) VALUES (2, 'admin'), (5, 'a'), (6, 'b')`,
 		`INSERT INTO admin_permissions (actor_id, resource, action) VALUES (2, '*', '*')`,
@@ -263,7 +263,7 @@ func TestActorDeletesRetryAfterADeadlockOverNotesDB(t *testing.T) {
 // it removes the deliveries of its actor's texts, which the other delete
 // holds.
 func TestActorDeletesRetryAfterADeadlockOverChatDB(t *testing.T) {
-	pool := testutil.ScratchDB(t, fullSchema(t))
+	pool := testutil.ScratchDB(t, fullSchema(t)...)
 	seed(t, pool,
 		`INSERT INTO actors (id, name) VALUES (2, 'admin'), (5, 'a'), (6, 'b')`,
 		`INSERT INTO admin_permissions (actor_id, resource, action) VALUES (2, '*', '*')`,
@@ -315,7 +315,7 @@ func runCrossedDeletes(t *testing.T, pool *pgxpool.Pool, pauseOn string) {
 // participant's foreign key. Before, the delete returned that error; now the
 // next attempt removes the new participant too.
 func TestActorDeleteRetriesAfterALateJoinDB(t *testing.T) {
-	pool := testutil.ScratchDB(t, fullSchema(t))
+	pool := testutil.ScratchDB(t, fullSchema(t)...)
 	seed(t, pool,
 		`INSERT INTO actors (id, name) VALUES (2, 'admin'), (5, 'victim'), (7, 'other'), (8, 'joiner')`,
 		`INSERT INTO admin_permissions (actor_id, resource, action) VALUES (2, '*', '*')`,
@@ -387,7 +387,7 @@ func (t failingTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.Co
 // victimWithNote seeds actor 5 with one note in its namespace.
 func victimWithNote(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	pool := testutil.ScratchDB(t, fullSchema(t))
+	pool := testutil.ScratchDB(t, fullSchema(t)...)
 	seed(t, pool,
 		`INSERT INTO actors (id, name) VALUES (2, 'admin'), (5, 'victim')`,
 		`INSERT INTO admin_permissions (actor_id, resource, action) VALUES (2, '*', '*')`,

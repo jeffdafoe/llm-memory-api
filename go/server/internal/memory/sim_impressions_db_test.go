@@ -21,52 +21,16 @@ import (
 // are indexed and found by a recall-style search, and every other context/
 // note stays out of search.
 
-// simSearchSchema has what ingest and Search read: memory_chunks with its
-// full-text column and trigger, the documents columns the scoring joins
-// (kind as the notes service sets it), and the two agent tables policyFor
-// reads. pgvector's <=> is replaced by an operator on text that gives
-// distance 0, so the tests run on plain Postgres; they check which notes
-// come back, not how they rank.
-const simSearchSchema = `
-CREATE TABLE memory_chunks (
-	id serial PRIMARY KEY,
-	namespace text NOT NULL,
-	source_file text NOT NULL,
-	heading text,
-	chunk_text text NOT NULL,
-	embedding text,
-	tsv tsvector
-);
-CREATE FUNCTION memory_chunks_tsv_trigger() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-	NEW.tsv := to_tsvector('english', NEW.chunk_text);
-	RETURN NEW;
-END $$;
-CREATE TRIGGER trg_memory_chunks_tsv BEFORE INSERT OR UPDATE OF chunk_text ON memory_chunks
-	FOR EACH ROW EXECUTE FUNCTION memory_chunks_tsv_trigger();
+// simSearchSchema is chunksSchema with pgvector's <=> replaced by an
+// operator on text that gives distance 0, so the tests run on plain
+// Postgres; they check which notes come back, not how they rank.
+func simSearchSchema(t *testing.T) []string {
+	t.Helper()
+	return append(chunksSchema(t), `
 CREATE FUNCTION fake_cosine_distance(text, text) RETURNS double precision
 	LANGUAGE sql IMMUTABLE AS 'SELECT 0.0::double precision';
-CREATE OPERATOR <=> (LEFTARG = text, RIGHTARG = text, FUNCTION = fake_cosine_distance);
-CREATE TABLE documents (
-	id serial PRIMARY KEY,
-	namespace text NOT NULL,
-	slug text NOT NULL,
-	content text NOT NULL,
-	kind text NOT NULL DEFAULT 'note',
-	metadata jsonb,
-	created_at timestamptz NOT NULL DEFAULT now(),
-	updated_at timestamptz,
-	last_accessed timestamptz,
-	deleted_at timestamptz
-);
-CREATE TABLE actors (
-	id serial PRIMARY KEY,
-	name text NOT NULL
-);
-CREATE TABLE agent_configuration (
-	actor_id integer PRIMARY KEY REFERENCES actors (id),
-	dream_mode text NOT NULL DEFAULT 'none'
-)`
+CREATE OPERATOR <=> (LEFTARG = text, RIGHTARG = text, FUNCTION = fake_cosine_distance);`)
+}
 
 // searchConfigStore holds every key loadSearchConfig reads: the shipped
 // defaults, with no decay, no floor and no access boost.
@@ -140,7 +104,7 @@ func recall(t *testing.T, s *Service, namespace, query string) []string {
 }
 
 func TestSimImpressionsAreIndexedAndRecalled(t *testing.T) {
-	pool := testutil.ScratchDB(t, simSearchSchema)
+	pool := testutil.ScratchDB(t, simSearchSchema(t)...)
 	seedAgent(t, pool, "zbbs-hannah", "sim")
 	seedAgent(t, pool, "zbbs-josiah", "sim")
 	seedAgent(t, pool, "wendy", "companion")
@@ -226,7 +190,7 @@ func TestSimImpressionsAreIndexedAndRecalled(t *testing.T) {
 // (the REST ingest route) make that check.
 func TestSimImpressionNotWrittenWhenTheAgentStopsBeingSimMidIngest(t *testing.T) {
 	for _, guarded := range []bool{true, false} {
-		pool := testutil.ScratchDB(t, simSearchSchema)
+		pool := testutil.ScratchDB(t, simSearchSchema(t)...)
 		seedAgent(t, pool, "zbbs-hannah", "sim")
 		content := "# Josiah Thorne\n\nThe blacksmith."
 		// The plain Ingest writes a raw file, at a key with no note: a live
@@ -261,7 +225,7 @@ func TestSimImpressionNotWrittenWhenTheAgentStopsBeingSimMidIngest(t *testing.T)
 // (LLM-1080): it writes nothing, as above, and answers 409 NOTE_OWNS_KEY
 // as the write path would, and the impression's chunks stay as they were.
 func TestRawIngestAtAnImpressionWhenTheAgentStopsBeingSimMidIngest(t *testing.T) {
-	pool := testutil.ScratchDB(t, simSearchSchema)
+	pool := testutil.ScratchDB(t, simSearchSchema(t)...)
 	seedAgent(t, pool, "zbbs-hannah", "sim")
 	seedNote(t, pool, "zbbs-hannah", "context/people/josiah-thorne", "# Josiah Thorne\n\nThe blacksmith.")
 	exec(t, pool, "INSERT INTO memory_chunks (namespace, source_file, heading, chunk_text) VALUES ('zbbs-hannah', 'context/people/josiah-thorne', 'Josiah Thorne', 'the note')")
@@ -289,7 +253,7 @@ func TestRawIngestAtAnImpressionWhenTheAgentStopsBeingSimMidIngest(t *testing.T)
 // so the ingest stops after its final check and before it writes. A mode
 // change started then must wait until the ingest commits.
 func TestSimModeChangeWaitsForTheChunkWrite(t *testing.T) {
-	pool := testutil.ScratchDB(t, simSearchSchema)
+	pool := testutil.ScratchDB(t, simSearchSchema(t)...)
 	seedAgent(t, pool, "zbbs-hannah", "sim")
 	content := "# Josiah Thorne\n\nThe blacksmith."
 	id := seedNote(t, pool, "zbbs-hannah", "context/people/josiah-thorne", content)
