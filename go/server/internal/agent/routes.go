@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/attempts"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/auth"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
@@ -53,6 +54,8 @@ type Routes struct {
 	// Agents is the virtual-agent service behind /agent/tick and
 	// /agent/rate-limit.
 	Agents VirtualAgents
+	// Logins limits wrong passphrase guesses.
+	Logins *attempts.LoginGuard
 	// Now is the clock for session expiry and the prune cutoff; nil is
 	// time.Now.
 	Now func() time.Time
@@ -176,6 +179,15 @@ func (rt *Routes) login(w http.ResponseWriter, r *http.Request) error {
 	}
 	subsystem = sanitize.Identifier(subsystem)
 
+	address := httpapi.ClientAddress(r)
+	try, retryAfter := rt.Logins.Begin(r.Context(), attempts.Passphrase, agent, address)
+	if try == nil {
+		rt.logAgent("login-limited", logger.Fields{{Key: "agent", Value: agent}, {Key: "address", Value: address}})
+		httpapi.WriteRateLimited(w, retryAfter)
+		return nil
+	}
+	defer try.Release()
+
 	// The join to agent_configuration makes sure the actor really is an
 	// agent: a web-only account could have a token_hash too.
 	var (
@@ -189,6 +201,7 @@ func (rt *Routes) login(w http.ResponseWriter, r *http.Request) error {
          WHERE a.name = $1 AND a.token_hash IS NOT NULL`, agent).Scan(&actorID, &name, &hash, &salt, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		auth.Hash(passphrase, dummySalt)
+		try.Failed()
 		rt.logAgent("login-failed", logger.Fields{{Key: "agent", Value: agent}})
 		httpapi.WriteError(w, http.StatusForbidden, "INVALID_CREDENTIALS", "Invalid agent or passphrase")
 		return nil
@@ -200,10 +213,15 @@ func (rt *Routes) login(w http.ResponseWriter, r *http.Request) error {
 		return auth.ErrNullSalt
 	}
 	if !auth.VerifyLoose(passphrase, *salt, *hash) {
+		try.Failed()
 		rt.logAgent("login-failed", logger.Fields{{Key: "agent", Value: agent}})
 		httpapi.WriteError(w, http.StatusForbidden, "INVALID_CREDENTIALS", "Invalid agent or passphrase")
 		return nil
 	}
+	try.Succeeded()
+	// request_log then names the agent on this login's row, which is how the
+	// guard knows the address after a restart (attempts.LoginGuard.LoadKnown).
+	httpapi.StateOf(r).ActorID = actorID
 
 	// The token is stored as a PBKDF2 hash (at rest) and a SHA-256 lookup
 	// hash (an indexed lookup, so a request verifies one row).

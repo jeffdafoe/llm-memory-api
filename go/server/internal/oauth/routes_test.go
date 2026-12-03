@@ -19,6 +19,7 @@ import (
 	"github.com/pashagolub/pgxmock/v6"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/attempts"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/auth"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
@@ -71,7 +72,7 @@ func newHarness(t *testing.T) *harness {
 	store := config.NewStore()
 	store.Set("mcp_oauth_bearer_secret", testSecret)
 	cache := actors.NewCache(mock)
-	rt := New(mock, store, cache, fakeKeys{}, logger.New(mock, cache, ""), "")
+	rt := New(mock, store, cache, fakeKeys{}, logger.New(mock, cache, ""), attempts.NewLoginGuard(nil), "")
 	rt.verifyPassword = fakeVerify
 	mux := httpapi.NewRawMux("", http.HandlerFunc(httpapi.NotFound))
 	rt.Register(mux)
@@ -510,16 +511,31 @@ func TestLoginRefusesAgentNameClient(t *testing.T) {
 	}
 }
 
-func TestFiveTriesPerAgentName(t *testing.T) {
+func TestWrongGuessesBlockOneAddressForOneName(t *testing.T) {
 	hs := newHarness(t)
 	_, challenge := pkce()
 	params := authorizeParams(cimdClientID, challenge, nil)
-	for i := 0; i < 5; i++ {
-		hs.login(params, "alice", fmt.Sprintf("guess-%d", i), "")
+	// Correct logins do not count.
+	for i := 0; i < 10; i++ {
+		if rec := hs.login(params, "alice", password, "192.0.2.77"); rec.Code != http.StatusSeeOther {
+			t.Fatalf("login %d: %d", i, rec.Code)
+		}
 	}
-	blocked := hs.login(params, "alice", password, "")
-	if blocked.Code != 429 || !strings.Contains(blocked.Body.String(), "Too many tries. Wait 15 minutes and try again.") || blocked.Header().Get("Retry-After") != "900" {
+	for i := 0; i < 5; i++ {
+		if rec := hs.login(params, "alice", "guess", "192.0.2.77"); rec.Code != 401 {
+			t.Fatalf("guess %d: %d", i, rec.Code)
+		}
+	}
+	blocked := hs.login(params, "alice", password, "192.0.2.77")
+	if blocked.Code != 429 || !strings.Contains(blocked.Body.String(), "Too many tries. Wait 15 minutes and try again.") || blocked.Header().Get("Retry-After") == "" {
 		t.Fatalf("%d %v", blocked.Code, blocked.Header())
+	}
+	// The owner at another address is not affected, nor is another account.
+	if rec := hs.login(params, "alice", password, "192.0.2.78"); rec.Code != http.StatusSeeOther {
+		t.Fatalf("other address: %d", rec.Code)
+	}
+	if rec := hs.login(params, "bob", password, "192.0.2.77"); rec.Code != http.StatusSeeOther {
+		t.Fatalf("other account: %d", rec.Code)
 	}
 }
 

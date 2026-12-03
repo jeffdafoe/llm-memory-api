@@ -42,6 +42,8 @@ type Routes struct {
 	Mail        *mail.Service
 	Notes       *notes.Service
 	Moderator   Moderator
+	// Logins limits wrong password guesses.
+	Logins *attempts.LoginGuard
 	// BaseURL is BASE_URL; empty means the request's own http://host.
 	BaseURL string
 	// Now is the clock for session expiry; nil is time.Now.

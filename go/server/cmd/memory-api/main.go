@@ -97,6 +97,23 @@ func run() error {
 	}
 
 	services := server.NewServices(pool, store, server.LogDir())
+	// At start and every hour, in the background: the addresses matter only
+	// once an account has many wrong guesses, and a failed read must not stop
+	// the server.
+	go func() {
+		for {
+			db.Background(func(ctx context.Context) {
+				if err := services.Logins.LoadKnown(ctx, pool); err != nil {
+					services.Log.Errorf("login limits: read the known addresses: %v", err)
+				}
+			})
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Hour):
+			}
+		}
+	}()
 	// Started after the config load and before the listener, as in Node.
 	if err := services.Agents.StartErrorPing(ctx); err != nil {
 		return err
