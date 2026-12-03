@@ -28,6 +28,9 @@ type State struct {
 	ActorID            int    // 0 when not authenticated
 	AuthenticatedAgent string
 	AuthenticatedUser  *User
+	// Superadmin is set only for a web session whose account holds the
+	// superadmin grant. It stays false when that could not be checked.
+	Superadmin bool
 
 	// Set by the /mcp middleware.
 	MCPAgent       string

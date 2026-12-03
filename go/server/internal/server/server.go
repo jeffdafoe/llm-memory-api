@@ -128,6 +128,8 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 			Sessions: sessions,
 			APIKeys:  keys,
 			Errorf:   log.Errorf,
+
+			Superadmin: admin.IsSuperadmin,
 		},
 		MCPAuth:     auth.NewMCPAuth(conn, store, keys, bc),
 		Namespaces:  namespaces,
@@ -149,28 +151,34 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 			Chat: chatService, Mail: mailService, Visibility: vis, Discussions: discussions,
 		},
 	}
-	hub.Validate = adminTokenValidator(s.SessionAuth, sessions, log.Errorf)
+	hub.Validate = adminTokenValidator(s.SessionAuth, sessions, admin, log.Errorf)
 	return s
 }
 
 // adminTokenValidator is events.js's validateAdminToken: the middleware's
 // cached admin user for the token, else a web session looked up (and slid)
-// as validateSessionToken does. A lookup error is written to stderr and
-// refuses the token.
-func adminTokenValidator(cache *auth.SessionAuth, sessions *auth.Sessions, errorf func(string, ...any)) events.TokenValidator {
-	return func(ctx context.Context, token string) (string, bool) {
-		if user, ok := cache.CachedUser(token); ok {
-			return user.Username, true
+// as validateSessionToken does. Only a superadmin receives events. A lookup
+// error is written to stderr and refuses the token.
+func adminTokenValidator(cache *auth.SessionAuth, sessions *auth.Sessions, admin *permissions.Admin, errorf func(string, ...any)) events.TokenValidator {
+	return func(ctx context.Context, token string) (events.Viewer, bool) {
+		user, ok := cache.CachedUser(token)
+		if !ok {
+			row, err := sessions.Validate(ctx, token, auth.SessionKindWeb)
+			if err != nil {
+				errorf("WebSocket auth error: %s", err)
+				return events.Viewer{}, false
+			}
+			if row == nil {
+				return events.Viewer{}, false
+			}
+			user = httpapi.User{ID: row.ActorID, Username: row.Name}
 		}
-		row, err := sessions.Validate(ctx, token, auth.SessionKindWeb)
+		super, err := admin.IsSuperadmin(ctx, user.ID)
 		if err != nil {
 			errorf("WebSocket auth error: %s", err)
-			return "", false
+			return events.Viewer{}, false
 		}
-		if row == nil {
-			return "", false
-		}
-		return row.Name, true
+		return events.Viewer{Username: user.Username, Events: super}, true
 	}
 }
 

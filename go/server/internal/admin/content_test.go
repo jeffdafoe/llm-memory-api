@@ -245,11 +245,22 @@ func TestJSGroupsKeyOrder(t *testing.T) {
 
 func TestReindexStatusAndClear(t *testing.T) {
 	h, mock := newContent(t)
-	grants(mock, 1, "notes", "read", "notes", "write")
+	grants(mock, 1, "*", "*")
 	rec := serve(h, asUser(1, "/v1/admin/notes/reindex-status", `{}`))
 	check(t, "idle", rec, 200, `{"running":false}`)
 	rec = serve(h, asUser(1, "/v1/admin/notes/reindex-clear", `{}`))
 	check(t, "clear", rec, 200, `{"ok":true}`)
+	testutil.WaitMet(t, mock)
+}
+
+// The notes grants an ordinary account has do not reach the reindex routes,
+// which cover every account's notes.
+func TestReindexNeedsSuperadmin(t *testing.T) {
+	h, mock := newContent(t)
+	grants(mock, 1, "notes", "delete")
+	for _, path := range []string{"reindex", "reindex-status", "reindex-clear"} {
+		check(t, path, serve(h, asUser(1, "/v1/admin/notes/"+path, `{}`)), 403, errorBody("FORBIDDEN", "Insufficient permissions"))
+	}
 	testutil.WaitMet(t, mock)
 }
 
@@ -279,7 +290,7 @@ func expectReindexRun(mock pgxmock.PgxPoolIface) {
 // finished another can start.
 func TestReindexRunsWhenTheAnswerFails(t *testing.T) {
 	h, mock := newContent(t)
-	grants(mock, 1, "notes", "write", "notes", "read")
+	grants(mock, 1, "*", "*")
 	expectReindexRun(mock)
 	h.ServeHTTP(&failingWriter{header: http.Header{}}, asUser(1, "/v1/admin/notes/reindex", `{}`))
 	testutil.WaitMet(t, mock)
@@ -319,9 +330,9 @@ func TestDiscussionCreateParticipantsShape(t *testing.T) {
 // runs on the detached context.
 func TestWriteFinishesAfterDisconnect(t *testing.T) {
 	h, mock := newContent(t)
-	grants(mock, 1, "notes", "write")
-	mock.ExpectExec("DELETE FROM note_synchronization").WithArgs(jsutil.Number("5")).WillReturnResult(pgxmock.NewResult("DELETE", 1))
-	mock.ExpectExec("DELETE FROM note_synchronization").WithArgs(jsutil.Number("6")).WillReturnResult(pgxmock.NewResult("DELETE", 1))
+	grants(mock, 1, "*", "*")
+	mock.ExpectExec("DELETE FROM note_synchronization").WithArgs(jsutil.Number("5"), (*int)(nil)).WillReturnResult(pgxmock.NewResult("DELETE", 1))
+	mock.ExpectExec("DELETE FROM note_synchronization").WithArgs(jsutil.Number("6"), (*int)(nil)).WillReturnResult(pgxmock.NewResult("DELETE", 1))
 	// The first request loads the admin grants; the second, cancelled before
 	// it is served, finds them cached.
 	serve(h, asUser(1, "/v1/admin/notes/sync/delete", `{"id":5}`))

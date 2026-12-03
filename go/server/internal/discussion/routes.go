@@ -384,10 +384,11 @@ func (rt *Routes) list(w http.ResponseWriter, r *http.Request) error {
 	defer cancel()
 	s := rt.Service
 
-	// An agent session lists its own discussions; the agent field is read
-	// only for an admin.
-	scoped := httpapi.StateOf(r).AuthenticatedAgent
-	if scoped == "" {
+	// A caller lists its own discussions; the agent field is read only for
+	// a superadmin, who lists every discussion without it.
+	super := httpapi.StateOf(r).Superadmin
+	scoped := httpapi.OwnAccount(r)
+	if super {
 		agent, err := httpapi.AgentField(f, "agent")
 		if err != nil {
 			return err
@@ -399,7 +400,7 @@ func (rt *Routes) list(w http.ResponseWriter, r *http.Request) error {
                  JOIN actors ac ON ac.id = d.created_by_actor_id`
 	var params []any
 	var conditions []string
-	if scoped != "" {
+	if scoped != "" || !super {
 		actor, err := s.Actors.RequireByName(ctx, scoped)
 		if err != nil {
 			return err
@@ -426,7 +427,7 @@ func (rt *Routes) list(w http.ResponseWriter, r *http.Request) error {
 	if raw := f.Raw("status"); raw != nil {
 		fields = append(fields, field("status", status))
 	}
-	if scoped != "" || f.Raw("agent") != nil || httpapi.StateOf(r).AuthenticatedAgent != "" {
+	if scoped != "" || f.Raw("agent") != nil {
 		fields = append(fields, field("agent", scoped))
 	}
 	s.log("list", append(fields, field("count", len(discussions))))
@@ -436,7 +437,7 @@ func (rt *Routes) list(w http.ResponseWriter, r *http.Request) error {
 }
 
 // participantOf reports whether the agent is any kind of participant (the
-// status and vote/status check for an agent session).
+// status and vote/status check for every caller but a superadmin).
 func (s *Service) participantOf(ctx context.Context, discussionID any, agent string) (bool, error) {
 	actor, err := s.Actors.RequireByName(ctx, agent)
 	if err != nil {
@@ -476,8 +477,8 @@ func (rt *Routes) status(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if agent := httpapi.StateOf(r).AuthenticatedAgent; agent != "" {
-		ok, err := s.participantOf(ctx, id.Param(), agent)
+	if !httpapi.StateOf(r).Superadmin {
+		ok, err := s.participantOf(ctx, id.Param(), httpapi.OwnAccount(r))
 		if err != nil {
 			return err
 		}
@@ -1007,8 +1008,8 @@ func (rt *Routes) voteStatus(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if agent := httpapi.StateOf(r).AuthenticatedAgent; agent != "" {
-		ok, err := s.participantOf(ctx, discussionID, agent)
+	if !httpapi.StateOf(r).Superadmin {
+		ok, err := s.participantOf(ctx, discussionID, httpapi.OwnAccount(r))
 		if err != nil {
 			return err
 		}

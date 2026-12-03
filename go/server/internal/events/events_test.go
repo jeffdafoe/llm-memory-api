@@ -17,13 +17,14 @@ import (
 )
 
 // newTestHub serves IsUpgrade requests with a hub that accepts the token
-// "good" as user "admin".
+// "good" as user "admin", who receives events, and "quiet" as one who does
+// not.
 func newTestHub(t *testing.T, every time.Duration) (*Hub, *httptest.Server, *[]string) {
 	t.Helper()
 	var mu sync.Mutex
 	var logged []string
-	h := NewHub(func(_ context.Context, token string) (string, bool) {
-		return "admin", token == "good"
+	h := NewHub(func(_ context.Context, token string) (Viewer, bool) {
+		return Viewer{Username: "admin", Events: token == "good"}, token == "good" || token == "quiet"
 	}, func(format string, args ...any) {
 		mu.Lock()
 		logged = append(logged, format)
@@ -145,6 +146,27 @@ func TestEveryClientGetsEachEvent(t *testing.T) {
 		t.Errorf("close handshake: %v", err)
 	}
 	waitFor(t, "close to unregister", func() bool { return h.Clients() == 1 })
+}
+
+// A viewer without Events gets the welcome message and no event.
+func TestViewerWithoutEvents(t *testing.T) {
+	h, srv, _ := newTestHub(t, time.Hour)
+	quiet := dial(t, srv, "bearer", "quiet")
+	good := dial(t, srv, "bearer", "good")
+	readText(t, quiet)
+	readText(t, good)
+	h.Broadcast("e", 1)
+	if got := readText(t, good); got != `{"event":"e","data":1}` {
+		t.Errorf("got %s", got)
+	}
+	if n := h.Clients(); n != 2 {
+		t.Errorf("%d clients, want 2", n)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, msg, err := quiet.Read(ctx); err == nil {
+		t.Errorf("received %s", msg)
+	}
 }
 
 func TestBroadcastWithNoClientEncodesNothing(t *testing.T) {

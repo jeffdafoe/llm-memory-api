@@ -61,7 +61,7 @@ func awaitReindex(t *testing.T, h http.Handler) string {
 // are deleted.
 func TestReindexWithoutTheEnrichmentKey(t *testing.T) {
 	h, mock := newContentWith(t, func(rt *ContentRoutes) { rt.Config = config.NewStore() })
-	grants(mock, 1, "notes", "write", "notes", "read")
+	grants(mock, 1, "*", "*")
 	expectReindexRun(mock)
 	check(t, "start", serve(h, asUser(1, "/v1/admin/notes/reindex", `{}`)), 200, `{"started":true}`)
 	testutil.WaitMet(t, mock)
@@ -84,7 +84,7 @@ func TestReindexEnrichesEachNote(t *testing.T) {
 		rt.Memory = &memory.Service{}
 		rt.Notes.Enricher = enricher
 	})
-	grants(mock, 1, "notes", "write", "notes", "read")
+	grants(mock, 1, "*", "*")
 	mock.ExpectExec("DELETE FROM memory_chunks").WillReturnResult(pgxmock.NewResult("DELETE", 0))
 	untitled := (*string)(nil)
 	titled := "B"

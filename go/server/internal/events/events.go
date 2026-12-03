@@ -1,7 +1,7 @@
 // Package events is Node's services/events.js: the admin dashboard's live
 // event feed. Agents' API calls (activity start, a chat message, a note save)
-// broadcast events, and the Hub pushes each one to every admin browser
-// connected to the /admin/ws WebSocket.
+// broadcast events, and the Hub pushes each one to the browsers connected to
+// the /admin/ws WebSocket whose account receives events (Viewer).
 package events
 
 import (
@@ -45,9 +45,18 @@ const sendQueue = 1024
 // the go-server note).
 const pingWait = 10 * time.Second
 
-// TokenValidator is validateAdminToken: the admin user name for a web
-// session token, or ok false.
-type TokenValidator func(ctx context.Context, token string) (username string, ok bool)
+// Viewer is the account behind a connection.
+type Viewer struct {
+	Username string
+	// Events is whether the account receives broadcast events. Without it
+	// the connection stays open and gets only the welcome message, because
+	// the dashboard reconnects for ever when it is refused.
+	Events bool
+}
+
+// TokenValidator is validateAdminToken: the account of a web session token,
+// or ok false.
+type TokenValidator func(ctx context.Context, token string) (viewer Viewer, ok bool)
 
 // Hub holds the connected admin clients. Its zero value has no validator and
 // refuses every connection; NewHub is the usual constructor.
@@ -69,8 +78,9 @@ func NewHub(validate TokenValidator, errorf func(format string, args ...any)) *H
 }
 
 type client struct {
-	conn *websocket.Conn
-	send chan []byte
+	conn   *websocket.Conn
+	send   chan []byte
+	events bool // Viewer.Events
 	// alive is the WeakMap of events.js: set on connect and on each pong,
 	// cleared when a ping goes out. It is atomic so the reader, which sets
 	// it from inside coder/websocket's read lock, never waits for h.mu.
@@ -96,16 +106,16 @@ type envelope struct {
 }
 
 // Broadcast sends {"event": event, "data": data} as JSON.stringify writes it
-// to every open client. With no client connected nothing is encoded, as in
-// Node. data must keep JavaScript's key order: a struct, logger.Fields or
-// another ordered type, never a Go map.
+// to every open client that receives events. With no client connected nothing
+// is encoded, as in Node. data must keep JavaScript's key order: a struct,
+// logger.Fields or another ordered type, never a Go map.
 func (h *Hub) Broadcast(event string, data any) {
 	for _, c := range h.broadcast(event, data) {
 		c.stop()
 	}
 }
 
-// broadcast queues the message for every client under h.mu and returns the
+// broadcast queues the message for those clients under h.mu and returns the
 // clients whose queue was full, removed from the set, for the caller to stop
 // after the lock is released.
 func (h *Hub) broadcast(event string, data any) (dropped []*client) {
@@ -120,6 +130,9 @@ func (h *Hub) broadcast(event string, data any) (dropped []*client) {
 		return nil
 	}
 	for c := range h.clients {
+		if !c.events {
+			continue
+		}
 		// The send never blocks; a client whose queue is full is dropped.
 		select {
 		case c.send <- msg:

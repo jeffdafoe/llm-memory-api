@@ -88,9 +88,10 @@ func (h *Hub) ServeUpgrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	username, ok := "", false
+	var viewer Viewer
+	ok := false
 	if token := bearerToken(r); token != "" && h.Validate != nil {
-		username, ok = h.Validate(r.Context(), token)
+		viewer, ok = h.Validate(r.Context(), token)
 	}
 	if !ok {
 		writeRaw(w, "HTTP/1.1 401 Unauthorized\r\n\r\n")
@@ -112,7 +113,7 @@ func (h *Hub) ServeUpgrade(w http.ResponseWriter, r *http.Request) {
 	if protocol != "" {
 		subprotocols = []string{protocol}
 	}
-	c := &client{send: make(chan []byte, sendQueue), done: make(chan struct{})}
+	c := &client{send: make(chan []byte, sendQueue), done: make(chan struct{}), events: viewer.Events}
 	c.alive.Store(true)
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		Subprotocols: subprotocols,
@@ -133,7 +134,7 @@ func (h *Hub) ServeUpgrade(w http.ResponseWriter, r *http.Request) {
 	}
 	c.conn = conn
 
-	welcome, err := jsonutil.Marshal(envelope{Event: "connected", Data: welcomeData{User: username}})
+	welcome, err := jsonutil.Marshal(envelope{Event: "connected", Data: welcomeData{User: viewer.Username}})
 	if err != nil {
 		conn.CloseNow()
 		return

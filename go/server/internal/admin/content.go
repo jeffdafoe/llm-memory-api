@@ -37,10 +37,12 @@ func (rt *ContentRoutes) Register(mux *httpapi.RawMux) {
 	rt.Handle(mux, "/admin/notes/move-prefix", "notes", "write", "notes-move-prefix", rt.notesMovePrefix)
 	rt.Handle(mux, "/admin/notes/search", "notes", "read", "notes-search", rt.notesSearch)
 	rt.Handle(mux, "/admin/notes/namespaces", "notes", "read", "notes-namespaces", rt.notesNamespaces)
-	rt.Handle(mux, "/admin/notes/reindex", "notes", "write", "notes-reindex", rt.notesReindex)
+	// The reindex covers every account's notes, so its routes need the
+	// superadmin grant (*:*).
+	rt.Handle(mux, "/admin/notes/reindex", "*", "*", "notes-reindex", rt.notesReindex)
 	// These two have no adminRoute wrapper in Node: nothing in them throws.
-	mux.Handle(http.MethodPost, "/admin/notes/reindex-status", detach(rt.Admin.RequirePerm("notes", "read", http.HandlerFunc(rt.notesReindexStatus))))
-	mux.Handle(http.MethodPost, "/admin/notes/reindex-clear", detach(rt.Admin.RequirePerm("notes", "write", http.HandlerFunc(rt.notesReindexClear))))
+	mux.Handle(http.MethodPost, "/admin/notes/reindex-status", detach(rt.Admin.RequirePerm("*", "*", http.HandlerFunc(rt.notesReindexStatus))))
+	mux.Handle(http.MethodPost, "/admin/notes/reindex-clear", detach(rt.Admin.RequirePerm("*", "*", http.HandlerFunc(rt.notesReindexClear))))
 	rt.Handle(mux, "/admin/notes/usage", "notes", "read", "notes-usage", rt.notesUsage)
 	rt.Handle(mux, "/admin/notes/sync/list", "notes", "read", "sync-list", rt.syncList)
 	rt.Handle(mux, "/admin/notes/sync/save", "notes", "write", "sync-save", rt.syncSave)

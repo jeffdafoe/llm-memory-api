@@ -60,8 +60,8 @@ type fenceFixture struct {
 }
 
 // The actors: 2 "admin" (superadmin, write access to every namespace),
-// 5 "victim" (the one deleted), 7 "grantee" (the target of grants, shares
-// and sync mappings), 8 "123" (a name a JSON number in a request matches).
+// 5 "victim" (the one deleted), 7 "grantee" (the target of grants and
+// shares), 8 "123" (a name a JSON number in a request matches).
 // A pending access request serves the invite approval, and a note with a
 // chunk in "shared" per target namespace the move.
 func newFenceFixture(t *testing.T) *fenceFixture {
@@ -137,7 +137,7 @@ var fenceWriters = []fenceWriter{
 	{
 		name: "sync mapping",
 		write: func(ctx context.Context, fx *fenceFixture, ns string, _ int) error {
-			r := request(`{"actor_id":7,"namespace":"` + ns + `","local_path":"C:/sync"}`)
+			r := request(`{"actor_id":2,"namespace":"` + ns + `","local_path":"C:/sync"}`)
 			return runHandler(ctx, fx.content.syncSave, r)
 		},
 		rows: []string{`SELECT count(*) FROM note_synchronization WHERE namespace = $1`},
@@ -203,7 +203,7 @@ var fenceWriters = []fenceWriter{
 var numericSyncWriter = fenceWriter{
 	name: "sync mapping with a numeric namespace",
 	write: func(ctx context.Context, fx *fenceFixture, _ string, _ int) error {
-		r := request(`{"actor_id":7,"namespace":123,"local_path":"C:/sync"}`)
+		r := request(`{"actor_id":2,"namespace":123,"local_path":"C:/sync"}`)
 		return runHandler(ctx, fx.content.syncSave, r)
 	},
 	rows: []string{`SELECT count(*) FROM note_synchronization WHERE namespace = $1`},

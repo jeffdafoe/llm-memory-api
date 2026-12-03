@@ -92,7 +92,10 @@ func TestSendFieldTypes(t *testing.T) {
 		`{"from_agent":5}`:                "from_agent must be a string",
 	}
 	for body, want := range cases {
-		err := rt.send(httptest.NewRecorder(), request(body, ""))
+		// Only a superadmin's from_agent is read as a name.
+		r := request(body, "")
+		httpapi.StateOf(r).Superadmin = true
+		err := rt.send(httptest.NewRecorder(), r)
 		if status(err) != 400 || err.Error() != want {
 			t.Errorf("%s: %v", body, err)
 		}
