@@ -396,8 +396,8 @@ func (s *Service) Save(ctx context.Context, in SaveInput) (SavedNote, error) {
 }
 
 // maxSaveAttempts bounds how often an upsert starts again because the note
-// it found was moved or deleted before its write. A real rename or delete
-// does not repeat that often.
+// it found was moved or deleted before its write, or because another save
+// created the note it did not find. Real writes do not repeat that often.
 const maxSaveAttempts = 3
 
 // save is Save; attempt counts the starts (see the upsert's guard below).
@@ -516,7 +516,7 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int, owners me
 	retry := func() (SavedNote, error) {
 		if attempt == maxSaveAttempts {
 			return SavedNote{}, apierr.New(http.StatusConflict,
-				`Note at slug "`+slug+`" was moved or deleted during the save; save it again.`)
+				`Note at slug "`+slug+`" was created, moved or deleted during the save; save it again.`)
 		}
 		tx.Rollback(context.WithoutCancel(ctx))
 		return s.save(ctx, in, attempt+1, owners)
@@ -577,6 +577,11 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int, owners me
 		if err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				// Another save created the note after the lookup. An upsert
+				// overwrites it.
+				if in.Upsert {
+					return retry()
+				}
 				return SavedNote{}, &DuplicateSlugError{
 					API: apierr.WithCode(http.StatusConflict, "DUPLICATE_SLUG",
 						`Note already exists at slug "`+slug+`" in namespace "`+in.Namespace+`". Use edit_note to update existing notes, or pass upsert:true to overwrite.`),
