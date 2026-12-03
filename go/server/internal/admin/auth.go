@@ -92,7 +92,7 @@ func (rt *Routes) login(w http.ResponseWriter, r *http.Request) {
 	}
 	if account == nil {
 		try.Failed()
-		rt.LogAdmin("login_failed", logger.Fields{{Key: "username", Value: username}})
+		rt.LogAdmin("login_failed", logger.Fields{{Key: "username", Value: username}, {Key: "address", Value: address}})
 		httpapi.WriteError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Invalid username or password")
 		return
 	}
@@ -357,8 +357,6 @@ func (rt *Routes) changePassword(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, http.StatusBadRequest, "INVALID_CREDENTIALS", "Current password is incorrect")
 		return
 	}
-
-	try.Succeeded()
 
 	newSalt := auth.GenerateSalt()
 	newHash, err := auth.HashPassword(next, newSalt)

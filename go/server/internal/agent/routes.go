@@ -197,7 +197,7 @@ func (rt *Routes) login(w http.ResponseWriter, r *http.Request) error {
 	if errors.Is(err, pgx.ErrNoRows) {
 		auth.SpendPasswordTime(passphrase)
 		try.Failed()
-		rt.logAgent("login-failed", logger.Fields{{Key: "agent", Value: agent}})
+		rt.logAgent("login-failed", logger.Fields{{Key: "agent", Value: agent}, {Key: "address", Value: address}})
 		httpapi.WriteError(w, http.StatusForbidden, "INVALID_CREDENTIALS", "Invalid agent or passphrase")
 		return nil
 	}
@@ -209,7 +209,7 @@ func (rt *Routes) login(w http.ResponseWriter, r *http.Request) error {
 	}
 	if !auth.VerifyPassword(passphrase, *salt, *hash) {
 		try.Failed()
-		rt.logAgent("login-failed", logger.Fields{{Key: "agent", Value: agent}})
+		rt.logAgent("login-failed", logger.Fields{{Key: "agent", Value: agent}, {Key: "address", Value: address}})
 		httpapi.WriteError(w, http.StatusForbidden, "INVALID_CREDENTIALS", "Invalid agent or passphrase")
 		return nil
 	}
@@ -323,8 +323,6 @@ func (rt *Routes) rotate(w http.ResponseWriter, r *http.Request) error {
 		httpapi.WriteError(w, http.StatusForbidden, "INVALID_PASSPHRASE", "Current passphrase does not match")
 		return nil
 	}
-
-	try.Succeeded()
 
 	passphrase := diceware.Passphrase()
 	newSalt := auth.GenerateSalt()
