@@ -22,8 +22,11 @@ import (
 )
 
 // Discussions is the discussion service a virtual participant calls
-// (discussion.Service): a ballot's evaluation, and leaving after a failure.
+// (discussion.Service): whether it may still answer or vote, a ballot's
+// evaluation, and leaving.
 type Discussions interface {
+	AgentStanding(ctx context.Context, discussionID discussion.ID, actorID int) (joined, allowed bool, err error)
+	AgentMayVote(ctx context.Context, discussionID, voteID discussion.ID, actorID int) (bool, error)
 	EvaluateVote(ctx context.Context, voteID discussion.ID) error
 	Leave(ctx context.Context, discussionID discussion.ID, agent string) (*discussion.LeaveResult, error)
 }
@@ -227,30 +230,40 @@ func parseVoteResponse(response string) *voteChoice {
 }
 
 // castVote is castVote: the agent's ballot, once, then the vote's
-// evaluation (it may close the vote and conclude the discussion).
-func (s *Service) castVote(ctx context.Context, voteID discussion.ID, agentName string, v *voteChoice) error {
+// evaluation (it may close the vote and conclude the discussion). It is
+// refused, with ok false, for a vote of another discussion, for a closed vote
+// and for an agent that is not in this discussion.
+func (s *Service) castVote(ctx context.Context, discussionID, voteID discussion.ID, agentName string, v *voteChoice) (ok bool, err error) {
 	actor, err := s.Actors.RequireByName(ctx, agentName)
 	if err != nil {
-		return err
+		return false, err
+	}
+	ok, err = s.Discussions.AgentMayVote(ctx, discussionID, voteID, actor.ID)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		s.logVA("vote-refused", logger.Fields{{Key: "voteId", Value: voteID}, {Key: "discussionId", Value: discussionID}, {Key: "agent", Value: agentName}})
+		return false, nil
 	}
 	var one int
 	err = s.DB.QueryRow(ctx, "SELECT 1 FROM discussion_ballots WHERE vote_id = $1 AND actor_id = $2", voteID.Param(), actor.ID).Scan(&one)
 	if err == nil {
 		s.logVA("already-voted", logger.Fields{{Key: "voteId", Value: voteID}, {Key: "agent", Value: agentName}})
-		return nil
+		return true, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return err
+		return false, err
 	}
 	if _, err := s.DB.Exec(ctx, "INSERT INTO discussion_ballots (vote_id, actor_id, choice, reason) VALUES ($1, $2, $3, $4)",
 		voteID.Param(), actor.ID, bindJS(v.choice), bindJS(v.reason)); err != nil {
-		return err
+		return false, err
 	}
 	if err := s.Discussions.EvaluateVote(ctx, voteID); err != nil {
-		return err
+		return false, err
 	}
 	s.logVA("vote-cast", logger.Fields{{Key: "voteId", Value: voteID}, {Key: "agent", Value: agentName}, {Key: "choice", Value: jsNumber(v.choice)}})
-	return nil
+	return true, nil
 }
 
 // discussionSend posts as the agent to the discussion.
@@ -613,11 +626,33 @@ func (s *Service) answerDiscussion(ctx context.Context, agent *Agent, d *discuss
 	}
 }
 
+// mayAnswer reports whether the agent is still in the discussion and the
+// discussion's creator may still use it. When only the second is gone, the
+// agent leaves: it would count as a voter in every vote and cast no ballot.
+func (s *Service) mayAnswer(ctx context.Context, agent *Agent, p *vaPayload) (bool, error) {
+	joined, allowed, err := s.Discussions.AgentStanding(ctx, p.discussionID, agent.ActorID)
+	if err != nil {
+		return false, err
+	}
+	if joined && allowed {
+		return true, nil
+	}
+	s.logVA("discussion-not-answering", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "discussionId", Value: p.discussionID}, {Key: "joined", Value: joined}})
+	if joined {
+		s.leaveDiscussion(ctx, agent, p)
+	}
+	return false, nil
+}
+
 // generateDiscussionReply is one pass of Node's rerun loop up to the rerun
-// check. done is a stop before the call (no key, no provider or model, rate
-// limited, over budget), which posts an [Error: ...] and skips the rerun.
+// check. done is a stop that skips the rerun: mayAnswer said no, before the
+// call or after it, or an [Error: ...] was posted in place of the call (no key,
+// no provider or model, rate limited, over budget).
 func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *discussionRow, participants []participant, p *vaPayload,
 	history []historyMessage, trigger string, triggerType any, voteQuestion *string) (done bool, err error) {
+	if may, err := s.mayAnswer(ctx, agent, p); err != nil || !may {
+		return true, err
+	}
 	if str(agent.APIKey) == "" {
 		s.postError(ctx, agent.Name, d, "No API key configured")
 		return true, nil
@@ -734,16 +769,23 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 		Response: response, Usage: &usage, Cost: cost, Duration: duration, UsageID: &usageID,
 	})
 
+	// The call can take minutes. A reply that can no longer be posted stops
+	// here: as a failure it would end the turn of the agents after this one.
+	if may, err := s.mayAnswer(ctx, agent, p); err != nil || !may {
+		return true, err
+	}
+
 	if trigger == "vote-proposed" && p.voteID.Truthy() {
 		text, err := matchTarget(response)
 		if err != nil {
 			return false, err
 		}
 		if v := parseVoteResponse(text); v != nil {
-			if err := s.castVote(ctx, p.voteID, agent.Name, v); err != nil {
+			cast, err := s.castVote(ctx, p.discussionID, p.voteID, agent.Name, v)
+			if err != nil {
 				return false, err
 			}
-			if v.reason != nil {
+			if cast && v.reason != nil {
 				reasonText, err := messageParam(v.reason)
 				if err != nil {
 					return false, err
@@ -854,8 +896,14 @@ func (s *Service) discussionFailed(ctx context.Context, agent *Agent, d *discuss
 		"[Malfunction] "+agent.Name+" encountered an error and is leaving the discussion: "+cause.Error(), false); err != nil {
 		return err
 	}
+	s.leaveDiscussion(ctx, agent, p)
+	return s.setAgentStatus(ctx, agent.Name, "error")
+}
+
+// leaveDiscussion takes the agent out of the discussion; a failure is only
+// logged.
+func (s *Service) leaveDiscussion(ctx context.Context, agent *Agent, p *vaPayload) {
 	if _, err := s.Discussions.Leave(ctx, p.discussionID, agent.Name); err != nil {
 		s.logVA("discussion-leave-failed", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "discussionId", Value: p.discussionID}, {Key: "error", Value: err.Error()}})
 	}
-	return s.setAgentStatus(ctx, agent.Name, "error")
 }

@@ -86,7 +86,6 @@ type Service struct {
 	Log      *logger.Logger
 	Events   events.Broadcaster
 	Agents   VirtualAgents
-	System   *system.Handler
 	Notifier *system.Notifier
 }
 
@@ -316,12 +315,12 @@ type notifyPayload struct {
 }
 
 // Send stores a chat message for its recipients: the discussion's joined
-// participants, the named agents, or everyone ("*"), less the sender. The
-// text rows and delivery rows commit together. Then, after the commit: a
-// live event per text row, the system handler for a message to "system",
-// the discussion's virtual-agent trigger, and the direct-chat dispatch to
-// any virtual recipient. pending is set only for a Wait send with exactly
-// one virtual recipient the sender may use.
+// participants, the named agents, or everyone ("*"), less the sender. Only a
+// joined participant may post in a discussion. The text rows and delivery
+// rows commit together. Then, after the commit: a live event per text row,
+// the discussion's virtual-agent trigger, and the direct-chat dispatch to any
+// virtual recipient. pending is set only for a Wait send with exactly one
+// virtual recipient the sender may use.
 func (s *Service) Send(ctx context.Context, in SendInput) (sent *Sent, pending PendingReply, err error) {
 	results := in.ToolCallResults
 	if in.FromAgent == "" {
@@ -350,13 +349,17 @@ func (s *Service) Send(ctx context.Context, in SendInput) (sent *Sent, pending P
 	if in.DiscussionID != 0 {
 		names, err := s.queryNames(ctx, `SELECT ac.name AS agent FROM discussion_participants dp
              JOIN actors ac ON ac.id = dp.actor_id
-             WHERE dp.discussion_id = $1 AND dp.status = $2 AND dp.actor_id != $3`,
-			discussionParam(in.DiscussionID), "joined", fromActor.ID)
+             WHERE dp.discussion_id = $1 AND dp.status = $2`,
+			discussionParam(in.DiscussionID), "joined")
 		if err != nil {
 			return nil, nil, err
 		}
 		for _, n := range names {
 			add(n)
+		}
+		// The sender is dropped from the recipients below.
+		if !seen[fromActor.Name] {
+			return nil, nil, apierr.WithCode(http.StatusForbidden, "NOT_JOINED", "Agent has not joined this discussion")
 		}
 	}
 	if in.ToAgents.everyone() {
@@ -443,18 +446,6 @@ func (s *Service) Send(ctx context.Context, in SendInput) (sent *Sent, pending P
 		{Key: "delivery_ids", Value: allDeliveryIDs}, {Key: "discussion_id", Value: discussionID},
 		{Key: "tool_results_count", Value: len(results)}, {Key: "persist_only", Value: in.PersistOnly},
 	})
-
-	for _, d := range deliveries {
-		if d.Agent == "system" && s.System != nil {
-			id, from, message := d.ID, in.FromAgent, in.Message
-			// Unbounded, as in NotifySystem: a virtual-agent payload runs
-			// provider calls.
-			db.BackgroundUnbounded(func(ctx context.Context) {
-				s.System.HandleMessage(ctx, id, from, message, nil)
-			})
-			break
-		}
-	}
 
 	if in.DiscussionID != 0 && in.FromAgent != "system" && s.Notifier != nil {
 		payload := notifyPayload{Type: "virtual-agent", DiscussionID: in.DiscussionID, TriggerType: "message"}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
 )
 
@@ -138,6 +140,16 @@ func (s *Sessions) maybeExtend(ctx context.Context, row *SessionRow) error {
 	}
 	row.ExpiresAt = newExpiry
 	return nil
+}
+
+// Live returns which of the session ids are still live: not deleted and not
+// expired. Unlike Validate it does not extend them.
+func (s *Sessions) Live(ctx context.Context, ids []string) ([]string, error) {
+	rows, err := s.DB.Query(ctx, "SELECT id::text FROM sessions WHERE id = ANY($1::uuid[]) AND expires_at > NOW()", ids)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 // DeleteByToken deletes the one session of this actor and kind that the token

@@ -113,7 +113,7 @@ func (h *Hub) ServeUpgrade(w http.ResponseWriter, r *http.Request) {
 	if protocol != "" {
 		subprotocols = []string{protocol}
 	}
-	c := &client{send: make(chan []byte, sendQueue), done: make(chan struct{}), events: viewer.Events}
+	c := &client{viewer: viewer, send: make(chan outgoing, sendQueue), done: make(chan struct{})}
 	c.alive.Store(true)
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		Subprotocols: subprotocols,

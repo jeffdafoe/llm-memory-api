@@ -1,8 +1,10 @@
 package admin
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"sync"
@@ -72,23 +74,28 @@ type reindexStatus struct {
 }
 
 // notesReindex is POST /admin/notes/reindex: it answers at once and then,
-// in the background, deletes every chunk and indexes every live note again,
-// one at a time, oldest namespace and slug first.
+// in the background, indexes every live note again, one at a time, oldest
+// namespace and slug first. Nothing is deleted first: each note's
+// IngestDocument replaces the chunks at its own key in the transaction that
+// writes them, so a note keeps its old chunks until its new ones land, and
+// chunks with no live note (a file stored by POST /memory/ingest) are not
+// touched. A live note that has nothing to index, for its path or its text,
+// loses any chunks it has.
 //
 // An optional slug_prefix (a non-empty string) limits the run to the notes
-// whose slug starts with it, in every namespace: only their chunks are
-// deleted, and only they are indexed again. It is for a change to how one
-// folder is indexed, such as a sim NPC's context/people/ impressions
-// (LLM-1033), where re-embedding every note would be wasted provider calls.
-// The match is case-sensitive, as the folder rules are.
+// whose slug starts with it, in every namespace: only they are indexed
+// again. It is for a change to how one folder is indexed, such as a sim
+// NPC's context/people/ impressions (LLM-1033), where re-embedding every
+// note would be wasted provider calls. The match is case-sensitive, as the
+// folder rules are.
 //
 // An optional ids (a non-empty array of documents ids) limits the run to
-// those notes and deletes nothing first: each live one is indexed again at
-// its current key, through IngestDocument like every note. It is the
-// operator's re-index of named notes (LLM-1080). A raw ingest
-// (POST /memory/ingest) is refused with 409 when a live note is at its key
-// at the time it looks (memory.refuseANotesKey has what that promises),
-// because a live note owns its key. A re-index by id follows each note to
+// those notes: each live one is indexed again at its current key, through
+// IngestDocument like every note. It is the operator's re-index of named
+// notes (LLM-1080). A raw ingest (POST /memory/ingest) is refused with 409
+// when a live note is at its key at the time it looks
+// (memory.refuseANotesKey has what that promises), because a live note owns
+// its key. A re-index by id follows each note to
 // its current key (a note moved since the operator listed it is indexed at
 // its new key, or not at all when the new path is not indexed) and never
 // writes at a key the note left; a note deleted, retired or edited since
@@ -177,38 +184,24 @@ func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, use
 		p.result = reindexFailure{Error: err.Error()}
 		rt.reindex.mu.Unlock()
 	}
-	deleteSQL := "DELETE FROM memory_chunks"
 	selectSQL := "SELECT id, namespace, slug, content, title, metadata FROM documents WHERE deleted_at IS NULL ORDER BY namespace, slug"
 	var args []any
 	if prefix != "" {
 		// The prefix is matched literally: EscapeLikePattern escapes the
 		// LIKE wildcards in it, and the appended "%" is the one wildcard.
 		args = []any{memory.EscapeLikePattern(prefix) + "%"}
-		deleteSQL = `DELETE FROM memory_chunks WHERE source_file LIKE $1 ESCAPE '\'`
 		selectSQL = `SELECT id, namespace, slug, content, title, metadata FROM documents
             WHERE deleted_at IS NULL AND slug LIKE $1 ESCAPE '\'
             ORDER BY namespace, slug`
 	}
 	if ids != nil {
-		// No delete first: each note's IngestDocument replaces the chunks at
-		// its own key in the transaction that writes them, so a note keeps
-		// its old chunks until its new ones land, and nothing else is
-		// touched.
 		args = []any{ids}
-		deleteSQL = ""
 		selectSQL = `SELECT id, namespace, slug, content, title, metadata FROM documents
             WHERE deleted_at IS NULL AND id = ANY($1::int[])
             ORDER BY namespace, slug`
 	}
+	// chunksDeleted counts the chunks removed from notes with nothing to index.
 	var chunksDeleted int64
-	if deleteSQL != "" {
-		tag, err := rt.DB.Exec(ctx, deleteSQL, args...)
-		if err != nil {
-			fail(err)
-			return
-		}
-		chunksDeleted = tag.RowsAffected()
-	}
 
 	type doc struct {
 		id                       int
@@ -258,7 +251,7 @@ func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, use
 	rt.reindex.mu.Unlock()
 
 	// config.get threw on a missing key, outside the per-note try: the
-	// whole reindex fails, its chunks already deleted.
+	// whole reindex fails before any note.
 	enabled, err := rt.Config.Get("note_enrichment_enabled")
 	if err != nil {
 		fail(err)
@@ -274,6 +267,20 @@ func (rt *ContentRoutes) runReindex(ctx context.Context, p *reindexProgress, use
 		// row guard writes nothing for a deleted or newer note and follows a
 		// move, so the run cannot put back chunks a later write removed.
 		res, err := rt.Memory.IngestDocument(ctx, d.id, d.namespace, d.slug, d.content)
+		// An ingest that wrote nothing and was not skipped is a note whose
+		// path is not indexed. With ids, its chunks are left alone.
+		notIndexed := err == nil && !res.Skipped && res.SourceFile == ""
+		if ids == nil && (notIndexed || errors.Is(err, memory.ErrNoChunks)) {
+			// Only while the note is live with the path and text just
+			// checked: a move or an edit since may have chunks to keep.
+			tag, derr := rt.DB.Exec(ctx, `
+                DELETE FROM memory_chunks mc USING documents d
+                WHERE d.id = $1 AND d.namespace = $2 AND d.slug = $3 AND d.content = $4 AND d.deleted_at IS NULL
+                  AND mc.namespace = d.namespace AND LOWER(mc.source_file) = LOWER(d.slug)`,
+				d.id, d.namespace, d.slug, d.content)
+			chunksDeleted += tag.RowsAffected()
+			err = cmp.Or(err, derr)
+		}
 		rt.reindex.mu.Lock()
 		if err != nil {
 			p.errors = append(p.errors, reindexError{Namespace: d.namespace, Slug: d.slug, Error: err.Error()})

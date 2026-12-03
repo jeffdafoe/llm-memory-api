@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/discussion"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/system"
 )
 
@@ -119,5 +120,99 @@ func TestDiscussionSlotFreedOnEveryExit(t *testing.T) {
 		if left != 0 || strings.Contains(strings.Join(actions, " "), "coalesce-trigger") {
 			t.Errorf("%s: %d slots left, logs %v", name, left, actions)
 		}
+	}
+}
+
+// noVotes refuses every ballot, as for a vote of another discussion.
+type noVotes struct{ Discussions }
+
+func (noVotes) AgentMayVote(ctx context.Context, discussionID, voteID discussion.ID, actorID int) (bool, error) {
+	return false, nil
+}
+
+// A refused ballot writes nothing: no ballot, no evaluation and no reason
+// posted. The same reply with the vote allowed writes all three.
+func TestRefusedBallotWritesNothing(t *testing.T) {
+	var sc *discussionScenario
+	for _, c := range loadDiscussionGoldens(t).Scenarios {
+		if c.Name == "vote valid" {
+			sc = &c
+			break
+		}
+	}
+	if sc == nil {
+		t.Fatal("scenario missing")
+	}
+	for _, refuse := range []bool{false, true} {
+		s, r := newDiscussionService(t, sc)
+		if refuse {
+			s.Discussions = noVotes{s.Discussions}
+		}
+		if err := s.HandleVirtualAgent(context.Background(), json.RawMessage(sc.Payloads[0]), system.Meta{}); err != nil {
+			t.Fatal(err)
+		}
+		r.mu.Lock()
+		written := map[string]bool{}
+		for _, q := range r.queries {
+			written[q.Kind] = true
+		}
+		r.mu.Unlock()
+		for _, kind := range []string{"ballot-insert", "evaluate-vote", "chat-send"} {
+			if written[kind] == refuse {
+				t.Errorf("refuse %v: %s written %v", refuse, kind, written[kind])
+			}
+		}
+	}
+}
+
+// leavesDuringCall has one agent leave while its reply is generated.
+type leavesDuringCall struct {
+	Discussions
+	mu      sync.Mutex
+	actorID int
+	asked   int
+}
+
+func (l *leavesDuringCall) AgentStanding(ctx context.Context, discussionID discussion.ID, actorID int) (joined, allowed bool, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.actorID == 0 {
+		l.actorID = actorID
+	}
+	if actorID == l.actorID {
+		l.asked++
+		return l.asked == 1, true, nil
+	}
+	return true, true, nil
+}
+
+// An agent that left during its own call posts nothing, and the next agent
+// still answers.
+func TestAgentThatLeftDoesNotStopTheOthers(t *testing.T) {
+	var sc *discussionScenario
+	for _, c := range loadDiscussionGoldens(t).Scenarios {
+		if c.Name == "message broadcast" {
+			sc = &c
+			break
+		}
+	}
+	if sc == nil {
+		t.Fatal("scenario missing")
+	}
+	s, r := newDiscussionService(t, sc)
+	s.Discussions = &leavesDuringCall{Discussions: s.Discussions}
+	if err := s.HandleVirtualAgent(context.Background(), json.RawMessage(sc.Payloads[0]), system.Meta{}); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	posts := 0
+	for _, q := range r.queries {
+		if q.Kind == "chat-send" {
+			posts++
+		}
+	}
+	if len(r.calls) != 2 || posts != 1 {
+		t.Errorf("%d calls and %d posts, want 2 and 1", len(r.calls), posts)
 	}
 }
