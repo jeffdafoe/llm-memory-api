@@ -72,8 +72,10 @@ func (s *Server) discussionCreate(ctx context.Context, args *jsutil.Object, c ca
 }
 
 func (s *Server) discussionList(ctx context.Context, args *jsutil.Object, c caller) (string, error) {
-	// Node passed args.agent as it was: any agent's discussions are listed.
-	agentName, _ := str(args, "agent")
+	agentName, err := identity(args, "agent", c)
+	if err != nil {
+		return "", err
+	}
 	list, err := s.Discussions.List(ctx, rawID(args, "status"), agentName)
 	if err != nil {
 		return "", err
@@ -101,7 +103,7 @@ func voteLine(v discussion.VoteRow) string {
 }
 
 func (s *Server) discussionStatus(ctx context.Context, args *jsutil.Object, c caller) (string, error) {
-	st, err := s.Discussions.Status(ctx, rawID(args, "discussion_id"))
+	st, err := s.Discussions.Status(ctx, rawID(args, "discussion_id"), c.agent)
 	if err != nil {
 		return "", err
 	}
@@ -266,7 +268,7 @@ func (s *Server) voteCastTool(ctx context.Context, args *jsutil.Object, c caller
 var errNoVote = errors.New("Cannot read properties of undefined (reading 'id')")
 
 func (s *Server) voteStatusTool(ctx context.Context, args *jsutil.Object, c caller) (string, error) {
-	st, err := s.Discussions.VoteStatus(ctx, rawID(args, "vote_id"))
+	st, err := s.Discussions.VoteStatus(ctx, rawID(args, "vote_id"), c.agent)
 	if err != nil {
 		return "", err
 	}

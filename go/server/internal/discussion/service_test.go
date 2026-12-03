@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -125,6 +126,13 @@ func TestComputeOutcome(t *testing.T) {
 			t.Errorf("%s: %v", c.name, err)
 		}
 	}
+}
+
+// expectCreatorLookup is a join's check of the agent against the discussion's
+// creator; the agent is not a virtual one.
+func expectCreatorLookup(mock pgxmock.PgxPoolIface, discussionID, actorID int) {
+	mock.ExpectQuery(q("SELECT d.created_by_actor_id, EXISTS(")).WithArgs(num(strconv.Itoa(discussionID)), actorID).
+		WillReturnRows(pgxmock.NewRows([]string{"created_by_actor_id", "virtual"}).AddRow(1, false))
 }
 
 func members(rows ...[3]string) *pgxmock.Rows {
@@ -801,6 +809,7 @@ func TestJoinWritesEventBeforeReadiness(t *testing.T) {
 	expectActorByName(mock, "b", 2)
 	mock.ExpectQuery(q("SELECT status FROM discussion_participants WHERE discussion_id = $1 AND actor_id = $2")).WithArgs(num("7"), 2).
 		WillReturnRows(pgxmock.NewRows([]string{"status"}).AddRow("invited"))
+	expectCreatorLookup(mock, 7, 2)
 	mock.ExpectExec(q("UPDATE discussion_participants SET status = $1, joined_at = NOW() WHERE discussion_id = $2 AND actor_id = $3")).
 		WithArgs("joined", num("7"), 2).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	mock.ExpectQuery(q(insertTextSQL)).WithArgs(event, 10, num("7")).WillReturnRows(pgxmock.NewRows([]string{"id", "sent_at"}).AddRow(50, fixedNow))
@@ -910,6 +919,7 @@ func TestJoinAfterFirstCheckActivatesWritesTriggerFirst(t *testing.T) {
 	mock.ExpectQuery(statusOf).WithArgs(num("7")).WillReturnRows(pgxmock.NewRows([]string{"status"}).AddRow("active"))
 	mock.ExpectQuery(q("SELECT status FROM discussion_participants WHERE discussion_id = $1 AND actor_id = $2")).WithArgs(num("7"), 2).
 		WillReturnRows(pgxmock.NewRows([]string{"status"}).AddRow("timed_out"))
+	expectCreatorLookup(mock, 7, 2)
 	mock.ExpectExec(participantUpdate).WithArgs("joined", num("7"), 2).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	mock.ExpectQuery(q(insertTextSQL)).WithArgs(event, 10, num("7")).WillReturnRows(pgxmock.NewRows([]string{"id", "sent_at"}).AddRow(51, fixedNow))
 	mock.ExpectQuery(q(insertDeliverySQL)).WithArgs(51, 10).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(61))
@@ -978,6 +988,7 @@ func TestJoinSharesTheRequestDeadline(t *testing.T) {
 	expectActorByName(mock, "b", 2)
 	mock.ExpectQuery(q("SELECT status FROM discussion_participants WHERE discussion_id = $1 AND actor_id = $2")).WithArgs(num("7"), 2).
 		WillReturnRows(pgxmock.NewRows([]string{"status"}).AddRow("invited"))
+	expectCreatorLookup(mock, 7, 2)
 	mock.ExpectExec(q("UPDATE discussion_participants SET status = $1, joined_at = NOW() WHERE discussion_id = $2 AND actor_id = $3")).
 		WithArgs("joined", num("7"), 2).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	mock.ExpectQuery(q(insertTextSQL)).WithArgs(event, 10, num("7")).WillReturnRows(pgxmock.NewRows([]string{"id", "sent_at"}).AddRow(50, fixedNow))
