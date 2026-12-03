@@ -2,6 +2,7 @@ package notes
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -354,6 +355,65 @@ func TestSaveUpsertDoesNotWriteANoteMovedAwayFromItsSlug(t *testing.T) {
 			if newContent != "new" {
 				t.Errorf("ns/a/x holds %q, want \"new\"", newContent)
 			}
+		})
+	}
+}
+
+// Two saves create the same note at the same time: both look up the slug and
+// find no note, and one inserts first. The other save here is paused between
+// its lookup and its insert. As an upsert it must start again and overwrite
+// the note; before, it answered the 409 that tells the caller to pass upsert.
+// A save without upsert still gets that 409 and changes nothing.
+func TestSaveWhenAnotherSaveCreatesTheNoteFirst(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		upsert      bool
+		wantContent string
+	}{
+		{name: "upsert", upsert: true, wantContent: "second, longer"},
+		{name: "no upsert", wantContent: "first"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pool := testutil.ScratchDB(t, notesSchema(t)...)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			saver := newDeletedCopiesService(pool)
+			paused := newPausingDB(pool, "pg_advisory_xact_lock_shared")
+			saver.DB = paused
+			t.Cleanup(paused.Release)
+			saveDone := make(chan struct{})
+			var saved SavedNote
+			var saveErr error
+			go func() {
+				defer close(saveDone)
+				saved, saveErr = saver.Save(ctx, SaveInput{Namespace: "ns", Slug: "context/x", Title: "N", Content: "second, longer", Upsert: c.upsert})
+			}()
+			waitClosed(t, paused.reached, "the save reaching the folder-move lock")
+
+			first, err := newDeletedCopiesService(pool).Save(ctx, SaveInput{Namespace: "ns", Slug: "context/x", Title: "N", Content: "first", Upsert: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			paused.Release()
+			waitClosed(t, saveDone, "the save")
+
+			if c.upsert {
+				if saveErr != nil {
+					t.Fatalf("upsert: %v", saveErr)
+				}
+				if saved.ID != first.ID {
+					t.Errorf("the upsert wrote note %d, want %d", saved.ID, first.ID)
+				}
+			} else {
+				var dup *DuplicateSlugError
+				if !errors.As(saveErr, &dup) {
+					t.Fatalf("err %v, want DuplicateSlugError", saveErr)
+				}
+			}
+			wantContent(t, pool, "context/x", c.wantContent)
+			// One note, counted once, with the bytes it now holds: the insert
+			// that failed must not leave its own count behind.
+			wantUsage(t, pool, "after both saves", map[string][2]int64{"ns": {1, int64(len(c.wantContent))}})
 		})
 	}
 }
