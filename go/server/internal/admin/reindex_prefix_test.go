@@ -17,7 +17,7 @@ func TestReindexWithASlugPrefix(t *testing.T) {
 	h, mock := newContentWith(t, func(rt *ContentRoutes) {
 		rt.Memory = &memory.Service{DB: rt.DB}
 	})
-	grants(mock, 1, "notes", "write", "notes", "read")
+	grants(mock, 1, "*", "*")
 	mock.ExpectExec(`DELETE FROM memory_chunks WHERE source_file LIKE \$1`).
 		WithArgs(`context/people/%`).
 		WillReturnResult(pgxmock.NewResult("DELETE", 2))
@@ -39,7 +39,7 @@ func TestReindexWithASlugPrefix(t *testing.T) {
 
 func TestReindexEscapesTheSlugPrefix(t *testing.T) {
 	h, mock := newContent(t)
-	grants(mock, 1, "notes", "write", "notes", "read")
+	grants(mock, 1, "*", "*")
 	mock.ExpectExec(`DELETE FROM memory_chunks WHERE source_file LIKE \$1`).
 		WithArgs(`a\_b\%/%`).
 		WillReturnResult(pgxmock.NewResult("DELETE", 0))
@@ -55,7 +55,7 @@ func TestReindexEscapesTheSlugPrefix(t *testing.T) {
 func TestReindexRefusesABadSlugPrefix(t *testing.T) {
 	for _, body := range []string{`{"slug_prefix": ""}`, `{"slug_prefix": 5}`, `{"slug_prefix": null}`} {
 		h, mock := newContent(t)
-		grants(mock, 1, "notes", "write")
+		grants(mock, 1, "*", "*")
 		rec := serve(h, asUser(1, "/v1/admin/notes/reindex", body))
 		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "slug_prefix must be a non-empty string") {
 			t.Errorf("%s: got %d %s, want 400", body, rec.Code, rec.Body.String())

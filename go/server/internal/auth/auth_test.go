@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -155,6 +156,39 @@ func serveV1(a *SessionAuth, header string, path string) (*httptest.ResponseReco
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, r)
 	return rec, seen, reached
+}
+
+// Superadmin is set only for a web session whose lookup says so: a failed
+// lookup leaves the session with a normal account's rights, and an agent
+// session is never looked up.
+func TestSessionAuthSuperadmin(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		kind  string
+		super bool
+		err   error
+		want  bool
+	}{
+		{"superadmin", SessionKindWeb, true, nil, true},
+		{"normal", SessionKindWeb, false, nil, false},
+		{"lookup failed", SessionKindWeb, true, errors.New("down"), false},
+		{"agent", SessionKindAPI, true, nil, false},
+	} {
+		mock := testutil.NewMock(t)
+		now := time.Now()
+		if c.kind == SessionKindWeb {
+			mock.ExpectQuery(`token_lookup_hash = \$2`).WithArgs(SessionKindAPI, vectorSHA).WillReturnRows(noSessions())
+			mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs(SessionKindAPI).WillReturnRows(noSessions())
+		}
+		mock.ExpectQuery(`token_lookup_hash = \$2`).WithArgs(c.kind, vectorSHA).
+			WillReturnRows(sessionRow(now.Add(20*time.Hour), 7, "jeff"))
+		a := newSessionAuth(mock, func() time.Time { return now })
+		a.Superadmin = func(_ context.Context, actorID int) (bool, error) { return c.super && actorID == 7, c.err }
+		_, st, reached := serveV1(a, "Bearer "+vectorToken, "/v1/mail/check")
+		if !reached || st.Superadmin != c.want {
+			t.Errorf("%s: reached %v, state %+v", c.name, reached, st)
+		}
+	}
 }
 
 func TestSessionAuthMissingHeader(t *testing.T) {

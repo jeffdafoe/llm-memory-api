@@ -43,6 +43,9 @@ const lookupAttempts = 3
 type SessionAuth struct {
 	Sessions *Sessions
 	APIKeys  *APIKeys
+	// Superadmin reports whether a web session's account is a superadmin,
+	// for httpapi.State.Superadmin. Nil means none is.
+	Superadmin func(ctx context.Context, actorID int) (bool, error)
 	// Errorf receives lookup errors, which are logged and then treated as a
 	// miss so the next credential type is still tried.
 	Errorf func(format string, args ...any)
@@ -129,6 +132,20 @@ func (a *SessionAuth) resolve(ctx context.Context, token string) (cachedSession,
 	return cachedSession{}, false
 }
 
+// superadmin is false when the lookup fails: the session then has no more
+// rights than a normal account.
+func (a *SessionAuth) superadmin(ctx context.Context, actorID int) bool {
+	if a.Superadmin == nil {
+		return false
+	}
+	ok, err := a.Superadmin(ctx, actorID)
+	if err != nil {
+		a.errorf("Auth superadmin lookup error: %s", err)
+		return false
+	}
+	return ok
+}
+
 // Middleware wraps the /v1 routes. prefix is the mount path ("/v1"); the
 // unauthenticated paths are matched below it on the raw path, like Express's
 // req.path, so "/v1/agent%2Flogin" still needs a token.
@@ -154,6 +171,7 @@ func (a *SessionAuth) Middleware(prefix string, next http.Handler) http.Handler 
 		// request's context.
 		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), lookupTimeout)
 		entry, found := a.resolve(lookupCtx, token)
+		super := found && entry.isUser && a.superadmin(lookupCtx, entry.actorID)
 		cancel()
 		if !found {
 			httpapi.WriteError(w, http.StatusForbidden, "FORBIDDEN", "Invalid or expired session token")
@@ -166,6 +184,7 @@ func (a *SessionAuth) Middleware(prefix string, next http.Handler) http.Handler 
 		if entry.isUser {
 			user := entry.user
 			st.AuthenticatedUser = &user
+			st.Superadmin = super
 		} else {
 			st.AuthenticatedAgent = entry.agent
 		}

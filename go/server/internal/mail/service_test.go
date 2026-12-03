@@ -366,12 +366,27 @@ func TestIdentity(t *testing.T) {
 		{`{"agent":"agent-b"}`, "agent-a", "", true, ""},
 		{`{"agent":5}`, "agent-a", "", true, ""},
 		{`{"agent":["agent-a"]}`, "agent-a", "", true, ""},
-		{`{"agent":"Agent-B"}`, "", "agent-b", false, ""},
-		{`{}`, "", "", false, ""},
-		{`{"agent":5}`, "", "", false, "agent must be a string"},
+		// A web session acts as its own account ("user:" here), and only a
+		// superadmin's ("super:") may name another one.
+		{`{}`, "user:wendy", "wendy", false, ""},
+		{`{"agent":"Wendy"}`, "user:wendy", "wendy", false, ""},
+		{`{"agent":"agent-b"}`, "user:wendy", "", true, ""},
+		{`{"agent":5}`, "user:wendy", "", true, ""},
+		{`{}`, "super:root", "root", false, ""},
+		{`{"agent":"!!!"}`, "super:root", "root", false, ""},
+		{`{"agent":"Agent-B"}`, "super:root", "agent-b", false, ""},
+		{`{"agent":5}`, "super:root", "", false, "agent must be a string"},
+		// No caller at all may name an account either.
+		{`{"agent":"agent-b"}`, "", "", true, ""},
 	}
 	for _, c := range cases {
 		r := request(c.body, c.agent)
+		if kind, name, web := strings.Cut(c.agent, ":"); web {
+			st := httpapi.StateOf(r)
+			st.AuthenticatedAgent = ""
+			st.AuthenticatedUser = &httpapi.User{ID: 4, Username: name}
+			st.Superadmin = kind == "super"
+		}
 		f, _ := httpapi.BodyFields(r)
 		rec := httptest.NewRecorder()
 		got, done, err := httpapi.Identity(rec, r, f, "agent", "agent does not match authenticated agent")

@@ -3,8 +3,11 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
@@ -506,28 +509,43 @@ func (rt *ContentRoutes) notesUsage(w http.ResponseWriter, r *http.Request) erro
 	return httpapi.WriteJSON(w, http.StatusOK, map[string][]pgjson.Row{"usage": rows})
 }
 
+// syncOwner limits the sync mapping routes to the caller's own mappings: it
+// is the caller's actor id, or nil for a superadmin, who manages everyone's.
+func (rt *ContentRoutes) syncOwner(r *http.Request) (*int, error) {
+	callerID := httpapi.StateOf(r).ActorID
+	super, err := rt.Admin.IsSuperadmin(r.Context(), callerID)
+	if err != nil || super {
+		return nil, err
+	}
+	return &callerID, nil
+}
+
 // syncList is POST /admin/notes/sync/list: note_synchronization rows, for
-// one actor (bound as sent) or all.
+// one actor (bound as sent) or all, within syncOwner.
 func (rt *ContentRoutes) syncList(w http.ResponseWriter, r *http.Request) error {
 	f, ok := httpapi.BodyFields(r)
 	if !ok {
 		return httpapi.NoBody("actor_id")
 	}
+	own, err := rt.syncOwner(r)
+	if err != nil {
+		return err
+	}
 	var rows []pgjson.Row
-	var err error
 	if f.Truthy("actor_id") {
 		rows, err = pgjson.Query(r.Context(), rt.DB, `
             SELECT ns.id, ns.actor_id, a.name AS actor_name, ns.namespace, ns.slug, ns.local_path, ns.created_at
             FROM note_synchronization ns
             JOIN actors a ON a.id = ns.actor_id
-            WHERE ns.actor_id = $1
-            ORDER BY ns.namespace, ns.slug`, pgbind.Value(f.Raw("actor_id")))
+            WHERE ns.actor_id = $1 AND ($2::int IS NULL OR ns.actor_id = $2)
+            ORDER BY ns.namespace, ns.slug`, pgbind.Value(f.Raw("actor_id")), own)
 	} else {
 		rows, err = pgjson.Query(r.Context(), rt.DB, `
             SELECT ns.id, ns.actor_id, a.name AS actor_name, ns.namespace, ns.slug, ns.local_path, ns.created_at
             FROM note_synchronization ns
             JOIN actors a ON a.id = ns.actor_id
-            ORDER BY a.name, ns.namespace, ns.slug`)
+            WHERE $1::int IS NULL OR ns.actor_id = $1
+            ORDER BY a.name, ns.namespace, ns.slug`, own)
 	}
 	if err != nil {
 		return err
@@ -537,7 +555,8 @@ func (rt *ContentRoutes) syncList(w http.ResponseWriter, r *http.Request) error 
 
 // syncSave is POST /admin/notes/sync/save: create a mapping, or change the
 // local path of an existing one. An empty slug syncs the whole namespace.
-// Every value is bound as sent.
+// Every value is bound as sent. The mapping's actor must be the caller
+// (syncOwner) and must have read access to the namespace.
 func (rt *ContentRoutes) syncSave(w http.ResponseWriter, r *http.Request) error {
 	f, ok := httpapi.BodyFields(r)
 	if !ok {
@@ -551,11 +570,23 @@ func (rt *ContentRoutes) syncSave(w http.ResponseWriter, r *http.Request) error 
 	if f.Truthy("slug") {
 		slug = pgbind.Value(f.Raw("slug"))
 	}
-	actorID := pgbind.Value(f.Raw("actor_id"))
-	// resolveById: the actor by id, bound as sent.
-	if _, found, err := pgjson.QueryOne(r.Context(), rt.DB, "SELECT id, name FROM actors WHERE id = $1", actorID); err != nil {
+	own, err := rt.syncOwner(r)
+	if err != nil {
 		return err
-	} else if !found {
+	}
+	// resolveById: the actor by id, bound as sent.
+	var actorID int
+	var actorName string
+	err = rt.DB.QueryRow(r.Context(), "SELECT id, name FROM actors WHERE id = $1", pgbind.Value(f.Raw("actor_id"))).Scan(&actorID, &actorName)
+	found := !errors.Is(err, pgx.ErrNoRows)
+	if found && err != nil {
+		return err
+	}
+	if own != nil && actorID != *own {
+		httpapi.WriteError(w, http.StatusForbidden, "FORBIDDEN", "You can only manage your own sync mappings")
+		return nil
+	}
+	if !found {
 		httpapi.WriteError(w, http.StatusNotFound, "NOT_FOUND", "Actor not found")
 		return nil
 	}
@@ -572,6 +603,9 @@ func (rt *ContentRoutes) syncSave(w http.ResponseWriter, r *http.Request) error 
 	ctx := r.Context()
 	owners, err := memory.ReadNamespaceOwners(ctx, rt.DB, namespace)
 	if err != nil {
+		return err
+	}
+	if err := rt.Namespaces.RequireAccess(ctx, actorID, actorName, namespace, permissions.Read); err != nil {
 		return err
 	}
 	tx, err := rt.DB.Begin(ctx)
@@ -600,8 +634,8 @@ func (rt *ContentRoutes) syncSave(w http.ResponseWriter, r *http.Request) error 
 	return httpapi.WriteJSON(w, http.StatusOK, map[string]pgjson.Row{"mapping": row})
 }
 
-// syncDelete is POST /admin/notes/sync/delete: one mapping by id, whether
-// or not it exists.
+// syncDelete is POST /admin/notes/sync/delete: one mapping by id, within
+// syncOwner, whether or not it exists.
 func (rt *ContentRoutes) syncDelete(w http.ResponseWriter, r *http.Request) error {
 	f, ok := httpapi.BodyFields(r)
 	if !ok {
@@ -610,8 +644,13 @@ func (rt *ContentRoutes) syncDelete(w http.ResponseWriter, r *http.Request) erro
 	if !f.Truthy("id") {
 		return httpapi.BadRequest(w, "Required field: id")
 	}
+	own, err := rt.syncOwner(r)
+	if err != nil {
+		return err
+	}
 	ctx := r.Context()
-	if _, err := rt.DB.Exec(ctx, "DELETE FROM note_synchronization WHERE id = $1", pgbind.Value(f.Raw("id"))); err != nil {
+	if _, err := rt.DB.Exec(ctx, "DELETE FROM note_synchronization WHERE id = $1 AND ($2::int IS NULL OR actor_id = $2)",
+		pgbind.Value(f.Raw("id")), own); err != nil {
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})

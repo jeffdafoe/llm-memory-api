@@ -6,15 +6,28 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/sanitize"
 )
 
-// Identity is the agent a mail or chat call acts as. With an agent session
-// (or API key) it is the authenticated agent: a truthy field that does not
-// sanitize to that name is 403 IDENTITY_MISMATCH, written directly as Node
-// did (a value of another JSON type is never equal to it). An admin web
-// session may name any agent. done means the response is written.
+// OwnAccount is the caller's own account name: the authenticated agent, or
+// the account a web session belongs to.
+func OwnAccount(r *http.Request) string {
+	st := StateOf(r)
+	if st.AuthenticatedAgent == "" && st.AuthenticatedUser != nil {
+		return st.AuthenticatedUser.Username
+	}
+	return st.AuthenticatedAgent
+}
+
+// Identity is the account a mail, chat or discussion call acts as. It is the
+// caller's own account: a truthy field that does not sanitize to that name
+// is 403 IDENTITY_MISMATCH, written directly as Node did (a value of another
+// JSON type is never equal to it). Only a superadmin's web session may name
+// another account. done means the response is written.
 func Identity(w http.ResponseWriter, r *http.Request, f Fields, field, mismatch string) (name string, done bool, err error) {
-	agent := StateOf(r).AuthenticatedAgent
-	if agent == "" {
+	agent := OwnAccount(r)
+	if StateOf(r).Superadmin {
 		name, err := AgentField(f, field)
+		if name == "" {
+			name = agent
+		}
 		return name, false, err
 	}
 	if f.Truthy(field) {

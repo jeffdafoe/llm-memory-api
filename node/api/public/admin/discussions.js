@@ -113,12 +113,18 @@ function useDiscussions({ api, showToast, onEvent }) {
         discussionMessage.value = discussionMessage.value.trim();
         if (!discussionMessage.value || !selectedDiscussion.value) return;
         discussionSending.value = true;
+        const id = selectedDiscussion.value.discussion.id;
         try {
             await api('/admin/discussions/send', {
-                discussion_id: selectedDiscussion.value.discussion.id,
+                discussion_id: id,
                 message: discussionMessage.value
             });
             discussionMessage.value = '';
+            // Not every account gets live events, so read the sent message
+            // back, unless the dialog was closed or changed meanwhile.
+            if (selectedDiscussion.value && selectedDiscussion.value.discussion.id === id) {
+                await loadDiscussionChat(id);
+            }
         } catch (err) {
             showToast(err.message || 'Failed to send message', 'error');
         } finally {

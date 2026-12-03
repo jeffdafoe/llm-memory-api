@@ -14,7 +14,7 @@ import (
 // reindex_ids_db_test.go.
 func TestReindexWithIDsDeletesNothingFirst(t *testing.T) {
 	h, mock := newContent(t)
-	grants(mock, 1, "notes", "write", "notes", "read")
+	grants(mock, 1, "*", "*")
 	// No DELETE is expected: pgxmock fails the test on an unexpected call.
 	mock.ExpectQuery(`FROM documents\s+WHERE deleted_at IS NULL AND id = ANY\(\$1::int\[\]\)`).
 		WithArgs([]int{7, 3}).
@@ -44,7 +44,7 @@ func TestReindexRefusesBadIDs(t *testing.T) {
 		{`{"ids": [1], "slug_prefix": "notes/"}`, "ids and slug_prefix cannot be combined"},
 	} {
 		h, mock := newContent(t)
-		grants(mock, 1, "notes", "write")
+		grants(mock, 1, "*", "*")
 		rec := serve(h, asUser(1, "/v1/admin/notes/reindex", c.body))
 		if rec.Code != 400 || !strings.Contains(rec.Body.String(), c.message) {
 			t.Errorf("%s: got %d %s, want 400 %q", c.body, rec.Code, rec.Body.String(), c.message)
