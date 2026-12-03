@@ -22,8 +22,10 @@ import (
 )
 
 // Discussions is the discussion service a virtual participant calls
-// (discussion.Service): a ballot's evaluation, and leaving after a failure.
+// (discussion.Service): whether it may still answer, a ballot's evaluation,
+// and leaving.
 type Discussions interface {
+	AgentStanding(ctx context.Context, discussionID discussion.ID, actorID int) (joined, allowed bool, err error)
 	EvaluateVote(ctx context.Context, voteID discussion.ID) error
 	Leave(ctx context.Context, discussionID discussion.ID, agent string) (*discussion.LeaveResult, error)
 }
@@ -613,11 +615,33 @@ func (s *Service) answerDiscussion(ctx context.Context, agent *Agent, d *discuss
 	}
 }
 
+// mayAnswer reports whether the agent is still in the discussion and the
+// discussion's creator may still use it. When only the second is gone, the
+// agent leaves: it would count as a voter in every vote and cast no ballot.
+func (s *Service) mayAnswer(ctx context.Context, agent *Agent, p *vaPayload) (bool, error) {
+	joined, allowed, err := s.Discussions.AgentStanding(ctx, p.discussionID, agent.ActorID)
+	if err != nil {
+		return false, err
+	}
+	if joined && allowed {
+		return true, nil
+	}
+	s.logVA("discussion-not-answering", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "discussionId", Value: p.discussionID}, {Key: "joined", Value: joined}})
+	if joined {
+		s.leaveDiscussion(ctx, agent, p)
+	}
+	return false, nil
+}
+
 // generateDiscussionReply is one pass of Node's rerun loop up to the rerun
-// check. done is a stop before the call (no key, no provider or model, rate
-// limited, over budget), which posts an [Error: ...] and skips the rerun.
+// check. done is a stop that skips the rerun: mayAnswer said no, before the
+// call or after it, or an [Error: ...] was posted in place of the call (no key,
+// no provider or model, rate limited, over budget).
 func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *discussionRow, participants []participant, p *vaPayload,
 	history []historyMessage, trigger string, triggerType any, voteQuestion *string) (done bool, err error) {
+	if may, err := s.mayAnswer(ctx, agent, p); err != nil || !may {
+		return true, err
+	}
 	if str(agent.APIKey) == "" {
 		s.postError(ctx, agent.Name, d, "No API key configured")
 		return true, nil
@@ -733,6 +757,12 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 		Provider: provider, Model: model, SystemPrompt: &systemPrompt, UserMessage: userMessage,
 		Response: response, Usage: &usage, Cost: cost, Duration: duration, UsageID: &usageID,
 	})
+
+	// The call can take minutes. A reply that can no longer be posted stops
+	// here: as a failure it would end the turn of the agents after this one.
+	if may, err := s.mayAnswer(ctx, agent, p); err != nil || !may {
+		return true, err
+	}
 
 	if trigger == "vote-proposed" && p.voteID.Truthy() {
 		text, err := matchTarget(response)
@@ -854,8 +884,14 @@ func (s *Service) discussionFailed(ctx context.Context, agent *Agent, d *discuss
 		"[Malfunction] "+agent.Name+" encountered an error and is leaving the discussion: "+cause.Error(), false); err != nil {
 		return err
 	}
+	s.leaveDiscussion(ctx, agent, p)
+	return s.setAgentStatus(ctx, agent.Name, "error")
+}
+
+// leaveDiscussion takes the agent out of the discussion; a failure is only
+// logged.
+func (s *Service) leaveDiscussion(ctx context.Context, agent *Agent, p *vaPayload) {
 	if _, err := s.Discussions.Leave(ctx, p.discussionID, agent.Name); err != nil {
 		s.logVA("discussion-leave-failed", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "discussionId", Value: p.discussionID}, {Key: "error", Value: err.Error()}})
 	}
-	return s.setAgentStatus(ctx, agent.Name, "error")
 }

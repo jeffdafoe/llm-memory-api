@@ -6,8 +6,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/discussion"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/system"
 )
 
 // newDiscussionFixture is the account fixture (bob has joined discussion 1,
@@ -30,7 +33,7 @@ func newDiscussionFixture(t *testing.T) *accountFixture {
 // the response.
 func (fx *accountFixture) tool(agent, name, args string) string {
 	fx.t.Helper()
-	ids := map[string]int{"root": 1, "norma": 2, "bob": 3}
+	ids := map[string]int{"root": 1, "norma": 2, "bob": 3, "helper": 5}
 	body, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 		"params": map[string]any{"name": name, "arguments": json.RawMessage(args)},
@@ -160,5 +163,109 @@ func TestFinishedDiscussionDB(t *testing.T) {
 			fx.wantTool("bob", "discussion_join", `{"discussion_id":1}`, "not accepting joins")
 			fx.want("bob-token", "/chat/send", `{"discussion_id":1,"message":"m"}`, 403, "NOT_JOINED")
 		})
+	}
+}
+
+// newAgentFixture is the discussion fixture with two virtual agents: helper
+// (5), bob's private one, and everyones (6), which any account may use. norma
+// is in no discussion.
+func newAgentFixture(t *testing.T) *accountFixture {
+	t.Helper()
+	fx := newDiscussionFixture(t)
+	fx.s.Config.Set("virtual_agent_response_delay_seconds", "0")
+	fx.s.Config.Set("virtual_agent_response_stagger_seconds", "0")
+	fx.exec(`UPDATE discussions SET status = 'concluded' WHERE id = 2`)
+	fx.exec(`UPDATE discussion_participants SET status = 'left' WHERE discussion_id = 2`)
+	fx.exec(`SELECT setval('discussions_id_seq', 100)`)
+	fx.exec(`SELECT setval('discussion_votes_id_seq', 100)`)
+	fx.exec(`INSERT INTO actors (id, name, created_by) VALUES (5, 'helper', 3), (6, 'everyones', 3)`)
+	fx.exec(`INSERT INTO agent_configuration (actor_id, virtual) VALUES (5, TRUE), (6, TRUE)`)
+	fx.exec(`INSERT INTO virtual_agent_access (virtual_agent_id, grantee_actor_id) VALUES (6, NULL)`)
+	return fx
+}
+
+func (fx *accountFixture) participant(discussionID, actorID int) string {
+	fx.t.Helper()
+	var status string
+	if err := fx.pool.QueryRow(fx.t.Context(), "SELECT COALESCE((SELECT status FROM discussion_participants WHERE discussion_id = $1 AND actor_id = $2), '')",
+		discussionID, actorID).Scan(&status); err != nil {
+		fx.t.Fatal(err)
+	}
+	return status
+}
+
+// A discussion takes a virtual agent only when its creator may use it, on
+// every way to create one.
+func TestDiscussionAgentNeedsAccessDB(t *testing.T) {
+	fx := newAgentFixture(t)
+	const refused = "does not have access to agent"
+	fx.wantTool("norma", "discussion_create", `{"topic":"t","participants":["norma","helper"]}`, refused)
+	fx.want("norma-token", "/discussion/create", `{"topic":"t","participants":["norma","helper"]}`, 403, refused)
+	fx.want("norma-token", "/discussion/create", `{"topic":"t","participants":["norma","bob"],"optional_participants":["helper"]}`, 403, refused)
+	fx.want("norma-token", "/admin/discussions/create", `{"topic":"t","participants":["helper"]}`, 403, refused)
+	if n := fx.count("SELECT count(*) FROM discussions"); n != 2 {
+		t.Errorf("%d discussions, want 2", n)
+	}
+
+	// An agent the creator may use still joins in the same step.
+	// Its opening answer stays outside the test.
+	fx.s.Config.Set("virtual_agent_response_delay_seconds", "600")
+	fx.wantTool("norma", "discussion_create", `{"topic":"t","participants":["norma","everyones"]}`, "everyones (joined)")
+	if got := fx.participant(101, 6); got != "joined" {
+		t.Errorf("everyones is %q", got)
+	}
+}
+
+// An invited agent joins only while the discussion's creator may use it. Only
+// a superadmin can join one by hand.
+func TestDiscussionAgentJoinNeedsAccessDB(t *testing.T) {
+	fx := newAgentFixture(t)
+	fx.exec(`INSERT INTO discussions (id, topic, status, created_by_actor_id) VALUES (50, 't', 'active', 2)`)
+	fx.setParticipant(50, 2, "joined")
+	fx.want("root-token", "/discussion/join", `{"discussion_id":50,"agent":"helper"}`, 403, "NOT_PARTICIPANT")
+	fx.setParticipant(50, 5, "invited")
+	fx.want("root-token", "/discussion/join", `{"discussion_id":50,"agent":"helper"}`, 403, "does not have access to agent")
+	fx.wantTool("helper", "discussion_join", `{"discussion_id":50}`, "does not have access to agent")
+	fx.exec(`INSERT INTO virtual_agent_access (virtual_agent_id, grantee_actor_id) VALUES (5, 2)`)
+	fx.want("root-token", "/discussion/join", `{"discussion_id":50,"agent":"helper"}`, 200)
+}
+
+// An agent answers while the discussion's creator may use it. When that
+// access is gone it leaves instead, so no vote waits for its ballot.
+func TestDiscussionAgentAnswerNeedsAccessDB(t *testing.T) {
+	fx := newAgentFixture(t)
+	fx.exec(`INSERT INTO virtual_agent_access (virtual_agent_id, grantee_actor_id) VALUES (5, 2)`)
+	fx.exec(`INSERT INTO discussions (id, topic, status, created_by_actor_id) VALUES (50, 't', 'active', 2)`)
+	fx.setParticipant(50, 2, "joined")
+	fx.setParticipant(50, 5, "joined")
+	fx.exec(`INSERT INTO discussion_votes (id, discussion_id, question, status, proposed_by_actor_id) VALUES (50, 50, 'q', 'open', 2)`)
+	fx.exec(`INSERT INTO discussion_ballots (vote_id, actor_id, choice) VALUES (50, 2, 1)`)
+	standing := func(joined, allowed bool) {
+		t.Helper()
+		gotJoined, gotAllowed, err := fx.s.Discussions.AgentStanding(t.Context(), discussion.IntID(50), 5)
+		if err != nil || gotJoined != joined || gotAllowed != allowed {
+			t.Errorf("joined %v allowed %v %v, want %v %v", gotJoined, gotAllowed, err, joined, allowed)
+		}
+	}
+	standing(true, true)
+	fx.exec(`DELETE FROM virtual_agent_access WHERE virtual_agent_id = 5`)
+	standing(true, false)
+	if err := fx.s.Agents.HandleVirtualAgent(t.Context(),
+		json.RawMessage(`{"type":"virtual-agent","discussionId":50,"triggerType":"message"}`), system.Meta{}); err != nil {
+		t.Fatal(err)
+	}
+	standing(false, false)
+	if got := fx.participant(50, 5); got != "left" {
+		t.Errorf("helper is %q, want left", got)
+	}
+	if n := fx.count("SELECT count(*) FROM chat_message_texts WHERE from_actor_id = 5"); n != 0 {
+		t.Errorf("helper posted %d messages", n)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for fx.count("SELECT count(*) FROM discussion_votes WHERE id = 50 AND status = 'closed'") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the vote still waits for the agent that left")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

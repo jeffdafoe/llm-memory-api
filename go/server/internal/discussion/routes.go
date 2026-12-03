@@ -231,6 +231,14 @@ func (rt *Routes) create(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 
+	byName, err := s.Actors.ResolveMultipleByName(ctx, all)
+	if err != nil {
+		return err
+	}
+	if _, err := s.virtualAgents(ctx, creator.ID, all, byName); err != nil {
+		return err
+	}
+
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return err
@@ -715,6 +723,13 @@ func (rt *Routes) join(w http.ResponseWriter, r *http.Request) error {
 	}
 	if current == "joined" {
 		return httpapi.WriteJSON(w, http.StatusOK, joinResult{DiscussionID: id, Agent: agent, Status: "joined", DiscussionStatus: status, Message: "Already joined"})
+	}
+	allowed, err := s.creatorMayUse(ctx, id.Param(), actor.ID)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return noAgentAccess(agent)
 	}
 	// timed_out, deferred and left participants may join again.
 	if _, err := s.DB.Exec(ctx,

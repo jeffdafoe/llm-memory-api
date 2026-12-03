@@ -180,6 +180,11 @@ func (h *discussionHarness) Send(ctx context.Context, in chat.SendInput) (*chat.
 	return &chat.Sent{}, nil, nil
 }
 
+// AgentStanding is not part of the recorded scenarios: every agent may answer.
+func (h *discussionHarness) AgentStanding(ctx context.Context, discussionID discussion.ID, actorID int) (joined, allowed bool, err error) {
+	return true, true, nil
+}
+
 func (h *discussionHarness) EvaluateVote(ctx context.Context, voteID discussion.ID) error {
 	id := jsonOf(voteID)
 	_, err := h.r.record("evaluate-vote", []*string{&id}, false)

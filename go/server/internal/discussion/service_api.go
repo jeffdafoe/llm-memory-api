@@ -77,8 +77,8 @@ type CreateResult struct {
 }
 
 // Create starts a discussion. The creator joins at once, and so does every
-// virtual agent among the participants; the rest are invited and told so
-// in the background.
+// virtual agent among the participants, which the creator must be allowed to
+// use; the rest are invited and told so in the background.
 func (s *Service) Create(ctx context.Context, in CreateInput) (*CreateResult, error) {
 	if in.Topic == "" || in.CreatedBy == "" || in.Participants == nil {
 		return nil, apierr.New(http.StatusBadRequest, "Required fields: topic, created_by, participants (array)")
@@ -144,6 +144,11 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*CreateResult, er
 		s.log("conflict_cleared", logger.Fields{field("discussion_id", existingID), field("new_status", now), field("agent", in.CreatedBy)})
 	}
 
+	virtual, err := s.virtualAgents(ctx, creator.ID, all, actorMap)
+	if err != nil {
+		return nil, err
+	}
+
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -178,23 +183,6 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*CreateResult, er
 		"INSERT INTO discussions (topic, created_by_actor_id, status, channel, mode, context, timeout_at) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, created_at",
 		in.Topic, creator.ID, "waiting", channel, mode, storedContext, timeoutParam).Scan(&id, &createdAt); err != nil {
 		return nil, err
-	}
-
-	actorIDs := make([]int, len(all))
-	for i, name := range all {
-		actorIDs[i] = actorMap[name].ID
-	}
-	rows, err := tx.Query(ctx, "SELECT actor_id FROM agent_configuration WHERE actor_id = ANY($1) AND virtual = TRUE", actorIDs)
-	if err != nil {
-		return nil, err
-	}
-	virtualIDs, err := pgx.CollectRows(rows, pgx.RowTo[int])
-	if err != nil {
-		return nil, err
-	}
-	virtual := map[int]bool{}
-	for _, v := range virtualIDs {
-		virtual[v] = true
 	}
 
 	insert := func(agent, role string, join bool) error {
@@ -531,6 +519,13 @@ func (s *Service) Join(ctx context.Context, discussionID ID, agent string) (*Joi
 	}
 	if current == "joined" {
 		return &JoinResult{DiscussionID: discussionID, Agent: agent, Status: "joined", DiscussionStatus: status, Message: "Already joined"}, nil
+	}
+	allowed, err := s.creatorMayUse(ctx, discussionID.Param(), actor.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, noAgentAccess(agent)
 	}
 	if _, err := s.DB.Exec(ctx,
 		"UPDATE discussion_participants SET status = $1, joined_at = NOW() WHERE discussion_id = $2 AND actor_id = $3",

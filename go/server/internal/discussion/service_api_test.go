@@ -96,6 +96,7 @@ func TestCreateAutoJoinsVirtualAgents(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows([]string{"id", "created_at"}).AddRow(201, fixedNow))
 	mock.ExpectQuery(q("SELECT actor_id FROM agent_configuration WHERE actor_id = ANY($1) AND virtual = TRUE")).WithArgs([]int{1, 5, 3}).
 		WillReturnRows(pgxmock.NewRows([]string{"actor_id"}).AddRow(5))
+	mock.ExpectQuery("virtual_agent_access").WithArgs(1, 5).WillReturnRows(pgxmock.NewRows([]string{"has_access"}).AddRow(true))
 	insertParticipant := q("INSERT INTO discussion_participants (discussion_id, actor_id, status, role, joined_at) VALUES ($1, $2, $3, $4, $5)")
 	mock.ExpectExec(insertParticipant).WithArgs(201, 1, "joined", "required", pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	mock.ExpectExec(insertParticipant).WithArgs(201, 5, "joined", "required", pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("INSERT", 1))
