@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -43,10 +44,26 @@ func hasNoteAccess(ctx context.Context, conn db.DB, namespace, slug string, acto
 	return true, nil
 }
 
+// canShareWith reports whether the caller may name the actor in a share: one
+// it may see, or one that opted in to being found by the share dialog
+// (actorsSearchable). The share lists show the grantee's name, so any other
+// actor is the same to the caller as a missing one.
+func (rt *ContentRoutes) canShareWith(r *http.Request, actorID int) (bool, error) {
+	var searchable bool
+	err := rt.DB.QueryRow(r.Context(), "SELECT visible_to_others FROM actors WHERE id = $1", actorID).Scan(&searchable)
+	if isNoRows(err) {
+		return false, nil
+	}
+	if err != nil || searchable {
+		return searchable, err
+	}
+	return rt.Visibility.CanSee(r.Context(), httpapi.StateOf(r).ActorID, actorID)
+}
+
 // sharesCreate is POST /admin/shares/create: a share of a note or a folder
-// (a slug pattern ending in "/") with one actor, or with everyone when
-// grantee_actor_id is absent or null. An active share of the same pattern
-// to the same grantee has its flags replaced instead.
+// (a slug pattern ending in "/") with one actor (canShareWith), or with
+// everyone when grantee_actor_id is absent or null. An active share of the
+// same pattern to the same grantee has its flags replaced instead.
 func (rt *ContentRoutes) sharesCreate(w http.ResponseWriter, r *http.Request) error {
 	f, ok := httpapi.BodyFields(r)
 	if !ok {
@@ -94,6 +111,21 @@ func (rt *ContentRoutes) sharesCreate(w http.ResponseWriter, r *http.Request) er
 	if shareWithAll && canDelete {
 		return apierr.New(http.StatusBadRequest, "Share-with-all cannot grant delete permission")
 	}
+	var granteeID int64
+	if !shareWithAll {
+		// The id checked here is the one the share stores. An actor id is a
+		// Postgres integer, so nothing larger can name one.
+		granteeID, ok = SafeInt(grantee)
+		if !ok || granteeID <= 0 || granteeID > math.MaxInt32 {
+			return httpapi.BadRequest(w, "Invalid grantee_actor_id")
+		}
+		if ok, err := rt.canShareWith(r, int(granteeID)); !ok {
+			if err != nil {
+				return err
+			}
+			return notFound(w, "Actor not found")
+		}
+	}
 
 	// A share is a row keyed by its owner namespace's name, which the admin
 	// actor delete erases with the namespace's actor (GDPR Art. 17). The
@@ -131,7 +163,7 @@ func (rt *ContentRoutes) sharesCreate(w http.ResponseWriter, r *http.Request) er
 		existing, err = pgjson.Query(ctx, tx, `SELECT id FROM note_permissions
          WHERE owner_namespace = $1 AND slug_pattern = $2
            AND grantee_actor_id = $3
-           AND revoked_at IS NULL`, owner, pattern, pgbind.Value(grantee))
+           AND revoked_at IS NULL`, owner, pattern, granteeID)
 	}
 	if err != nil {
 		return err
@@ -144,7 +176,7 @@ func (rt *ContentRoutes) sharesCreate(w http.ResponseWriter, r *http.Request) er
 	} else {
 		var granteeParam any
 		if !shareWithAll {
-			granteeParam = pgbind.Value(grantee)
+			granteeParam = granteeID
 		}
 		share, _, err = pgjson.QueryOne(ctx, tx, `INSERT INTO note_permissions (owner_namespace, slug_pattern, grantee_actor_id, can_read, can_write, can_delete, granted_by)
          VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
