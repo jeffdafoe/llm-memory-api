@@ -11,6 +11,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/admin"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/agent"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/attempts"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/auth"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/chat"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
@@ -63,6 +64,8 @@ type Services struct {
 	Agents      *virtualagent.Service
 	Visibility  *visibility.Visibility
 	MCP         *mcp.Server
+	// Logins limits wrong guesses; the three logins share it.
+	Logins *attempts.LoginGuard
 }
 
 // NewServices wires the shared services over one database and config store.
@@ -141,6 +144,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 		Providers:   llm,
 		Agents:      vaService,
 		Visibility:  vis,
+		Logins:      attempts.NewLoginGuard(nil),
 		MCP: &mcp.Server{
 			DB: conn, Config: store, Log: log, Events: bc, Namespaces: namespaces,
 			Shares: &permissions.NoteShares{DB: conn}, Notes: notesService, Memory: mem,
@@ -208,6 +212,7 @@ func Handler(s *Services) http.Handler {
 		Common: adminCommon, Config: s.Config, Sessions: s.Sessions, SessionAuth: s.SessionAuth,
 		Providers: s.Providers, Namespaces: s.Namespaces, Agents: s.Agents, Mail: s.Mail, Notes: s.Notes,
 		Moderator: virtualagent.Moderator{DB: s.DB, Log: s.Log}, BaseURL: os.Getenv("BASE_URL"),
+		Logins: s.Logins,
 	}).Register(adminMux)
 	(&admin.ContentRoutes{
 		Common: adminCommon, Config: s.Config, Notes: s.Notes, Memory: s.Memory, Namespaces: s.Namespaces,
@@ -231,6 +236,7 @@ func Handler(s *Services) http.Handler {
 		DB: s.DB, Config: s.Config, Log: s.Log, Router: s.Router, Events: s.Events,
 		Sessions: s.Sessions, SessionAuth: s.SessionAuth, Notes: s.Notes,
 		Namespaces: s.Namespaces, Visibility: s.Visibility, Agents: s.Agents,
+		Logins: s.Logins,
 	}).Register(v1)
 	(&syserrors.Routes{Recorder: s.Errors, Router: s.Router, Log: s.Log}).Register(v1)
 	// routes/sim.js is mounted after the routes above in Node; its /sim gate
@@ -254,7 +260,7 @@ func Handler(s *Services) http.Handler {
 	// Top-level routes outside /v1, with no auth: OAuth (mounted before /mcp
 	// and /v1 in Node) and registration (after them; no path overlaps).
 	top := httpapi.NewRawMux("", http.HandlerFunc(httpapi.NotFound))
-	oauth.New(s.DB, s.Config, s.Actors, s.APIKeys, s.Log, os.Getenv("BASE_URL")).Register(top)
+	oauth.New(s.DB, s.Config, s.Actors, s.APIKeys, s.Log, s.Logins, os.Getenv("BASE_URL")).Register(top)
 	(&registration.Routes{
 		DB: s.DB, Config: s.Config, Actors: s.Actors, Log: s.Log, Mail: s.Mail, Notes: s.Notes,
 		Moderator: virtualagent.Moderator{DB: s.DB, Log: s.Log},

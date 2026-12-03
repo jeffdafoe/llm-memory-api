@@ -296,6 +296,29 @@ func TestRequestLogRow(t *testing.T) {
 	testutil.WaitMet(t, mock)
 }
 
+// A request_log row never holds the query string: /mcp accepts its token there.
+func TestRequestLogLeavesOutQuery(t *testing.T) {
+	cases := []struct{ target, body, want string }{
+		{"/mcp?token=secret", `{"method":"tools/call","params":{"name":"save_note"}}`, "/mcp → save_note"},
+		{"/mcp?x=1&TOKEN=secret", "", "/mcp"},
+		{"/authorize?client_id=a&token=secret", "", "/authorize"},
+		{"http://memory.example/mcp?token=secret", "", "/mcp"},
+		{"/nope?", "", "/nope"},
+	}
+	for _, c := range cases {
+		mock := testutil.NewMock(t)
+		mock.ExpectExec("INSERT INTO request_log").
+			WithArgs("POST", c.want, 200, pgxmock.AnyArg(), (*int)(nil), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+			WillReturnResult(pgxmock.NewResult("INSERT", 1))
+		rl := &RequestLog{DB: mock}
+		h := WithState(ParseJSONBody(rl.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))))
+		r := httptest.NewRequest("POST", c.target, strings.NewReader(c.body))
+		r.Header.Set("Content-Type", "application/json")
+		h.ServeHTTP(httptest.NewRecorder(), r)
+		testutil.WaitMet(t, mock)
+	}
+}
+
 func TestRequestLogSkipsExcludedPaths(t *testing.T) {
 	mock := testutil.NewMock(t)
 	rl := &RequestLog{DB: mock}

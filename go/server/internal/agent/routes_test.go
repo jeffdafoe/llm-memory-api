@@ -16,6 +16,7 @@ import (
 	"github.com/pashagolub/pgxmock/v6"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/attempts"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/auth"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
@@ -57,6 +58,7 @@ func newRoutes(t *testing.T, values map[string]string) (*Routes, pgxmock.PgxPool
 		Notes: &notes.Service{DB: mock, Config: store, Actors: cache,
 			Errors: &syserrors.Recorder{DB: mock, Actors: cache, Errorf: log.Errorf}, Events: ev},
 		Visibility: &visibility.Visibility{DB: mock, Admin: notSuper{}},
+		Logins:     attempts.NewLoginGuard(nil),
 		Now:        func() time.Time { return time.Date(2026, 11, 6, 12, 0, 0, 123456789, time.UTC) },
 	}, mock, ev
 }
@@ -205,8 +207,12 @@ func TestLoginOpensSession(t *testing.T) {
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 	rec := httptest.NewRecorder()
-	if err := rt.login(rec, request(`{"agent":"agent-a","passphrase":"right-phrase","subsystem":" sync! "}`, "", 0)); err != nil {
+	r := request(`{"agent":"agent-a","passphrase":"right-phrase","subsystem":" sync! "}`, "", 0)
+	if err := rt.login(rec, r); err != nil {
 		t.Fatal(err)
+	}
+	if id := httpapi.StateOf(r).ActorID; id != 11 {
+		t.Errorf("request_log would name actor %d", id)
 	}
 	var got loginResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
@@ -238,6 +244,57 @@ func TestLoginWrongPassphrase(t *testing.T) {
 	}
 	if rec.Code != 403 {
 		t.Errorf("%d %s", rec.Code, rec.Body)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+// Correct passphrases are never limited. Five wrong ones block the address
+// for that agent, before any query; another address can still log in.
+func TestLoginLimit(t *testing.T) {
+	rt, mock, _ := newRoutes(t, nil)
+	salt := "00ff"
+	hash, _ := auth.Hash("right-phrase", salt)
+	name, status := "agent-a", "active"
+	from := func(address, passphrase string) *httptest.ResponseRecorder {
+		r := request(`{"agent":"agent-a","passphrase":"`+passphrase+`"}`, "", 0)
+		r.Header.Set("X-Forwarded-For", "198.51.100.99, "+address)
+		rec := httptest.NewRecorder()
+		if err := rt.login(rec, r); err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	expect := func(right bool) {
+		mock.ExpectQuery(regexp.QuoteMeta("WHERE a.name = $1")).WithArgs("agent-a").
+			WillReturnRows(pgxmock.NewRows([]string{"actor_id", "agent", "token_hash", "token_salt", "status"}).
+				AddRow(11, &name, &hash, &salt, &status))
+		if right {
+			mock.ExpectExec("INSERT INTO sessions").WithArgs(11, pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WillReturnResult(pgxmock.NewResult("INSERT", 1))
+			mock.ExpectExec("UPDATE actors SET last_seen").WithArgs(11).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		}
+	}
+	for i := 0; i < 10; i++ {
+		expect(true)
+		if rec := from("192.0.2.1", "right-phrase"); rec.Code != 200 {
+			t.Fatalf("login %d: %d %s", i, rec.Code, rec.Body)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		expect(false)
+		if rec := from("192.0.2.1", "guess"); rec.Code != 403 {
+			t.Fatalf("guess %d: %d %s", i, rec.Code, rec.Body)
+		}
+	}
+	rec := from("192.0.2.1", "right-phrase")
+	if rec.Code != 429 || rec.Header().Get("Retry-After") == "" || rec.Body.String() != errorBody("RATE_LIMITED", "Too many attempts. Try again in 15 minutes.") {
+		t.Fatalf("limited: %d %v %s", rec.Code, rec.Header(), rec.Body)
+	}
+	expect(true)
+	if rec := from("192.0.2.2", "right-phrase"); rec.Code != 200 {
+		t.Fatalf("other address: %d %s", rec.Code, rec.Body)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Error(err)

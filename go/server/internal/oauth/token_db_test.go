@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/attempts"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/auth"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
@@ -43,7 +44,7 @@ func newDBHarness(t *testing.T) *dbHarness {
 	store.Set("signup_funnel_since", "2026-10-01T00:00:00Z")
 	cache := actors.NewCache(pool)
 	keys := &auth.APIKeys{DB: pool}
-	rt := New(pool, store, cache, keys, logger.New(pool, cache, ""), "")
+	rt := New(pool, store, cache, keys, logger.New(pool, cache, ""), attempts.NewLoginGuard(nil), "")
 	mux := httpapi.NewRawMux("", http.HandlerFunc(httpapi.NotFound))
 	rt.Register(mux)
 	return &dbHarness{
