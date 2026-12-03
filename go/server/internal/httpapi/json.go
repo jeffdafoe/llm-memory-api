@@ -42,3 +42,14 @@ type ErrorDetail struct {
 func WriteError(w http.ResponseWriter, status int, code, message string) {
 	WriteJSON(w, status, ErrorBody{Error: ErrorDetail{Code: code, Message: message}})
 }
+
+// WriteRateLimited refuses an attempt until retryAfterSeconds have passed.
+func WriteRateLimited(w http.ResponseWriter, retryAfterSeconds int) {
+	minutes := (retryAfterSeconds + 59) / 60
+	plural := "s"
+	if minutes == 1 {
+		plural = ""
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds))
+	WriteError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many attempts. Try again in "+strconv.Itoa(minutes)+" minute"+plural+".")
+}

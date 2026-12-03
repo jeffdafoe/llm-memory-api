@@ -1,13 +1,13 @@
-// Package attempts is the in-memory attempt limiter (Node's
-// services/attempt-limiter.js) that throttles password guessing: the
-// connector login on /authorize, and later the dashboard login and the
-// account-link route.
+// Package attempts throttles password guessing, in memory. Limiter (Node's
+// services/attempt-limiter.js) counts every attempt and guards the
+// account-link route; LoginGuard counts wrong guesses only and guards the
+// logins.
 //
 // It is deliberately in-process. The server runs as one process, so the
 // counters are already global; losing them on a restart only resets the
-// window early. Attempts are counted when they start (Acquire), not when they
-// fail, so a burst of parallel requests cannot all pass the check before the
-// first failure is recorded, and a success refunds nothing.
+// window early. Limiter counts an attempt when it starts (Acquire), not when
+// it fails, so a burst of parallel requests cannot all pass the check before
+// the first failure is recorded, and a success refunds nothing.
 package attempts
 
 import (
