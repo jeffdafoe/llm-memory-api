@@ -50,12 +50,6 @@ import (
 // server-side.
 const tokenTTLSeconds = 86400
 
-// loginWindow: at most 5 password tries per agent name and 20 per client
-// address in 15 minutes. Every try counts, right or wrong. The per-name cap
-// lets someone lock a name out for 15 minutes; that is the accepted cost of
-// not letting them guess at it.
-const loginWindow = 15 * time.Minute
-
 // KeyFinder resolves an API key (auth.APIKeys).
 type KeyFinder interface {
 	Find(ctx context.Context, token string, actorID int) (*auth.APIKeyMatch, error)
@@ -74,18 +68,17 @@ type Routes struct {
 	public         *PublicClients
 	codes          *codeStore
 	verifyPassword func(ctx context.Context, conn db.DB, username, password string) (*auth.PasswordAccount, error)
-	agentLimiter   *attempts.Limiter
-	addrLimiter    *attempts.Limiter
+	logins         *attempts.LoginGuard
 }
 
-// New returns the routes with their in-memory state (codes, login limits).
-func New(conn db.DB, store *config.Store, actorCache *actors.Cache, keys KeyFinder, log *logger.Logger, baseURL string) *Routes {
+// New returns the routes with their in-memory codes. logins is the guard the
+// dashboard login uses too: both check the same password.
+func New(conn db.DB, store *config.Store, actorCache *actors.Cache, keys KeyFinder, log *logger.Logger, logins *attempts.LoginGuard, baseURL string) *Routes {
 	rt := &Routes{DB: conn, Config: store, Actors: actorCache, APIKeys: keys, Log: log, BaseURL: baseURL}
 	rt.verifyPassword = auth.VerifyPasswordLogin
 	rt.public = &PublicClients{SigningSecret: func() (string, error) { return store.Get("mcp_oauth_bearer_secret") }}
 	rt.codes = newCodeStore(nil)
-	rt.agentLimiter = attempts.New(attempts.Options{MaxAttempts: 5, Window: loginWindow})
-	rt.addrLimiter = attempts.New(attempts.Options{MaxAttempts: 20, Window: loginWindow})
+	rt.logins = logins
 	return rt
 }
 
@@ -515,8 +508,8 @@ func (rt *Routes) authorizePost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	address := httpapi.ClientAddress(r)
-	allowed, wait := attempts.Acquire(attempts.Pair{Limiter: rt.agentLimiter, Key: agent}, attempts.Pair{Limiter: rt.addrLimiter, Key: address})
-	if !allowed {
+	try, wait := rt.logins.Begin(r.Context(), attempts.Password, agent, address)
+	if try == nil {
 		minutes := int(math.Max(1, math.Ceil(float64(wait)/60)))
 		plural := "s"
 		if minutes == 1 {
@@ -527,6 +520,7 @@ func (rt *Routes) authorizePost(w http.ResponseWriter, r *http.Request) {
 		showForm(http.StatusTooManyRequests, fmt.Sprintf("Too many tries. Wait %d minute%s and try again.", minutes, plural))
 		return
 	}
+	defer try.Release()
 
 	login, err := rt.verifyPassword(r.Context(), rt.DB, agent, password)
 	if err != nil {
@@ -535,11 +529,16 @@ func (rt *Routes) authorizePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if login == nil {
+		try.Failed()
 		rt.Log.Log("oauth", "connector_login_failed", logger.Fields{{Key: "agent", Value: agent}, {Key: "address", Value: address}})
 		showForm(http.StatusUnauthorized, "Wrong agent name or password.")
 		return
 	}
 
+	try.Succeeded()
+	// request_log then names the account on this login's row, which is how the
+	// guard knows the address after a restart (attempts.LoginGuard.LoadKnown).
+	httpapi.StateOf(r).ActorID = login.ID
 	rt.Log.Log("oauth", "connector_login", logger.Fields{{Key: "agent", Value: login.Name}, {Key: "client_kind", Value: kind}})
 	clientID, _ := body.String("client_id")
 	challenge, _ := body.String("code_challenge")

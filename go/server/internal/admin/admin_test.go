@@ -60,6 +60,7 @@ func newRoutes(t *testing.T, values map[string]string) (*Routes, pgxmock.PgxPool
 		Providers:   &providers.Providers{Config: store, Log: log},
 		Namespaces:  &permissions.Namespaces{DB: mock},
 		Now:         func() time.Time { return testNow },
+		Logins:      attempts.NewLoginGuard(func() time.Time { return testNow }),
 	}
 	// A fixed clock, so Retry-After does not depend on how long the
 	// hashing in the earlier attempts took.
@@ -277,7 +278,11 @@ func TestLogin(t *testing.T) {
 	grants(mock, 7, "dashboard", "read")
 
 	rec := httptest.NewRecorder()
-	rt.login(rec, request(`{"username":" Alice ","password":"right password"}`))
+	r := request(`{"username":" Alice ","password":"right password"}`)
+	rt.login(rec, r)
+	if id := httpapi.StateOf(r).ActorID; id != 7 {
+		t.Errorf("request_log would name actor %d", id)
+	}
 	var got struct {
 		SessionToken string          `json:"session_token"`
 		ExpiresAt    string          `json:"expires_at"`
@@ -303,6 +308,39 @@ func TestLogin(t *testing.T) {
 		rt.login(rec, request(`{"username":"`+c[0]+`","password":"`+c[1]+`"}`))
 		check(t, c[0], rec, 401, errorBody("INVALID_CREDENTIALS", "Invalid username or password"))
 	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Five wrong passwords block the address for that name with 429, before any
+// query; another address can still try. An unknown name is blocked the same.
+func TestLoginLimit(t *testing.T) {
+	rt, mock, _ := newRoutes(t, nil)
+	from := func(address, username string) *httptest.ResponseRecorder {
+		r := request(`{"username":"` + username + `","password":"guess"}`)
+		r.Header.Set("X-Forwarded-For", "198.51.100.99, "+address)
+		rec := httptest.NewRecorder()
+		rt.login(rec, r)
+		return rec
+	}
+	for _, name := range []string{"alice", "nobody"} {
+		for i := 0; i < 5; i++ {
+			if name == "alice" {
+				passwordRow(mock, name, 7, "right password")
+			} else {
+				noPasswordRow(mock, name)
+			}
+			check(t, name, from("192.0.2.1", name), 401, errorBody("INVALID_CREDENTIALS", "Invalid username or password"))
+		}
+		rec := from("192.0.2.1", name)
+		check(t, name+" limited", rec, 429, errorBody("RATE_LIMITED", "Too many attempts. Try again in 15 minutes."))
+		if rec.Header().Get("Retry-After") != "900" {
+			t.Errorf("Retry-After %q", rec.Header().Get("Retry-After"))
+		}
+	}
+	passwordRow(mock, "alice", 7, "right password")
+	check(t, "other address", from("192.0.2.2", "alice"), 401, errorBody("INVALID_CREDENTIALS", "Invalid username or password"))
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
 	}

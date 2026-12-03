@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -81,16 +80,30 @@ func (rt *Routes) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	address := httpapi.ClientAddress(r)
+	try, retryAfter := rt.Logins.Begin(r.Context(), attempts.Password, username, address)
+	if try == nil {
+		rt.LogAdmin("login_limited", logger.Fields{{Key: "username", Value: username}, {Key: "address", Value: address}})
+		httpapi.WriteRateLimited(w, retryAfter)
+		return
+	}
+	defer try.Release()
+
 	account, err := auth.VerifyPasswordLogin(r.Context(), rt.DB, username, password)
 	if err != nil {
 		rt.fail(w, "Admin login error", "Login failed", err)
 		return
 	}
 	if account == nil {
+		try.Failed()
 		rt.LogAdmin("login_failed", logger.Fields{{Key: "username", Value: username}})
 		httpapi.WriteError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Invalid username or password")
 		return
 	}
+	try.Succeeded()
+	// request_log then names the account on this login's row, which is how the
+	// guard knows the address after a restart (attempts.LoginGuard.LoadKnown).
+	httpapi.StateOf(r).ActorID = account.ID
 
 	token := newSessionToken()
 	salt := auth.GenerateSalt()
@@ -191,9 +204,7 @@ func (rt *Routes) linkAccount(w http.ResponseWriter, r *http.Request) {
 		attempts.Pair{Limiter: rt.linkTarget, Key: username},
 	)
 	if !allowed {
-		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-		minutes := int(math.Ceil(float64(retryAfter) / 60))
-		httpapi.WriteError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many attempts. Try again in "+strconv.Itoa(minutes)+" minutes.")
+		httpapi.WriteRateLimited(w, retryAfter)
 		return
 	}
 
