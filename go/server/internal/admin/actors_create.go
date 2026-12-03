@@ -84,6 +84,9 @@ func (rt *Routes) actorsCreate(w http.ResponseWriter, r *http.Request) error {
 		if float64(jsutil.UTF16Len(password)) < minLen {
 			return httpapi.BadRequest(w, tooShort)
 		}
+		if auth.IsCommonPassword(password) {
+			return httpapi.BadRequest(w, auth.CommonPasswordMessage)
+		}
 	}
 
 	notNull := func(name string) bool {
@@ -129,14 +132,14 @@ func (rt *Routes) actorsCreate(w http.ResponseWriter, r *http.Request) error {
 	// Every actor gets a passphrase for API auth.
 	phrase := diceware.Passphrase()
 	phraseSalt := auth.GenerateSalt()
-	phraseHash, err := auth.Hash(phrase, phraseSalt)
+	phraseHash, err := auth.HashPassword(phrase, phraseSalt)
 	if err != nil {
 		return err
 	}
 	var passwordHash, passwordSalt any
 	if uiAccess {
 		salt := auth.GenerateSalt()
-		hash, err := auth.Hash(password, salt)
+		hash, err := auth.HashPassword(password, salt)
 		if err != nil {
 			return err
 		}

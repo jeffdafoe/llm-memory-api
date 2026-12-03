@@ -191,7 +191,7 @@ func TestLoginUnknownAgent(t *testing.T) {
 func TestLoginOpensSession(t *testing.T) {
 	rt, mock, _ := newRoutes(t, nil)
 	salt := "00ff"
-	hash, _ := auth.Hash("right-phrase", salt)
+	hash, _ := auth.HashPassword("right-phrase", salt)
 	name, status := "agent-a", "active"
 	mock.ExpectQuery(regexp.QuoteMeta("WHERE a.name = $1 AND a.token_hash IS NOT NULL")).
 		WithArgs("agent-a").
@@ -232,7 +232,7 @@ func TestLoginOpensSession(t *testing.T) {
 func TestLoginWrongPassphrase(t *testing.T) {
 	rt, mock, _ := newRoutes(t, nil)
 	salt := "00ff"
-	hash, _ := auth.Hash("right-phrase", salt)
+	hash, _ := auth.HashPassword("right-phrase", salt)
 	name, status := "agent-a", "active"
 	mock.ExpectQuery(regexp.QuoteMeta("WHERE a.name = $1")).
 		WithArgs("agent-a").
@@ -255,7 +255,7 @@ func TestLoginWrongPassphrase(t *testing.T) {
 func TestLoginLimit(t *testing.T) {
 	rt, mock, _ := newRoutes(t, nil)
 	salt := "00ff"
-	hash, _ := auth.Hash("right-phrase", salt)
+	hash, _ := auth.HashPassword("right-phrase", salt)
 	name, status := "agent-a", "active"
 	from := func(address, passphrase string) *httptest.ResponseRecorder {
 		r := request(`{"agent":"agent-a","passphrase":"`+passphrase+`"}`, "", 0)
@@ -332,7 +332,7 @@ func TestLogoutWithoutAgent(t *testing.T) {
 func TestRotateWrongPassphrase(t *testing.T) {
 	rt, mock, _ := newRoutes(t, nil)
 	salt := "00ff"
-	hash, _ := auth.Hash("current", salt)
+	hash, _ := auth.HashPassword("current", salt)
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT token_hash, token_salt FROM actors WHERE id = $1")).
 		WithArgs(11).
 		WillReturnRows(pgxmock.NewRows([]string{"token_hash", "token_salt"}).AddRow(&hash, &salt))
@@ -345,6 +345,74 @@ func TestRotateWrongPassphrase(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Error(err)
+	}
+}
+
+// Five wrong current passphrases block the address before any query, at the
+// login too.
+func TestRotateLimit(t *testing.T) {
+	rt, mock, _ := newRoutes(t, nil)
+	salt := "00ff"
+	hash, _ := auth.HashPassword("current", salt)
+	rotate := func(current string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		if err := rt.rotate(rec, request(`{"current_passphrase":"`+current+`"}`, "agent-a", 11)); err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	for i := 0; i < 5; i++ {
+		mock.ExpectQuery(regexp.QuoteMeta("SELECT token_hash, token_salt FROM actors WHERE id = $1")).WithArgs(11).
+			WillReturnRows(pgxmock.NewRows([]string{"token_hash", "token_salt"}).AddRow(&hash, &salt))
+		if rec := rotate("wrong"); rec.Code != 403 {
+			t.Fatalf("guess %d: %d %s", i, rec.Code, rec.Body)
+		}
+	}
+	if rec := rotate("current"); rec.Code != 429 || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	rec := httptest.NewRecorder()
+	if err := rt.login(rec, request(`{"agent":"agent-a","passphrase":"current"}`, "", 0)); err != nil || rec.Code != 429 {
+		t.Fatalf("login: %v %d %s", err, rec.Code, rec.Body)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+// A login with a passphrase stored the old way replaces the hash. When that
+// write fails the agent is logged in all the same.
+func TestLoginUpgradesPassphrase(t *testing.T) {
+	for _, writeErr := range []error{nil, errors.New("write refused")} {
+		rt, mock, _ := newRoutes(t, nil)
+		salt := "00ff"
+		old, _ := auth.Hash("right-phrase", salt)
+		name, status := "agent-a", "active"
+		mock.ExpectQuery(regexp.QuoteMeta("WHERE a.name = $1")).WithArgs("agent-a").
+			WillReturnRows(pgxmock.NewRows([]string{"actor_id", "agent", "token_hash", "token_salt", "status"}).
+				AddRow(11, &name, &old, &salt, &status))
+		upgrade := mock.ExpectExec(regexp.QuoteMeta("UPDATE actors SET token_hash = $1, token_salt = $2 WHERE id = $3 AND token_hash = $4")).
+			WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), 11, old)
+		if writeErr != nil {
+			upgrade.WillReturnError(writeErr)
+		} else {
+			upgrade.WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		}
+		mock.ExpectExec(regexp.QuoteMeta("INSERT INTO sessions")).
+			WithArgs(11, pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), "api", pgxmock.AnyArg(), pgxmock.AnyArg()).
+			WillReturnResult(pgxmock.NewResult("INSERT", 1))
+		mock.ExpectExec(regexp.QuoteMeta("UPDATE actors SET last_seen = NOW() WHERE id = $1")).WithArgs(11).
+			WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		rec := httptest.NewRecorder()
+		if err := rt.login(rec, request(`{"agent":"agent-a","passphrase":"right-phrase"}`, "", 0)); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != 200 {
+			t.Errorf("write error %v: %d %s", writeErr, rec.Code, rec.Body)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Error(err)
+		}
 	}
 }
 
@@ -364,7 +432,7 @@ func TestRotateNullSalt(t *testing.T) {
 func TestRotate(t *testing.T) {
 	rt, mock, _ := newRoutes(t, nil)
 	salt := "00ff"
-	hash, _ := auth.Hash("current", salt)
+	hash, _ := auth.HashPassword("current", salt)
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT token_hash, token_salt FROM actors WHERE id = $1")).
 		WithArgs(11).
 		WillReturnRows(pgxmock.NewRows([]string{"token_hash", "token_salt"}).AddRow(&hash, &salt))
@@ -689,7 +757,7 @@ func TestRotateSurvivesHangUp(t *testing.T) {
 	rt, mock, _ := newRoutes(t, nil)
 	mock.MatchExpectationsInOrder(true)
 	salt := "00ff"
-	hash, _ := auth.Hash("current", salt)
+	hash, _ := auth.HashPassword("current", salt)
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT token_hash, token_salt FROM actors WHERE id = $1")).
 		WithArgs(11).
 		WillReturnRows(pgxmock.NewRows([]string{"token_hash", "token_salt"}).AddRow(&hash, &salt))
@@ -718,7 +786,7 @@ func TestRotateSurvivesHangUp(t *testing.T) {
 func TestRotateForgetsOnFailure(t *testing.T) {
 	rt, mock, _ := newRoutes(t, nil)
 	salt := "00ff"
-	hash, _ := auth.Hash("current", salt)
+	hash, _ := auth.HashPassword("current", salt)
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT token_hash, token_salt FROM actors WHERE id = $1")).
 		WithArgs(11).
 		WillReturnRows(pgxmock.NewRows([]string{"token_hash", "token_salt"}).AddRow(&hash, &salt))

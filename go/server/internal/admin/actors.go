@@ -579,8 +579,11 @@ func (rt *Routes) actorsPassword(w http.ResponseWriter, r *http.Request) error {
 	if !isString || float64(jsutil.UTF16Len(password)) < minLen {
 		return httpapi.BadRequest(w, "Password must be at least "+jsutil.NumberString(minLen)+" characters")
 	}
+	if auth.IsCommonPassword(password) {
+		return httpapi.BadRequest(w, auth.CommonPasswordMessage)
+	}
 	salt := auth.GenerateSalt()
-	hash, err := auth.Hash(password, salt)
+	hash, err := auth.HashPassword(password, salt)
 	if err != nil {
 		return err
 	}

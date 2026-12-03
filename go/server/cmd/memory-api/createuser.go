@@ -60,7 +60,7 @@ func createUserCommand(args []string) int {
 
 func createUser(ctx context.Context, store userStore, username, password string, stdout, stderr io.Writer) error {
 	salt := auth.GenerateSalt()
-	passwordHash, err := auth.Hash(password, salt)
+	passwordHash, err := auth.HashPassword(password, salt)
 	if err != nil {
 		return err
 	}

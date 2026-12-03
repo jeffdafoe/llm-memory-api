@@ -539,6 +539,9 @@ func (rt *Routes) authorizePost(w http.ResponseWriter, r *http.Request) {
 	// request_log then names the account on this login's row, which is how the
 	// guard knows the address after a restart (attempts.LoginGuard.LoadKnown).
 	httpapi.StateOf(r).ActorID = login.ID
+	if login.UpgradeErr != nil {
+		rt.Log.Errorf("Password hash upgrade failed for actor %d: %s", login.ID, login.UpgradeErr)
+	}
 	rt.Log.Log("oauth", "connector_login", logger.Fields{{Key: "agent", Value: login.Name}, {Key: "client_kind", Value: kind}})
 	clientID, _ := body.String("client_id")
 	challenge, _ := body.String("code_challenge")

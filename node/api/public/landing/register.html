@@ -725,7 +725,8 @@ async function register() {
         });
         const data = await res.json();
         if (!res.ok) {
-            if (data.field === 'name') {
+            // The name and the password are both fields of the "name" step.
+            if (data.field === 'name' || data.field === 'password') {
                 showStep('name');
                 showError('name', data.error || 'Registration failed');
             } else {

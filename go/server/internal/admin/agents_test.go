@@ -175,6 +175,7 @@ func TestActorsCreateValidation(t *testing.T) {
 	cases := []struct{ body, want string }{
 		{`{"name":"x","ui_access":1}`, "Password must be at least 12 characters"},
 		{`{"name":"x","ui_access":true,"password":"short"}`, "Password must be at least 12 characters"},
+		{`{"name":"x","ui_access":true,"password":"123456789012"}`, "This password is on a list of common passwords. Choose a different one."},
 		{`{"name":"x","max_tokens":0}`, "max_tokens must be a positive integer"},
 		{`{"name":"x","max_tokens":"1.5"}`, "max_tokens must be a positive integer"},
 		{`{"name":"x","temperature":"hot"}`, "temperature must be a number between 0 and 2"},

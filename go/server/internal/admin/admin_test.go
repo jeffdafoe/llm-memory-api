@@ -252,7 +252,7 @@ func TestLoginDirectAnswers(t *testing.T) {
 
 func passwordRow(mock pgxmock.PgxPoolIface, name string, id int, password string) {
 	salt := "00ff"
-	hash, _ := auth.Hash(password, salt)
+	hash, _ := auth.HashPassword(password, salt)
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name, password_hash, password_salt FROM actors WHERE name = $1 AND password_hash IS NOT NULL")).
 		WithArgs(name).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "password_hash", "password_salt"}).AddRow(id, name, &hash, &salt))
@@ -456,6 +456,7 @@ func TestChangePassword(t *testing.T) {
 		{"no body", "", 500, errorBody("INTERNAL_ERROR", "Cannot destructure property 'current_password' of 'req.body' as it is undefined.")},
 		{"missing", `{"current_password":"a"}`, 400, errorBody("BAD_REQUEST", "Required fields: current_password, new_password")},
 		{"short", `{"current_password":"a","new_password":"short"}`, 400, errorBody("BAD_REQUEST", "Password must be at least 12 characters")},
+		{"common", `{"current_password":"a","new_password":"123456789012"}`, 400, errorBody("BAD_REQUEST", "This password is on a list of common passwords. Choose a different one.")},
 		{"number", `{"current_password":"a","new_password":123456789012}`, 400, errorBody("BAD_REQUEST", "new_password must be a string")},
 	}
 	for _, c := range cases {
@@ -466,7 +467,7 @@ func TestChangePassword(t *testing.T) {
 
 	current := regexp.QuoteMeta("SELECT password_hash, password_salt FROM actors WHERE id = $1")
 	salt := "00ff"
-	hash, _ := auth.Hash("old password", salt)
+	hash, _ := auth.HashPassword("old password", salt)
 	mock.ExpectQuery(current).WithArgs(2).WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt"}).AddRow(&hash, &salt))
 	rec := httptest.NewRecorder()
 	rt.changePassword(rec, request(`{"current_password":"wrong","new_password":"a long new password"}`))
@@ -484,6 +485,49 @@ func TestChangePassword(t *testing.T) {
 	rec = httptest.NewRecorder()
 	rt.changePassword(rec, request(`{"current_password":"old password","new_password":"a long new password"}`))
 	check(t, "changed", rec, 200, `{"message":"Password changed"}`)
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Five wrong current passwords block the address before any query, and the
+// same address is then refused at the login too. The right password is refused
+// with the rest, or a guesser could tell it.
+func TestChangePasswordLimit(t *testing.T) {
+	rt, mock, _ := newRoutes(t, map[string]string{"minimum_password_length": "12"})
+	salt := "00ff"
+	hash, _ := auth.HashPassword("old password", salt)
+	change := func(current string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		rt.changePassword(rec, request(`{"current_password":"`+current+`","new_password":"a long new password"}`))
+		return rec
+	}
+	for i := 0; i < 5; i++ {
+		mock.ExpectQuery(regexp.QuoteMeta("SELECT password_hash, password_salt FROM actors WHERE id = $1")).WithArgs(2).
+			WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt"}).AddRow(&hash, &salt))
+		check(t, "wrong", change("wrong"), 400, errorBody("INVALID_CREDENTIALS", "Current password is incorrect"))
+	}
+	limited := errorBody("RATE_LIMITED", "Too many attempts. Try again in 15 minutes.")
+	check(t, "limited", change("old password"), 429, limited)
+	rec := httptest.NewRecorder()
+	rt.login(rec, request(`{"username":"admin","password":"old password"}`))
+	check(t, "login", rec, 429, limited)
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The dashboard's "set password" for an account refuses a common one too.
+func TestActorsPasswordCommon(t *testing.T) {
+	rt, mock, _ := newRoutes(t, map[string]string{"minimum_password_length": "10"})
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name FROM actors WHERE id = $1")).WithArgs(2).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(2, "admin"))
+	grants(mock, 2, "agents", "write")
+	rec := httptest.NewRecorder()
+	if err := rt.actorsPassword(rec, request(`{"actor_id":2,"password":"Password123"}`)); err != nil {
+		t.Fatal(err)
+	}
+	check(t, "common", rec, 400, errorBody("BAD_REQUEST", "This password is on a list of common passwords. Choose a different one."))
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
 	}

@@ -318,6 +318,7 @@ func TestRegisterValidation(t *testing.T) {
 		{true, `{}`, 400, "Agent name is required"},
 		{false, `{"name":"newcomer","password":"long-enough-password"}`, 400, "Invite code is required (open registration is disabled)"},
 		{true, `{"name":"newcomer","password":"short"}`, 400, "Password must be at least 10 characters"},
+		{true, `{"name":"newcomer","password":"Password123"}`, 400, "This password is on a list of common passwords. Choose a different one."},
 		{true, `{"name":"newcomer","password":["a","b"]}`, 400, "Password must be at least 10 characters"},
 		{true, `{"name":"newcomer","password":{"length":3}}`, 400, "Password must be at least 10 characters"},
 		{true, `{"name":"1bad","password":"long-enough-password"}`, 400, nameRule},

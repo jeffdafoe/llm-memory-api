@@ -22,10 +22,6 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/sanitize"
 )
 
-// dummySalt is hashed against when the account-link target is unknown, so a
-// miss costs the same as a wrong password.
-var dummySalt = auth.GenerateSalt()
-
 // newSessionToken is 48 random bytes in base64url (64 characters).
 func newSessionToken() string {
 	b := make([]byte, 48)
@@ -104,6 +100,9 @@ func (rt *Routes) login(w http.ResponseWriter, r *http.Request) {
 	// request_log then names the account on this login's row, which is how the
 	// guard knows the address after a restart (attempts.LoginGuard.LoadKnown).
 	httpapi.StateOf(r).ActorID = account.ID
+	if account.UpgradeErr != nil {
+		rt.Log.Errorf("Password hash upgrade failed for actor %d: %s", account.ID, account.UpgradeErr)
+	}
 
 	token := newSessionToken()
 	salt := auth.GenerateSalt()
@@ -227,9 +226,9 @@ func (rt *Routes) linkAccount(w http.ResponseWriter, r *http.Request) {
 			rt.fail(w, "Admin link-account error", "Failed to link account", auth.ErrNullSalt)
 			return
 		}
-		valid = auth.VerifyLoose(password, *salt, *hash)
+		valid = auth.VerifyPassword(password, *salt, *hash)
 	} else {
-		auth.Hash(password, dummySalt)
+		auth.SpendPasswordTime(password)
 	}
 	if !valid {
 		rt.LogAdmin("account_link_failed", logger.Fields{{Key: "user_id", Value: callerID}, {Key: "username", Value: username}})
@@ -311,8 +310,21 @@ func (rt *Routes) changePassword(w http.ResponseWriter, r *http.Request) {
 		httpapi.BadRequest(w, "Password must be at least "+jsutil.NumberString(minLen)+" characters")
 		return
 	}
+	if auth.IsCommonPassword(next) {
+		httpapi.BadRequest(w, auth.CommonPasswordMessage)
+		return
+	}
 
 	userID := User(r).ID
+	// A wrong current password counts as a wrong guess at the login.
+	address := httpapi.ClientAddress(r)
+	try, retryAfter := rt.Logins.Begin(r.Context(), attempts.Password, User(r).Username, address)
+	if try == nil {
+		rt.LogAdmin("change_password_limited", logger.Fields{{Key: "user_id", Value: userID}, {Key: "address", Value: address}})
+		httpapi.WriteRateLimited(w, retryAfter)
+		return
+	}
+	defer try.Release()
 	var hash, salt *string
 	err = rt.DB.QueryRow(r.Context(), "SELECT password_hash, password_salt FROM actors WHERE id = $1", userID).Scan(&hash, &salt)
 	found := err == nil
@@ -326,16 +338,19 @@ func (rt *Routes) changePassword(w http.ResponseWriter, r *http.Request) {
 			rt.fail(w, "Admin change-password error", "Failed to change password", auth.ErrNullSalt)
 			return
 		}
-		valid = auth.VerifyLoose(current, *salt, *hash)
+		valid = auth.VerifyPassword(current, *salt, *hash)
 	}
 	// 400, not 401: the dashboard logs the user out on any 401.
 	if !valid {
+		try.Failed()
 		httpapi.WriteError(w, http.StatusBadRequest, "INVALID_CREDENTIALS", "Current password is incorrect")
 		return
 	}
 
+	try.Succeeded()
+
 	newSalt := auth.GenerateSalt()
-	newHash, err := auth.Hash(next, newSalt)
+	newHash, err := auth.HashPassword(next, newSalt)
 	if err != nil {
 		rt.fail(w, "Admin change-password error", "Failed to change password", err)
 		return
