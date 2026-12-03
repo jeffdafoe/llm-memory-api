@@ -5,6 +5,9 @@
 //   - {project-dir}/memory/*.md — note files (bidirectional sync)
 //   - {project-dir}/*.jsonl — Claude Code session logs (one-way upload)
 //
+// It also syncs the note folders mapped on the server, but only into folders
+// inside the sync_dirs listed in .agent.json.
+//
 // Usage:
 //
 //	memory-sync --project-dir <path>
@@ -133,7 +136,7 @@ func main() {
     }
 
     // Phase 3: Note directory sync
-    if err := memsync.NoteSync(client); err != nil {
+    if err := memsync.NoteSync(client, cfg.SyncDirs); err != nil {
         fmt.Fprintf(os.Stderr, "Note sync error: %s\n", err)
     }
 }

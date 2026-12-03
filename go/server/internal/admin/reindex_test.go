@@ -57,8 +57,7 @@ func awaitReindex(t *testing.T, h http.Handler) string {
 }
 
 // Node read note_enrichment_enabled with config.get, which threw on a
-// missing key outside the per-note try: the reindex fails after the chunks
-// are deleted.
+// missing key outside the per-note try: the reindex fails before any note.
 func TestReindexWithoutTheEnrichmentKey(t *testing.T) {
 	h, mock := newContentWith(t, func(rt *ContentRoutes) { rt.Config = config.NewStore() })
 	grants(mock, 1, "*", "*")
@@ -85,7 +84,6 @@ func TestReindexEnrichesEachNote(t *testing.T) {
 		rt.Notes.Enricher = enricher
 	})
 	grants(mock, 1, "*", "*")
-	mock.ExpectExec("DELETE FROM memory_chunks").WillReturnResult(pgxmock.NewResult("DELETE", 0))
 	untitled := (*string)(nil)
 	titled := "B"
 	other := "C"
@@ -95,6 +93,11 @@ func TestReindexEnrichesEachNote(t *testing.T) {
 			AddRow(2, "agent-a", "context/b", "two", &titled, []byte(`"not json"`)).
 			AddRow(3, "agent-a", "context/c", "three", &other, []byte(`"{\"k\": 1}"`)).
 			AddRow(4, "agent-b", "context/d", "four", &other, []byte(nil)))
+	// A context/ note is not indexed, so any chunks it has are removed.
+	for i := 1; i <= 4; i++ {
+		mock.ExpectExec("DELETE FROM memory_chunks mc USING documents d").
+			WithArgs(i, pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("DELETE", 0))
+	}
 	check(t, "start", serve(h, asUser(1, "/v1/admin/notes/reindex", `{}`)), 200, `{"started":true}`)
 	testutil.WaitMet(t, mock)
 	status := awaitReindex(t, h)

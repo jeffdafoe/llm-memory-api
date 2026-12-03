@@ -3,6 +3,7 @@ package events
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -17,19 +18,22 @@ import (
 )
 
 // newTestHub serves IsUpgrade requests with a hub that accepts the token
-// "good" as user "admin", who receives events, and "quiet" as one who does
-// not.
+// "good" as user "admin", who may see every event, and "quiet" as one who
+// may see only the event "e2". The session id is the token.
 func newTestHub(t *testing.T, every time.Duration) (*Hub, *httptest.Server, *[]string) {
 	t.Helper()
 	var mu sync.Mutex
 	var logged []string
 	h := NewHub(func(_ context.Context, token string) (Viewer, bool) {
-		return Viewer{Username: "admin", Events: token == "good"}, token == "good" || token == "quiet"
+		return Viewer{Username: "admin", SessionID: token}, token == "good" || token == "quiet"
 	}, func(format string, args ...any) {
 		mu.Lock()
 		logged = append(logged, format)
 		mu.Unlock()
 	})
+	h.Allow = func(_ context.Context, viewer Viewer, event string, _ []byte) bool {
+		return viewer.SessionID == "good" || event == "e2"
+	}
 	h.Every = every
 	ctx, cancel := context.WithCancel(context.Background())
 	go h.Run(ctx)
@@ -148,24 +152,59 @@ func TestEveryClientGetsEachEvent(t *testing.T) {
 	waitFor(t, "close to unregister", func() bool { return h.Clients() == 1 })
 }
 
-// A viewer without Events gets the welcome message and no event.
-func TestViewerWithoutEvents(t *testing.T) {
+// An event goes only to the viewers Allow lets see it. A hub with no Allow
+// sends none.
+func TestOnlyAllowedEvents(t *testing.T) {
 	h, srv, _ := newTestHub(t, time.Hour)
 	quiet := dial(t, srv, "bearer", "quiet")
 	good := dial(t, srv, "bearer", "good")
 	readText(t, quiet)
 	readText(t, good)
 	h.Broadcast("e", 1)
+	h.Broadcast("e2", 2)
 	if got := readText(t, good); got != `{"event":"e","data":1}` {
 		t.Errorf("got %s", got)
 	}
-	if n := h.Clients(); n != 2 {
-		t.Errorf("%d clients, want 2", n)
+	// The events come in order, so the first one is the one it may see.
+	if got := readText(t, quiet); got != `{"event":"e2","data":2}` {
+		t.Errorf("got %s", got)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	if _, msg, err := quiet.Read(ctx); err == nil {
-		t.Errorf("received %s", msg)
+	if (&Hub{}).allowed(&client{}, outgoing{event: "e"}) {
+		t.Error("a hub with no Allow let an event through")
+	}
+}
+
+// The ping timer drops the clients whose session has ended. When the
+// sessions cannot be read, every client is dropped.
+func TestEndedSessionsAreDropped(t *testing.T) {
+	h, srv, _ := newTestHub(t, time.Hour)
+	live := []string{"good"}
+	var failure error
+	var asked []string
+	h.LiveSessions = func(_ context.Context, ids []string) ([]string, error) {
+		asked = ids
+		return live, failure
+	}
+	h.DropEnded()
+	if asked != nil {
+		t.Error("the sessions were read with no client connected")
+	}
+	quiet := dial(t, srv, "bearer", "quiet")
+	good := dial(t, srv, "bearer", "good")
+	readText(t, quiet)
+	readText(t, good)
+	h.DropEnded()
+	if _, _, err := read(quiet); err == nil {
+		t.Error("the client with an ended session stayed")
+	}
+	h.Broadcast("e", 1)
+	if got := readText(t, good); got != `{"event":"e","data":1}` {
+		t.Errorf("got %s", got)
+	}
+	failure = errors.New("down")
+	h.DropEnded()
+	if n := h.Clients(); n != 0 {
+		t.Errorf("%d clients stayed when the sessions could not be read", n)
 	}
 }
 

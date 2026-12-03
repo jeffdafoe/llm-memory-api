@@ -1,11 +1,12 @@
 // Package events is Node's services/events.js: the admin dashboard's live
 // event feed. Agents' API calls (activity start, a chat message, a note save)
 // broadcast events, and the Hub pushes each one to the browsers connected to
-// the /admin/ws WebSocket whose account receives events (Viewer).
+// the /admin/ws WebSocket whose account may see it (Hub.Allow).
 package events
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,14 +46,20 @@ const sendQueue = 1024
 // the go-server note).
 const pingWait = 10 * time.Second
 
-// Viewer is the account behind a connection.
+// Viewer is the account behind a connection, and the web session that
+// opened it.
 type Viewer struct {
-	Username string
-	// Events is whether the account receives broadcast events. Without it
-	// the connection stays open and gets only the welcome message, because
-	// the dashboard reconnects for ever when it is refused.
-	Events bool
+	ActorID   int
+	Username  string
+	SessionID string
 }
+
+// sessionCheckWait bounds one session check (DropEnded), and allowWait the
+// check of one event for one client.
+const (
+	sessionCheckWait = 10 * time.Second
+	allowWait        = 10 * time.Second
+)
 
 // TokenValidator is validateAdminToken: the account of a web session token,
 // or ok false.
@@ -62,6 +69,13 @@ type TokenValidator func(ctx context.Context, token string) (viewer Viewer, ok b
 // refuses every connection; NewHub is the usual constructor.
 type Hub struct {
 	Validate TokenValidator
+	// Allow reports whether the viewer may see an event; message is the
+	// whole JSON text as sent. It runs right before the event goes out, on
+	// the client's own writer goroutine, so it may use the database and a
+	// change of rights counts for the next event. Nil allows no event.
+	Allow func(ctx context.Context, viewer Viewer, event string, message []byte) bool
+	// LiveSessions returns which of the session ids are still live.
+	LiveSessions func(ctx context.Context, ids []string) ([]string, error)
 	// Errorf receives failures that Node wrote to console.error.
 	Errorf func(format string, args ...any)
 	// Every replaces PingInterval, for tests.
@@ -79,8 +93,8 @@ func NewHub(validate TokenValidator, errorf func(format string, args ...any)) *H
 
 type client struct {
 	conn   *websocket.Conn
-	send   chan []byte
-	events bool // Viewer.Events
+	viewer Viewer
+	send   chan outgoing
 	// alive is the WeakMap of events.js: set on connect and on each pong,
 	// cleared when a ping goes out. It is atomic so the reader, which sets
 	// it from inside coder/websocket's read lock, never waits for h.mu.
@@ -100,13 +114,20 @@ func (c *client) stop() {
 	})
 }
 
+// outgoing is one queued message. event is empty for the welcome message,
+// which is not checked with Allow.
+type outgoing struct {
+	event string
+	text  []byte
+}
+
 type envelope struct {
 	Event string `json:"event"`
 	Data  any    `json:"data"`
 }
 
 // Broadcast sends {"event": event, "data": data} as JSON.stringify writes it
-// to every open client that receives events. With no client connected nothing
+// to every open client that may see it (Allow). With no client connected nothing
 // is encoded, as in Node. data must keep JavaScript's key order: a struct,
 // logger.Fields or another ordered type, never a Go map.
 func (h *Hub) Broadcast(event string, data any) {
@@ -115,7 +136,7 @@ func (h *Hub) Broadcast(event string, data any) {
 	}
 }
 
-// broadcast queues the message for those clients under h.mu and returns the
+// broadcast queues the message for every client under h.mu and returns the
 // clients whose queue was full, removed from the set, for the caller to stop
 // after the lock is released.
 func (h *Hub) broadcast(event string, data any) (dropped []*client) {
@@ -130,12 +151,9 @@ func (h *Hub) broadcast(event string, data any) (dropped []*client) {
 		return nil
 	}
 	for c := range h.clients {
-		if !c.events {
-			continue
-		}
 		// The send never blocks; a client whose queue is full is dropped.
 		select {
-		case c.send <- msg:
+		case c.send <- outgoing{event: event, text: msg}:
 		default:
 			delete(h.clients, c)
 			dropped = append(dropped, c)
@@ -163,7 +181,7 @@ func (h *Hub) add(c *client, welcome []byte) bool {
 		h.clients = map[*client]struct{}{}
 	}
 	h.clients[c] = struct{}{}
-	c.send <- welcome
+	c.send <- outgoing{text: welcome}
 	return true
 }
 
@@ -183,7 +201,8 @@ func (h *Hub) Clients() int {
 
 // Run is the ping timer: every interval (PingInterval unless Every is set)
 // each client that did not answer the last ping is dropped and the others
-// are pinged. It returns when ctx ends.
+// are pinged, and the clients whose session has ended are dropped. It returns
+// when ctx ends.
 func (h *Hub) Run(ctx context.Context) {
 	every := h.Every
 	if every <= 0 {
@@ -197,6 +216,37 @@ func (h *Hub) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			h.pingAll()
+			// Its own goroutine: a slow database must not delay the pings.
+			go h.DropEnded()
+		}
+	}
+}
+
+// DropEnded drops every client whose web session has ended: logged out,
+// expired or deleted with its account. The ping timer calls it, and the
+// server calls it when it ends a session. When the sessions cannot be
+// read, every client is dropped; a browser with a live session reconnects.
+func (h *Hub) DropEnded() {
+	h.mu.Lock()
+	clients := make([]*client, 0, len(h.clients))
+	ids := make([]string, 0, len(h.clients))
+	for c := range h.clients {
+		clients = append(clients, c)
+		ids = append(ids, c.viewer.SessionID)
+	}
+	h.mu.Unlock()
+	if len(clients) == 0 || h.LiveSessions == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sessionCheckWait)
+	defer cancel()
+	live, err := h.LiveSessions(ctx, ids)
+	if err != nil {
+		h.errorf("WebSocket session check: %s", err)
+	}
+	for _, c := range clients {
+		if err != nil || !slices.Contains(live, c.viewer.SessionID) {
+			h.remove(c)
 		}
 	}
 }
@@ -251,6 +301,15 @@ func (h *Hub) Close() {
 	}
 }
 
+func (h *Hub) allowed(c *client, msg outgoing) bool {
+	if h.Allow == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), allowWait)
+	defer cancel()
+	return h.Allow(ctx, c.viewer, msg.event, msg.text)
+}
+
 // serve runs one connection's writer and reader until either ends.
 func (h *Hub) serve(c *client) {
 	go func() {
@@ -259,9 +318,12 @@ func (h *Hub) serve(c *client) {
 			case <-c.done:
 				return
 			case msg := <-c.send:
+				if msg.event != "" && !h.allowed(c, msg) {
+					continue
+				}
 				// No deadline, as before: a stalled peer blocks here
 				// until stop closes the socket.
-				if c.conn.Write(context.Background(), websocket.MessageText, msg) != nil {
+				if c.conn.Write(context.Background(), websocket.MessageText, msg.text) != nil {
 					h.remove(c)
 					return
 				}

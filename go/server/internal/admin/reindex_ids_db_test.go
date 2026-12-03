@@ -117,3 +117,45 @@ func TestReindexOfNamedNotesDB(t *testing.T) {
 		}
 	}
 }
+
+// A full reindex deletes no chunks it cannot build again: those of a raw
+// file, which has no note, stay. A note with nothing to index, for its path
+// or its text, loses the chunks it has.
+func TestReindexKeepsWhatItCannotRebuildDB(t *testing.T) {
+	pool := testutil.ScratchDB(t, reindexSchema(t)...)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	seed(t, pool,
+		`INSERT INTO documents (namespace, slug, content, kind) VALUES
+		    ('ns', 'notes/a', E'# A\n\nalpha fresh', 'note'), ('ns', 'notes/blank', ' ', 'note'),
+		    ('ns', 'context/soul', E'# Soul\n\nthe soul', 'context')`,
+		`INSERT INTO memory_chunks (namespace, source_file, heading, chunk_text, embedding) VALUES
+		    ('ns', 'Notes/A', 'A', 'stale', '[0.1,0.2,0.3]'),
+		    ('ns', 'notes/blank', 'B', 'old text', '[0.1,0.2,0.3]'),
+		    ('ns', 'context/soul', 'S', 'stale', '[0.1,0.2,0.3]'),
+		    ('ns', 'raw/file', 'Raw', 'raw file', '[0.1,0.2,0.3]'),
+		    ('gone', 'context/soul', 'Raw', 'another namespace', '[0.1,0.2,0.3]')`)
+	cfg := config.NewStore()
+	cfg.Set("note_enrichment_enabled", "false")
+	mem := &memory.Service{DB: pool, Config: searchStore(), Embedder: embedHook{hook: func([]string) {}}}
+	rt := &ContentRoutes{Common: dbRoutes(pool).Common, Config: cfg, Memory: mem, Notes: &notes.Service{}}
+	progress := &reindexProgress{running: true, errors: []reindexError{}}
+	rt.reindex.state = progress
+	rt.runReindex(ctx, progress, 2, "", nil)
+	res, ok := progress.result.(reindexResult)
+	if !ok || res.ChunksDeleted != 2 || res.DocsIndexed != 2 || len(res.Errors) != 1 {
+		t.Fatalf("result %+v", progress.result)
+	}
+	for _, c := range []struct{ namespace, key, want string }{
+		{"ns", "notes/a", "# A: # A\n\nalpha fresh"},
+		{"ns", "Notes/A", ""},
+		{"ns", "notes/blank", ""},
+		{"ns", "context/soul", ""},
+		{"ns", "raw/file", "Raw: raw file"},
+		{"gone", "context/soul", "Raw: another namespace"},
+	} {
+		if got := strings.Join(chunkRows(t, pool, c.namespace, c.key), "|"); got != c.want {
+			t.Errorf("%s:%s chunks %q, want %q", c.namespace, c.key, got, c.want)
+		}
+	}
+}

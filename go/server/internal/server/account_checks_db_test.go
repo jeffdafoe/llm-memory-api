@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/auth"
@@ -41,13 +39,7 @@ func newAccountFixture(t *testing.T) *accountFixture {
 		actorID     int
 		kind, token string
 	}{{1, auth.SessionKindWeb, "root-token"}, {2, auth.SessionKindWeb, "norma-token"}, {3, auth.SessionKindAPI, "bob-token"}} {
-		salt := auth.GenerateSalt()
-		hash, err := auth.Hash(s.token, salt)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fx.exec(`INSERT INTO sessions (actor_id, kind, token_hash, token_salt, token_lookup_hash, expires_at)
-		    VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '1 day')`, s.actorID, s.kind, hash, salt, auth.TokenLookupHash(s.token))
+		fx.addSession(s.actorID, s.kind, s.token)
 	}
 	fx.exec(`INSERT INTO mail (to_actor_id, from_actor_id, subject, body) VALUES
 	    (2, 3, 'for norma', 'b'), (3, 1, 'for bob', 'b')`)
@@ -66,6 +58,17 @@ func newAccountFixture(t *testing.T) *accountFixture {
 		fx.srv.Close()
 	})
 	return fx
+}
+
+func (fx *accountFixture) addSession(actorID int, kind, token string) {
+	fx.t.Helper()
+	salt := auth.GenerateSalt()
+	hash, err := auth.Hash(token, salt)
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	fx.exec(`INSERT INTO sessions (actor_id, kind, token_hash, token_salt, token_lookup_hash, expires_at)
+	    VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '1 day')`, actorID, kind, hash, salt, auth.TokenLookupHash(token))
 }
 
 func (fx *accountFixture) exec(sql string, args ...any) {
@@ -235,42 +238,4 @@ func TestReindexNeedsSuperadminDB(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	fx.want("root-token", "/admin/notes/reindex-clear", `{}`, 200)
-}
-
-// A normal account's connection to the live feed stays open and gets no
-// events; a superadmin's gets them.
-func TestLiveFeedIsForSuperadminsDB(t *testing.T) {
-	fx := newAccountFixture(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	connect := func(token, user string) *websocket.Conn {
-		t.Helper()
-		conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(fx.srv.URL, "http")+"/admin/ws",
-			&websocket.DialOptions{Subprotocols: []string{"bearer", token}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { conn.CloseNow() })
-		_, msg, err := conn.Read(ctx)
-		if err != nil || string(msg) != `{"event":"connected","data":{"user":"`+user+`"}}` {
-			t.Fatalf("%s: %s %v", user, msg, err)
-		}
-		return conn
-	}
-	normal := connect("norma-token", "norma")
-	super := connect("root-token", "root")
-	fx.s.Events.Broadcast("chat_message", json.RawMessage(`{"message":"m"}`))
-	if _, msg, err := super.Read(ctx); err != nil || !strings.Contains(string(msg), "chat_message") {
-		t.Errorf("superadmin: %s %v", msg, err)
-	}
-	if n := fx.s.Hub.Clients(); n != 2 {
-		t.Errorf("%d connections open, want 2", n)
-	}
-	// Both messages are queued in one step, so the superadmin's arrival says
-	// the other connection's would be on its way.
-	short, done := context.WithTimeout(ctx, 300*time.Millisecond)
-	defer done()
-	if _, msg, err := normal.Read(short); err == nil {
-		t.Errorf("normal account received %s", msg)
-	}
 }

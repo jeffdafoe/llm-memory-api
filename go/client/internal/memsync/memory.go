@@ -229,15 +229,25 @@ func isSafeFilename(name string) bool {
 
 // setMtime parses an ISO timestamp and sets the file's modification time.
 func setMtime(filePath string, timestamp string) {
+    if t, ok := parseMtime(timestamp); ok {
+        _ = os.Chtimes(filePath, t, t)
+    }
+}
+
+// setMtimeIn is setMtime for a file in an opened folder.
+func setMtimeIn(root *os.Root, name string, timestamp string) {
+    if t, ok := parseMtime(timestamp); ok {
+        _ = root.Chtimes(name, t, t)
+    }
+}
+
+func parseMtime(timestamp string) (time.Time, bool) {
     t, err := time.Parse(time.RFC3339Nano, timestamp)
     if err != nil {
         // Try alternate formats the server might return
         t, err = time.Parse("2006-01-02T15:04:05.000Z", timestamp)
-        if err != nil {
-            return
-        }
     }
-    _ = os.Chtimes(filePath, t, t)
+    return t, err == nil
 }
 
 // MD5Hash returns the hex MD5 digest of a string, matching Postgres MD5(content).

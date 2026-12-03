@@ -207,6 +207,8 @@ func (rt *Routes) actorsAdminPermissionsSave(w http.ResponseWriter, r *http.Requ
 		return err
 	}
 	rt.Admin.ClearCache(actorID)
+	// The superadmin grant decides what an account sees.
+	rt.Visibility.ClearCache(actorID)
 	rt.LogAdmin("admin_permissions_save", logger.Fields{{Key: "actor_id", Value: actorID}, {Key: "count", Value: len(validated)}, {Key: "user_id", Value: User(r).ID}})
 
 	resp := struct {

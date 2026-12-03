@@ -120,8 +120,8 @@ function useDiscussions({ api, showToast, onEvent }) {
                 message: discussionMessage.value
             });
             discussionMessage.value = '';
-            // Not every account gets live events, so read the sent message
-            // back, unless the dialog was closed or changed meanwhile.
+            // The live feed may be down, so read the sent message back,
+            // unless the dialog was closed or changed meanwhile.
             if (selectedDiscussion.value && selectedDiscussion.value.discussion.id === id) {
                 await loadDiscussionChat(id);
             }

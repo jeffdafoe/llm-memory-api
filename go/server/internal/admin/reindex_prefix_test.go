@@ -11,16 +11,13 @@ import (
 )
 
 // A reindex with slug_prefix touches only the notes under the prefix: it
-// deletes only their chunks, reads only them, and indexes each by the
-// usual rule (LLM-1033). The prefix's LIKE wildcards are escaped.
+// reads only them, indexes each by the usual rule (LLM-1033), and removes
+// the chunks of one that is not indexed. The prefix's LIKE wildcards are escaped.
 func TestReindexWithASlugPrefix(t *testing.T) {
 	h, mock := newContentWith(t, func(rt *ContentRoutes) {
 		rt.Memory = &memory.Service{DB: rt.DB}
 	})
 	grants(mock, 1, "*", "*")
-	mock.ExpectExec(`DELETE FROM memory_chunks WHERE source_file LIKE \$1`).
-		WithArgs(`context/people/%`).
-		WillReturnResult(pgxmock.NewResult("DELETE", 2))
 	mock.ExpectQuery(`FROM documents\s+WHERE deleted_at IS NULL AND slug LIKE \$1`).
 		WithArgs(`context/people/%`).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "namespace", "slug", "content", "title", "metadata"}).
@@ -29,6 +26,8 @@ func TestReindexWithASlugPrefix(t *testing.T) {
 	// indexed: no chunk is written.
 	mock.ExpectQuery("SELECT agc.dream_mode FROM agent_configuration").WithArgs("wendy").
 		WillReturnRows(pgxmock.NewRows([]string{"dream_mode"}).AddRow("companion"))
+	mock.ExpectExec("DELETE FROM memory_chunks mc USING documents d").
+		WithArgs(1, "wendy", "context/people/jeff", "about jeff").WillReturnResult(pgxmock.NewResult("DELETE", 2))
 	check(t, "start", serve(h, asUser(1, "/v1/admin/notes/reindex", `{"slug_prefix": "context/people/"}`)), 200, `{"started":true}`)
 	testutil.WaitMet(t, mock)
 	status := awaitReindex(t, h)
@@ -40,9 +39,6 @@ func TestReindexWithASlugPrefix(t *testing.T) {
 func TestReindexEscapesTheSlugPrefix(t *testing.T) {
 	h, mock := newContent(t)
 	grants(mock, 1, "*", "*")
-	mock.ExpectExec(`DELETE FROM memory_chunks WHERE source_file LIKE \$1`).
-		WithArgs(`a\_b\%/%`).
-		WillReturnResult(pgxmock.NewResult("DELETE", 0))
 	mock.ExpectQuery(`slug LIKE \$1`).WithArgs(`a\_b\%/%`).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "namespace", "slug", "content", "title", "metadata"}))
 	check(t, "start", serve(h, asUser(1, "/v1/admin/notes/reindex", `{"slug_prefix": "a_b%/"}`)), 200, `{"started":true}`)

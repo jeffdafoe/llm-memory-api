@@ -308,7 +308,7 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 		chunks = ChunkByHeading(content)
 	}
 	if len(chunks) == 0 {
-		return IngestResult{}, false, apierr.New(http.StatusBadRequest, "No chunks extracted from content")
+		return IngestResult{}, false, ErrNoChunks
 	}
 	chunks = SplitOversized(chunks, DefaultChunkLimit)
 
@@ -444,6 +444,10 @@ func (s *Service) ingestOnce(ctx context.Context, namespace, sourceFile, content
 	}
 	return IngestResult{ChunksCreated: len(chunks), SourceFile: sourceFile, Namespace: namespace, EmbeddingDeferred: deferred}, false, nil
 }
+
+// ErrNoChunks is an ingest of text that gives no chunk, such as blank text.
+// Nothing is written, and the chunks already at the key stay.
+var ErrNoChunks = apierr.New(http.StatusBadRequest, "No chunks extracted from content")
 
 // ErrNoteOwnsKey is the answer to a raw ingest (no documents row) at a key
 // that holds a live note. Note chunks and raw-file chunks share one key

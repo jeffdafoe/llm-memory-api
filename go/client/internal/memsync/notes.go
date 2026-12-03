@@ -1,6 +1,7 @@
 package memsync
 
 import (
+    "errors"
     "fmt"
     "os"
     "path/filepath"
@@ -15,7 +16,10 @@ import (
 // local directories. Fetches mappings from the server, then for each
 // mapping either syncs a single note or recursively syncs all notes
 // under a prefix. Uses the same timestamp+hash comparison as Phase 1.
-func NoteSync(client *api.Client) error {
+//
+// allowedDirs is sync_dirs from .agent.json. A mapping is used only when its
+// folder is inside one of them; with none, every mapping is refused.
+func NoteSync(client *api.Client, allowedDirs []string) error {
     var mappingsResult syncMappingsResponse
     if err := client.Post("/agent/sync-mappings", map[string]interface{}{}, &mappingsResult); err != nil {
         // Non-fatal — don't block other sync phases
@@ -38,12 +42,12 @@ func NoteSync(client *api.Client) error {
     totalDeleted := 0
 
     for _, mapping := range mappingsResult.Mappings {
-        localDir := mapping.LocalPath
         slugPrefix := mapping.Slug
         namespace := mapping.Namespace
 
-        if err := os.MkdirAll(localDir, 0755); err != nil {
-            fmt.Fprintf(os.Stderr, "  NOTE SYNC ERROR creating dir %s: %s\n", localDir, err)
+        localDir, err := openSyncDir(mapping.LocalPath, allowedDirs)
+        if err != nil {
+            fmt.Fprintf(os.Stderr, "  NOTE SYNC REFUSED %s:%s → %q: %s\n", namespace, slugPrefix, mapping.LocalPath, err)
             continue
         }
 
@@ -54,6 +58,7 @@ func NoteSync(client *api.Client) error {
             // Check if the slug's last segment is excluded
             lastSegment := lastSlugSegment(slugPrefix)
             if excludeSlugs[lastSegment] {
+                localDir.Close()
                 continue
             }
             result := syncSingleNote(client, namespace, slugPrefix, localDir)
@@ -67,6 +72,7 @@ func NoteSync(client *api.Client) error {
             totalUnchanged += result.unchanged
             totalDeleted += result.deleted
         }
+        localDir.Close()
     }
 
     if totalPulled > 0 || totalPushed > 0 || totalDeleted > 0 {
@@ -88,7 +94,7 @@ type syncResult struct {
 }
 
 // syncSingleNote syncs one remote note to one local file.
-func syncSingleNote(client *api.Client, namespace string, slug string, localDir string) syncResult {
+func syncSingleNote(client *api.Client, namespace string, slug string, localDir *os.Root) syncResult {
     var result syncResult
 
     // Derive filename from the slug's last segment
@@ -96,7 +102,7 @@ func syncSingleNote(client *api.Client, namespace string, slug string, localDir 
     if !strings.Contains(baseName, ".") {
         baseName += ".md"
     }
-    filePath, pathErr := safePath(localDir, baseName)
+    filePath, pathErr := safeName(baseName)
     if pathErr != nil {
         fmt.Fprintf(os.Stderr, "  SKIP unsafe path from slug %s: %s\n", slug, pathErr)
         return result
@@ -119,23 +125,23 @@ func syncSingleNote(client *api.Client, namespace string, slug string, localDir 
         remoteNote = &readResp
     }
 
-    _, localErr := os.Stat(filePath)
+    _, localErr := localDir.Stat(filePath)
     localExists := localErr == nil
 
     if remoteNote != nil && !localExists {
         // Pull: remote exists, local doesn't
-        if err := os.WriteFile(filePath, []byte(remoteNote.Content), 0644); err != nil {
-            fmt.Fprintf(os.Stderr, "  NOTE SYNC ERROR writing %s: %s\n", filePath, err)
+        if err := localDir.WriteFile(filePath, []byte(remoteNote.Content), 0644); err != nil {
+            fmt.Fprintf(os.Stderr, "  NOTE SYNC ERROR writing %s: %s\n", shown(localDir, filePath), err)
             return result
         }
         if remoteNote.UpdatedAt != "" {
-            setMtime(filePath, remoteNote.UpdatedAt)
+            setMtimeIn(localDir, filePath, remoteNote.UpdatedAt)
         }
-        fmt.Printf("  PULL %s → %s\n", slug, filePath)
+        fmt.Printf("  PULL %s → %s\n", slug, shown(localDir, filePath))
         result.pulled++
     } else if remoteNote == nil && localExists {
         // Push: local exists, remote doesn't
-        content, err := os.ReadFile(filePath)
+        content, err := localDir.ReadFile(filePath)
         if err != nil {
             return result
         }
@@ -156,13 +162,13 @@ func syncSingleNote(client *api.Client, namespace string, slug string, localDir 
             return result
         }
         if doc.UpdatedAt != "" {
-            setMtime(filePath, doc.UpdatedAt)
+            setMtimeIn(localDir, filePath, doc.UpdatedAt)
         }
-        fmt.Printf("  PUSH %s ← %s\n", slug, filePath)
+        fmt.Printf("  PUSH %s ← %s\n", slug, shown(localDir, filePath))
         result.pushed++
     } else if remoteNote != nil && localExists {
         // Both exist — compare timestamps, then hashes
-        info, err := os.Stat(filePath)
+        info, err := localDir.Stat(filePath)
         if err != nil {
             return result
         }
@@ -179,7 +185,7 @@ func syncSingleNote(client *api.Client, namespace string, slug string, localDir 
         if remoteTime.Equal(localTime) {
             result.unchanged++
         } else {
-            localContent, err := os.ReadFile(filePath)
+            localContent, err := localDir.ReadFile(filePath)
             if err != nil {
                 return result
             }
@@ -188,14 +194,14 @@ func syncSingleNote(client *api.Client, namespace string, slug string, localDir 
 
             if localHash == remoteHash {
                 // Content identical — realign mtime
-                setMtime(filePath, remoteNote.UpdatedAt)
+                setMtimeIn(localDir, filePath, remoteNote.UpdatedAt)
                 result.unchanged++
             } else if remoteTime.After(localTime) {
-                if err := os.WriteFile(filePath, []byte(remoteNote.Content), 0644); err != nil {
+                if err := localDir.WriteFile(filePath, []byte(remoteNote.Content), 0644); err != nil {
                     return result
                 }
-                setMtime(filePath, remoteNote.UpdatedAt)
-                fmt.Printf("  PULL %s → %s\n", slug, filePath)
+                setMtimeIn(localDir, filePath, remoteNote.UpdatedAt)
+                fmt.Printf("  PULL %s → %s\n", slug, shown(localDir, filePath))
                 result.pulled++
             } else {
                 title := extractSyncTitle(string(localContent), baseName)
@@ -213,9 +219,9 @@ func syncSingleNote(client *api.Client, namespace string, slug string, localDir 
                     return result
                 }
                 if doc.UpdatedAt != "" {
-                    setMtime(filePath, doc.UpdatedAt)
+                    setMtimeIn(localDir, filePath, doc.UpdatedAt)
                 }
-                fmt.Printf("  PUSH %s ← %s\n", slug, filePath)
+                fmt.Printf("  PUSH %s ← %s\n", slug, shown(localDir, filePath))
                 result.pushed++
             }
         }
@@ -225,7 +231,7 @@ func syncSingleNote(client *api.Client, namespace string, slug string, localDir 
 }
 
 // syncNotePrefix syncs all notes under a slug prefix to files in a local directory.
-func syncNotePrefix(client *api.Client, namespace string, prefix string, localDir string, excludeSlugs map[string]bool) syncResult {
+func syncNotePrefix(client *api.Client, namespace string, prefix string, localDir *os.Root, excludeSlugs map[string]bool) syncResult {
     var result syncResult
 
     // List remote notes under the prefix, including soft-deleted
@@ -268,7 +274,7 @@ func syncNotePrefix(client *api.Client, namespace string, prefix string, localDi
 
     // Scan local directory recursively
     localByRelPath := make(map[string]*localFile)
-    scanDir(localDir, "", localByRelPath, excludeSlugs)
+    scanDir(localDir, ".", "", localByRelPath, excludeSlugs)
 
     // Merge all known relative paths
     allRelPaths := make(map[string]bool)
@@ -291,10 +297,10 @@ func syncNotePrefix(client *api.Client, namespace string, prefix string, localDi
         slug := prefix + slugSuffix
         localPath := ""
         if local != nil {
-            localPath = local.fullPath
+            localPath = local.name
         } else {
             var pathErr error
-            localPath, pathErr = safePath(localDir, relPath)
+            localPath, pathErr = safeName(relPath)
             if pathErr != nil {
                 fmt.Fprintf(os.Stderr, "  SKIP unsafe path from slug %s: %s\n", slug, pathErr)
                 continue
@@ -312,24 +318,25 @@ func syncNotePrefix(client *api.Client, namespace string, prefix string, localDi
                 fmt.Fprintf(os.Stderr, "  NOTE SYNC ERROR reading %s: %s\n", remote.Slug, err)
                 continue
             }
-            parentDir := filepath.Dir(localPath)
-            if err := os.MkdirAll(parentDir, 0755); err != nil {
+            if err := localDir.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
+                fmt.Fprintf(os.Stderr, "  NOTE SYNC ERROR writing %s: %s\n", shown(localDir, localPath), err)
                 continue
             }
-            if err := os.WriteFile(localPath, []byte(fullNote.Content), 0644); err != nil {
+            if err := localDir.WriteFile(localPath, []byte(fullNote.Content), 0644); err != nil {
+                fmt.Fprintf(os.Stderr, "  NOTE SYNC ERROR writing %s: %s\n", shown(localDir, localPath), err)
                 continue
             }
             if fullNote.UpdatedAt != "" {
-                setMtime(localPath, fullNote.UpdatedAt)
+                setMtimeIn(localDir, localPath, fullNote.UpdatedAt)
             }
-            fmt.Printf("  PULL %s → %s\n", slug, localPath)
+            fmt.Printf("  PULL %s → %s\n", slug, shown(localDir, localPath))
             result.pulled++
 
         } else if remote == nil && local != nil {
             if deletedRelPaths[relPath] {
                 // Deleted remotely — propagate
-                _ = os.Remove(local.fullPath)
-                fmt.Printf("  DELETE (remote deleted) %s\n", local.fullPath)
+                _ = localDir.Remove(local.name)
+                fmt.Printf("  DELETE (remote deleted) %s\n", shown(localDir, local.name))
                 result.deleted++
             } else {
                 // Push: local exists, remote never existed
@@ -349,9 +356,9 @@ func syncNotePrefix(client *api.Client, namespace string, prefix string, localDi
                     continue
                 }
                 if doc.UpdatedAt != "" {
-                    setMtime(local.fullPath, doc.UpdatedAt)
+                    setMtimeIn(localDir, local.name, doc.UpdatedAt)
                 }
-                fmt.Printf("  PUSH %s ← %s\n", slug, local.fullPath)
+                fmt.Printf("  PUSH %s ← %s\n", slug, shown(localDir, local.name))
                 result.pushed++
             }
 
@@ -374,7 +381,7 @@ func syncNotePrefix(client *api.Client, namespace string, prefix string, localDi
 
                 if remoteHash != "" && localHash == remoteHash {
                     // Content identical — realign mtime
-                    setMtime(local.fullPath, remote.UpdatedAt)
+                    setMtimeIn(localDir, local.name, remote.UpdatedAt)
                     result.unchanged++
                 } else if remoteTime.After(localTime) {
                     var fullNote noteDocument
@@ -386,13 +393,13 @@ func syncNotePrefix(client *api.Client, namespace string, prefix string, localDi
                         fmt.Fprintf(os.Stderr, "  NOTE SYNC ERROR reading %s: %s\n", remote.Slug, err)
                         continue
                     }
-                    if err := os.WriteFile(local.fullPath, []byte(fullNote.Content), 0644); err != nil {
+                    if err := localDir.WriteFile(local.name, []byte(fullNote.Content), 0644); err != nil {
                         continue
                     }
                     if fullNote.UpdatedAt != "" {
-                        setMtime(local.fullPath, fullNote.UpdatedAt)
+                        setMtimeIn(localDir, local.name, fullNote.UpdatedAt)
                     }
-                    fmt.Printf("  PULL %s → %s\n", slug, local.fullPath)
+                    fmt.Printf("  PULL %s → %s\n", slug, shown(localDir, local.name))
                     result.pulled++
                 } else {
                     title := extractSyncTitle(local.content, relPath)
@@ -410,9 +417,9 @@ func syncNotePrefix(client *api.Client, namespace string, prefix string, localDi
                         continue
                     }
                     if doc.UpdatedAt != "" {
-                        setMtime(local.fullPath, doc.UpdatedAt)
+                        setMtimeIn(localDir, local.name, doc.UpdatedAt)
                     }
-                    fmt.Printf("  PUSH %s ← %s\n", slug, local.fullPath)
+                    fmt.Printf("  PUSH %s ← %s\n", slug, shown(localDir, local.name))
                     result.pushed++
                 }
             }
@@ -425,13 +432,18 @@ func syncNotePrefix(client *api.Client, namespace string, prefix string, localDi
 // --- Local directory scanning ---
 
 type localFile struct {
-    fullPath string
-    content  string
-    mtime    time.Time
+    name    string // in the mapping's folder
+    content string
+    mtime   time.Time
 }
 
-func scanDir(dir string, relBase string, result map[string]*localFile, excludeSlugs map[string]bool) {
-    entries, err := os.ReadDir(dir)
+func scanDir(root *os.Root, dir string, relBase string, result map[string]*localFile, excludeSlugs map[string]bool) {
+    opened, err := root.Open(dir)
+    if err != nil {
+        return
+    }
+    entries, err := opened.ReadDir(-1)
+    opened.Close()
     if err != nil {
         return
     }
@@ -445,27 +457,27 @@ func scanDir(dir string, relBase string, result map[string]*localFile, excludeSl
             continue
         }
 
-        fullPath := filepath.Join(dir, entry.Name())
+        name := filepath.Join(dir, entry.Name())
         relPath := entry.Name()
         if relBase != "" {
             relPath = relBase + "/" + entry.Name()
         }
 
         if entry.IsDir() {
-            scanDir(fullPath, relPath, result, excludeSlugs)
+            scanDir(root, name, relPath, result, excludeSlugs)
         } else {
             info, err := entry.Info()
             if err != nil {
                 continue
             }
-            content, err := os.ReadFile(fullPath)
+            content, err := root.ReadFile(name)
             if err != nil {
                 continue
             }
             result[relPath] = &localFile{
-                fullPath: fullPath,
-                content:  string(content),
-                mtime:    info.ModTime(),
+                name:    name,
+                content: string(content),
+                mtime:   info.ModTime(),
             }
         }
     }
@@ -527,21 +539,74 @@ func lastSlugSegment(slug string) string {
     return slug
 }
 
-// safePath validates that a derived local path stays within the given root
-// directory. Returns the cleaned absolute path, or an error if the path
-// would escape the root (e.g., via ".." traversal or absolute slug components).
-func safePath(root string, relPath string) (string, error) {
-    absRoot, err := filepath.Abs(root)
-    if err != nil {
-        return "", fmt.Errorf("resolve root: %w", err)
+// openSyncDir opens the folder of a server mapping, creating it when it is
+// missing. The folder must be inside one of the allowed folders, which exist
+// already. The path is compared as text first, and then opened through
+// os.Root: a Root refuses any name that leads out of its folder, through a
+// link or junction too, also when the link is made later. The caller does
+// all its reads and writes through the Root it gets.
+func openSyncDir(localPath string, allowedDirs []string) (*os.Root, error) {
+    if !filepath.IsAbs(localPath) {
+        return nil, errors.New("not an absolute path")
     }
-    // Convert forward slashes from slugs to OS separators
-    joined := filepath.Join(absRoot, filepath.FromSlash(relPath))
-    cleaned := filepath.Clean(joined)
+    for _, dir := range allowedDirs {
+        if !filepath.IsAbs(dir) {
+            continue
+        }
+        rel, err := filepath.Rel(dir, localPath)
+        if err != nil || !isPlainLocal(rel) {
+            continue
+        }
+        return openIn(dir, rel)
+    }
+    return nil, errors.New("not inside a folder listed in sync_dirs in .agent.json")
+}
 
-    // Ensure the cleaned path is under the root
-    if !strings.HasPrefix(cleaned, absRoot+string(filepath.Separator)) && cleaned != absRoot {
-        return "", fmt.Errorf("path %q escapes root %q", relPath, root)
+func openIn(dir string, rel string) (*os.Root, error) {
+    root, err := os.OpenRoot(dir)
+    if err != nil || rel == "." {
+        return root, err
     }
-    return cleaned, nil
+    defer root.Close()
+    if err := root.MkdirAll(rel, 0755); err != nil {
+        return nil, err
+    }
+    return root.OpenRoot(rel)
+}
+
+// isPlainLocal reports whether a relative path stays in its folder and means
+// the same on every system. Windows drops dots and spaces at the end of a
+// name, so a name that ends in one is refused ("." itself is the folder).
+func isPlainLocal(rel string) bool {
+    if !filepath.IsLocal(rel) {
+        return false
+    }
+    for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+        if part != "." && strings.TrimRight(part, ". ") != part {
+            return false
+        }
+    }
+    return true
+}
+
+// safeName turns a name derived from a slug into a file name in the
+// mapping's folder. A hidden file or folder (.git) is refused, as scanDir
+// skips them.
+func safeName(relPath string) (string, error) {
+    name := filepath.FromSlash(relPath)
+    if !isPlainLocal(name) {
+        return "", fmt.Errorf("%q is not a plain file name in the folder", relPath)
+    }
+    name = filepath.Clean(name)
+    for _, part := range strings.Split(filepath.ToSlash(name), "/") {
+        if strings.HasPrefix(part, ".") {
+            return "", fmt.Errorf("%q is hidden", relPath)
+        }
+    }
+    return name, nil
+}
+
+// shown is the full path of a name in the folder, for messages.
+func shown(root *os.Root, name string) string {
+    return filepath.Join(root.Name(), name)
 }
