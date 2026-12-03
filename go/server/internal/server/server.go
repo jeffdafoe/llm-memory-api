@@ -68,6 +68,8 @@ type Services struct {
 	Logins *attempts.LoginGuard
 	// Signups limits signups and access requests per client address.
 	Signups *registration.Limits
+	// NameChecks limits the agent names an account has reviewed.
+	NameChecks *admin.NameChecks
 }
 
 // NewServices wires the shared services over one database and config store.
@@ -102,6 +104,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 	// A discussion's virtual participants answer through the system
 	// handler's "virtual-agent" messages.
 	sysHandler.Register("virtual-agent", vaService.HandleVirtualAgent)
+	nameChecks := admin.NewNameChecks(nil) // before the variable admin hides the package
 	admin := &permissions.Admin{DB: conn, Errorf: log.Errorf}
 	notifier := &system.Notifier{DB: conn, Actors: actorCache, Handler: sysHandler}
 	recorder.Notifier = notifier
@@ -148,6 +151,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 		Visibility:  vis,
 		Logins:      attempts.NewLoginGuard(nil),
 		Signups:     registration.NewLimits(nil),
+		NameChecks:  nameChecks,
 		MCP: &mcp.Server{
 			DB: conn, Config: store, Log: log, Events: bc, Namespaces: namespaces,
 			Shares: &permissions.NoteShares{DB: conn}, Notes: notesService, Memory: mem,
@@ -213,8 +217,8 @@ func Handler(s *Services) http.Handler {
 	(&admin.Routes{
 		Common: adminCommon, Config: s.Config, Sessions: s.Sessions, SessionAuth: s.SessionAuth,
 		Providers: s.Providers, Namespaces: s.Namespaces, Agents: s.Agents, Mail: s.Mail, Notes: s.Notes,
-		Moderator: virtualagent.Moderator{DB: s.DB, Log: s.Log}, BaseURL: os.Getenv("BASE_URL"),
-		Logins: s.Logins,
+		Moderator: virtualagent.Moderator{Agents: s.Agents, DB: s.DB, Log: s.Log}, NameChecks: s.NameChecks,
+		BaseURL: os.Getenv("BASE_URL"), Logins: s.Logins,
 	}).Register(adminMux)
 	(&admin.ContentRoutes{
 		Common: adminCommon, Config: s.Config, Notes: s.Notes, Memory: s.Memory, Namespaces: s.Namespaces,
@@ -265,7 +269,7 @@ func Handler(s *Services) http.Handler {
 	oauth.New(s.DB, s.Config, s.Actors, s.APIKeys, s.Log, s.Logins, os.Getenv("BASE_URL")).Register(top)
 	(&registration.Routes{
 		DB: s.DB, Config: s.Config, Actors: s.Actors, Log: s.Log, Mail: s.Mail, Notes: s.Notes,
-		Moderator: virtualagent.Moderator{DB: s.DB, Log: s.Log}, Limits: s.Signups,
+		Moderator: virtualagent.Moderator{Agents: s.Agents, DB: s.DB, Log: s.Log}, Limits: s.Signups,
 	}).Register(top)
 	// GET /privacy, the operator's privacy policy from config (LLM-1021).
 	(&privacy.Routes{Config: s.Config, Log: s.Log}).Register(top)

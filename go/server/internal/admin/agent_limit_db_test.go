@@ -38,6 +38,7 @@ func TestActorsCreateLimitDB(t *testing.T) {
 	rt := dbRoutes(pool)
 	rt.Config = config.NewStore()
 	rt.Config.Set(agentLimitKey, "3")
+	rt.NameChecks = NewNameChecks(nil)
 	moderator := &countingApprover{}
 	rt.Moderator = moderator
 	create := func(id int, name, agent string) *httptest.ResponseRecorder {

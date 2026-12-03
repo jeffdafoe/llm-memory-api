@@ -149,6 +149,9 @@ func (rt *Routes) actorsCreate(w http.ResponseWriter, r *http.Request) error {
 		httpapi.WriteError(w, http.StatusConflict, "ALREADY_EXISTS", availability.Reason)
 		return nil
 	}
+	if !super && !rt.belowNameCheckLimit(w, r) {
+		return nil
+	}
 	if approved, reason := rt.Moderator.ModerateActorName(r.Context(), actorName); !approved {
 		httpapi.WriteError(w, http.StatusBadRequest, "NAME_REJECTED", reason)
 		return nil

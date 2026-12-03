@@ -401,6 +401,7 @@ INSERT INTO config (key, value, description) VALUES
     ('max_defer_count', '3', 'Maximum number of times a participant can defer an invitation'),
     ('mcp_oauth_bearer_secret', '', 'Secret for generating the HMAC bearer token returned by OAuth. Used to issue and verify MCP access tokens.'),
     ('minimum_password_length', '10', 'Minimum character length for passwords and passphrases'),
+    ('name_checks_per_account_per_day', '30', 'Names of new agents a normal account can have reviewed in 24 hours in the dashboard. Each review is a model call, also when it refuses the name. Superadmins have no limit. A whole number from 1 to 100000; anything else uses 30.'),
     ('note_enrichment_enabled', 'false', 'Enable LLM-powered note enrichment on save. Requires a virtual agent named "memory-enrichment". Keywords/tags stored in note metadata, relations created via note_relations.'),
     ('note_maximum_size', '512000', 'Maximum note content size in bytes'),
     ('open_registration', '', 'When set to "true", new users can register without an invite code'),
