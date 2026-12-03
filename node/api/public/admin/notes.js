@@ -763,7 +763,7 @@ function useNotes({ api, showToast, showConfirm, onEvent }) {
 
     // Reindex
     function reindexNotes() {
-        showConfirm('Delete ALL vector chunks and re-ingest every memory? This may take a while.', async () => {
+        showConfirm('Index every memory again? This may take a while.', async () => {
             try {
                 await api('/admin/notes/reindex');
                 startReindexPolling();

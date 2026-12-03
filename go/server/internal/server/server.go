@@ -151,34 +151,32 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 			Chat: chatService, Mail: mailService, Visibility: vis, Discussions: discussions,
 		},
 	}
-	hub.Validate = adminTokenValidator(s.SessionAuth, sessions, admin, log.Errorf)
+	hub.Validate = adminTokenValidator(sessions, log.Errorf)
+	hub.LiveSessions = sessions.Live
+	rule := &feedRule{
+		actors: actorCache, visibility: vis, namespaces: namespaces,
+		shares: &permissions.NoteShares{DB: conn}, errorf: log.Errorf,
+	}
+	hub.Allow = rule.allow
+	// In the background, so a logout does not wait for the check.
+	s.SessionAuth.Forgotten = func() { go hub.DropEnded() }
 	return s
 }
 
-// adminTokenValidator is events.js's validateAdminToken: the middleware's
-// cached admin user for the token, else a web session looked up (and slid)
-// as validateSessionToken does. Only a superadmin receives events. A lookup
+// adminTokenValidator is events.js's validateAdminToken: the web session of
+// the token, looked up (and slid) as validateSessionToken does. A lookup
 // error is written to stderr and refuses the token.
-func adminTokenValidator(cache *auth.SessionAuth, sessions *auth.Sessions, admin *permissions.Admin, errorf func(string, ...any)) events.TokenValidator {
+func adminTokenValidator(sessions *auth.Sessions, errorf func(string, ...any)) events.TokenValidator {
 	return func(ctx context.Context, token string) (events.Viewer, bool) {
-		user, ok := cache.CachedUser(token)
-		if !ok {
-			row, err := sessions.Validate(ctx, token, auth.SessionKindWeb)
-			if err != nil {
-				errorf("WebSocket auth error: %s", err)
-				return events.Viewer{}, false
-			}
-			if row == nil {
-				return events.Viewer{}, false
-			}
-			user = httpapi.User{ID: row.ActorID, Username: row.Name}
-		}
-		super, err := admin.IsSuperadmin(ctx, user.ID)
+		row, err := sessions.Validate(ctx, token, auth.SessionKindWeb)
 		if err != nil {
 			errorf("WebSocket auth error: %s", err)
 			return events.Viewer{}, false
 		}
-		return events.Viewer{Username: user.Username, Events: super}, true
+		if row == nil {
+			return events.Viewer{}, false
+		}
+		return events.Viewer{ActorID: row.ActorID, Username: row.Name, SessionID: row.ID}, true
 	}
 }
 

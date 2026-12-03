@@ -281,7 +281,6 @@ func (f *failingWriter) Write([]byte) (int, error) { return 0, errors.New("broke
 func (f *failingWriter) WriteHeader(int)           {}
 
 func expectReindexRun(mock pgxmock.PgxPoolIface) {
-	mock.ExpectExec("DELETE FROM memory_chunks").WillReturnResult(pgxmock.NewResult("DELETE", 3))
 	mock.ExpectQuery("SELECT id, namespace, slug, content, title, metadata FROM documents").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "namespace", "slug", "content", "title", "metadata"}))
 }
@@ -304,7 +303,7 @@ func TestReindexRunsWhenTheAnswerFails(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	if got := waitStatus(); got != `{"running":false,"current":0,"total":0,"chunks_created":0,"errors_count":0,"result":{"chunks_deleted":3,"docs_indexed":0,"chunks_created":0,"errors":[]}}` {
+	if got := waitStatus(); got != `{"running":false,"current":0,"total":0,"chunks_created":0,"errors_count":0,"result":{"chunks_deleted":0,"docs_indexed":0,"chunks_created":0,"errors":[]}}` {
 		t.Fatalf("status %s", got)
 	}
 	expectReindexRun(mock)

@@ -50,6 +50,9 @@ type SessionAuth struct {
 	// miss so the next credential type is still tried.
 	Errorf func(format string, args ...any)
 
+	// Forgotten runs after Forget and ForgetActor: a session may have ended.
+	Forgotten func()
+
 	// cache.Now is also the clock for computing expiries; tests replace it.
 	cache ttlcache.Cache[string, cachedSession]
 }
@@ -72,6 +75,13 @@ func (a *SessionAuth) errorf(format string, args ...any) {
 // flight when Forget ran is repeated rather than trusted.
 func (a *SessionAuth) Forget(token string) {
 	a.cache.Delete(token)
+	a.forgotten()
+}
+
+func (a *SessionAuth) forgotten() {
+	if a.Forgotten != nil {
+		a.Forgotten()
+	}
 }
 
 // ForgetAgent drops every cached token of one agent (API sessions and API
@@ -90,17 +100,7 @@ func (a *SessionAuth) ForgetActor(actorID int) {
 	a.cache.DeleteFunc(func(_ string, s cachedSession) bool {
 		return s.actorID == actorID
 	})
-}
-
-// CachedUser is the admin user a token is cached for, without a database
-// lookup: the WebSocket upgrade reads the middleware's cache first, as
-// events.js read authMiddleware.sessionCache. An agent entry is not a user.
-func (a *SessionAuth) CachedUser(token string) (httpapi.User, bool) {
-	entry, ok := a.cache.Get(token)
-	if !ok || !entry.isUser {
-		return httpapi.User{}, false
-	}
-	return entry.user, true
+	a.forgotten()
 }
 
 func earlier(a, b time.Time) time.Time {

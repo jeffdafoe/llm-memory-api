@@ -15,6 +15,9 @@ type AgentConfig struct {
     Passphrase string `json:"passphrase"`
     APIURL     string `json:"api_url"`
     WorkDir    string `json:"work_dir"`
+    // SyncDirs lists the folders (absolute paths) that memory-sync may use
+    // for the note sync mappings set on the server. Empty allows none.
+    SyncDirs []string `json:"sync_dirs"`
 }
 
 // Load reads and parses an .agent.json file from the given path.
