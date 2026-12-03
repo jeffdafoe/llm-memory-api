@@ -29,15 +29,6 @@ func str(args *jsutil.Object, k string) (string, bool) {
 	return s, ok
 }
 
-// text is `${args[k]}`: the string, or "undefined" when absent.
-func text(args *jsutil.Object, k string) string {
-	s, err := jsutil.ValueString(args.Value(k))
-	if err != nil {
-		return ""
-	}
-	return s
-}
-
 // raw is args[k] as JSON for a service that takes the caller's raw value;
 // nil when absent.
 func raw(args *jsutil.Object, k string) json.RawMessage {
@@ -69,8 +60,9 @@ func forbidden(format string, args ...any) error {
 }
 
 // noteAccess is the note tools' check: access to the namespace, else a note
-// share of the slug for the same operation.
-func (s *Server) noteAccess(ctx context.Context, c caller, ns string, args *jsutil.Object, op permissions.Operation) error {
+// share of the slug for the same operation. slug is the one the tool then
+// reads or writes, nil when the call has none.
+func (s *Server) noteAccess(ctx context.Context, c caller, ns string, slug *string, op permissions.Operation) error {
 	ok, err := s.Namespaces.HasAccess(ctx, c.actorID, c.agent, ns, op)
 	if err != nil {
 		return err
@@ -78,16 +70,16 @@ func (s *Server) noteAccess(ctx context.Context, c caller, ns string, args *jsut
 	if ok {
 		return nil
 	}
-	var slug *string
-	if v, isString := str(args, "slug"); isString {
-		slug = &v
-	}
 	shared, err := s.Shares.HasNoteAccess(ctx, ns, slug, c.actorID, op)
 	if err != nil {
 		return err
 	}
 	if !shared {
-		return forbidden(`Actor "%s" does not have %s access to "%s/%s"`, c.agent, op, ns, text(args, "slug"))
+		name := "undefined"
+		if slug != nil {
+			name = *slug
+		}
+		return forbidden(`Actor "%s" does not have %s access to "%s/%s"`, c.agent, op, ns, name)
 	}
 	return nil
 }
@@ -119,13 +111,23 @@ func (s *Server) startRead(ctx context.Context, c caller, namespaces ...string) 
 	return permissions.StartRead(ctx, s.DB, c.actorID, c.agent, namespaces...)
 }
 
-// argSlug is the slug argument as noteAccess reads it, or nil when it is
-// not a string.
+// argSlug is the slug argument as sent, or nil when it is not a string.
 func argSlug(args *jsutil.Object) *string {
 	if v, isString := str(args, "slug"); isString {
 		return &v
 	}
 	return nil
+}
+
+// writeSlug is argSlug as save_note and edit_note store it. Sanitizing drops
+// characters, so the access check must run on this slug, not on the one sent:
+// a share can cover one of them and not the other.
+func writeSlug(args *jsutil.Object) *string {
+	slug := argSlug(args)
+	if slug != nil {
+		*slug = sanitize.Identifier(*slug)
+	}
+	return slug
 }
 
 // readable is the namespace filter of a search or grep across namespaces.
@@ -225,23 +227,25 @@ func (s *Server) saveNote(ctx context.Context, args *jsutil.Object, c caller) (s
 		}
 		namespaceActorID = id
 	}
-	if err := s.noteAccess(ctx, c, targetNs, args, permissions.Write); err != nil {
+	shareSlug := writeSlug(args)
+	if err := s.noteAccess(ctx, c, targetNs, shareSlug, permissions.Write); err != nil {
 		return "", err
 	}
 	title, _ := str(args, "title")
 	content, _ := str(args, "content")
-	slug, _ := str(args, "slug")
+	// No slug: the save makes one from the title.
+	slug := ""
+	if shareSlug != nil {
+		slug = *shareSlug
+	}
 	// The save checks the caller's access again under the folder-move lock,
 	// with the slug noteAccess used for a note share.
-	writer := &permissions.Writer{ActorID: c.actorID, ActorName: c.agent}
-	if v, isString := str(args, "slug"); isString {
-		writer.ShareSlug = &v
-	}
+	writer := &permissions.Writer{ActorID: c.actorID, ActorName: c.agent, ShareSlug: shareSlug}
 	in := notes.SaveInput{
 		Namespace:        targetNs,
 		Title:            sanitize.Content(title),
 		Content:          sanitize.Content(content),
-		Slug:             sanitize.Identifier(slug),
+		Slug:             slug,
 		CreatedBy:        c.agent,
 		NamespaceActorID: namespaceActorID,
 		Writer:           writer,
@@ -375,7 +379,7 @@ func (s *Server) readNote(ctx context.Context, args *jsutil.Object, c caller) (s
 	if err := permissions.ValidateNamespace(targetNs); err != nil {
 		return "", err
 	}
-	if err := s.noteAccess(ctx, c, targetNs, args, permissions.Read); err != nil {
+	if err := s.noteAccess(ctx, c, targetNs, argSlug(args), permissions.Read); err != nil {
 		return "", err
 	}
 	slug, _ := str(args, "slug")
@@ -413,7 +417,7 @@ func (s *Server) deleteNote(ctx context.Context, args *jsutil.Object, c caller) 
 	if err != nil {
 		return "", err
 	}
-	if err := s.noteAccess(ctx, c, targetNs, args, permissions.Delete); err != nil {
+	if err := s.noteAccess(ctx, c, targetNs, argSlug(args), permissions.Delete); err != nil {
 		return "", err
 	}
 	slug, _ := str(args, "slug")
@@ -448,21 +452,26 @@ func (s *Server) editNote(ctx context.Context, args *jsutil.Object, c caller) (s
 	if err := permissions.ValidateNamespace(targetNs); err != nil {
 		return "", err
 	}
-	fence, err := s.fence(ctx, c, targetNs, argSlug(args))
+	shareSlug := writeSlug(args)
+	fence, err := s.fence(ctx, c, targetNs, shareSlug)
 	if err != nil {
 		return "", err
 	}
-	if err := s.noteAccess(ctx, c, targetNs, args, permissions.Write); err != nil {
+	if err := s.noteAccess(ctx, c, targetNs, shareSlug, permissions.Write); err != nil {
 		return "", err
 	}
-	slug, _ := str(args, "slug")
+	// The tool's schema requires a slug.
+	slug := ""
+	if shareSlug != nil {
+		slug = *shareSlug
+	}
 	oldString, _ := str(args, "old_string")
 	newString, _ := str(args, "new_string")
 	newString = sanitize.Content(newString)
 	replaceAll, _ := args.Value("replace_all").(bool)
 	result, err := s.Notes.Edit(ctx, notes.EditInput{
 		Namespace:  targetNs,
-		Slug:       sanitize.Identifier(slug),
+		Slug:       slug,
 		OldString:  sanitize.Content(oldString),
 		NewString:  &newString,
 		ReplaceAll: replaceAll,
