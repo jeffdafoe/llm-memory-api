@@ -3,7 +3,7 @@ import { ref } from 'vue';
 import { useSortable } from './core.js';
 import { safeInt } from './util.js';
 
-function useAgents({ api, showToast, showConfirm, onEvent }) {
+function useAgents({ api, showToast, showConfirm, onEvent, isSuperadmin }) {
     const agents = ref([]);
     const selectedAgent = ref(null);
     const defaultStorageQuota = ref(52428800); // updated from backend on load
@@ -328,9 +328,10 @@ function useAgents({ api, showToast, showConfirm, onEvent }) {
             // turn typos into silent quota clears. The post-multiply
             // isSafeInteger check catches an MB value that itself was safe
             // but blew past Number.MAX_SAFE_INTEGER once converted to bytes.
+            // Only a superadmin can save the quota, so only then is it checked.
             const rawQuota = agentProfileStorageQuota.value;
             let quotaBytes = null;
-            if (rawQuota !== '') {
+            if (isSuperadmin() && rawQuota !== '') {
                 const quotaMb = safeInt(rawQuota);
                 if (quotaMb === null || quotaMb < 0) {
                     showToast('Storage quota must be a whole number of MB', 'error');
@@ -351,10 +352,14 @@ function useAgents({ api, showToast, showConfirm, onEvent }) {
                 model: agentProfileModel.value || null,
                 personality: agentProfilePersonality.value || null,
                 dream_mode: agentProfileDreamMode.value || 'none',
-                learning_enabled: agentProfileLearningEnabled.value,
-                storage_quota: quotaBytes,
-                realms: agentProfileRealms.value
+                learning_enabled: agentProfileLearningEnabled.value
             };
+            // The server refuses these two from anyone but a superadmin, so
+            // the dialog does not show them and the save leaves them out.
+            if (isSuperadmin()) {
+                body.storage_quota = quotaBytes;
+                body.realms = agentProfileRealms.value;
+            }
             if (agentProfileApiKey.value) {
                 body.api_key = agentProfileApiKey.value;
             }
@@ -364,8 +369,10 @@ function useAgents({ api, showToast, showConfirm, onEvent }) {
             selectedAgent.value.personality = agentProfilePersonality.value || null;
             selectedAgent.value.dream_mode = agentProfileDreamMode.value || 'none';
             selectedAgent.value.learning_enabled = agentProfileLearningEnabled.value;
-            selectedAgent.value.storage_quota = quotaBytes;
-            selectedAgent.value.realms = [...agentProfileRealms.value];
+            if (isSuperadmin()) {
+                selectedAgent.value.storage_quota = quotaBytes;
+                selectedAgent.value.realms = [...agentProfileRealms.value];
+            }
             if (agentProfileApiKey.value) {
                 selectedAgent.value.has_api_key = true;
             }

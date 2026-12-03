@@ -554,7 +554,9 @@ func configurationText(raw json.RawMessage) (string, error) {
 
 // agentsUpdate is POST /admin/agents/update: sets the agent configuration
 // fields the body has, and the actor's realms when `realms` is an array.
-// Only its creator or a superadmin.
+// Only its creator or a superadmin, and only a superadmin may set realms or
+// storage_quota: an account creates its own agents and owns itself, so
+// ownership would let it choose its own access and limit.
 func (rt *Routes) agentsUpdate(w http.ResponseWriter, r *http.Request) error {
 	f, ok := httpapi.BodyFields(r)
 	if !ok {
@@ -573,6 +575,14 @@ func (rt *Routes) agentsUpdate(w http.ResponseWriter, r *http.Request) error {
 	}
 	if ok, err := rt.RequireOwnershipID(w, r, actor.ID); !ok {
 		return err
+	}
+	// realms is on actors, not agent_configuration.
+	_, hasRealms := f.Array("realms")
+	_, hasQuota := f["storage_quota"]
+	if hasRealms || hasQuota {
+		if ok, err := rt.requireSuperadmin(w, r, "Only an administrator can change realms or the storage limit"); !ok {
+			return err
+		}
 	}
 	var id int
 	var virtual bool
@@ -719,8 +729,6 @@ func (rt *Routes) agentsUpdate(w http.ResponseWriter, r *http.Request) error {
 		set("dream_source", source)
 	}
 
-	// realms is on actors, not agent_configuration.
-	_, hasRealms := f.Array("realms")
 	if len(columns) == 0 && !hasRealms {
 		return httpapi.BadRequest(w, "No fields to update")
 	}

@@ -80,6 +80,7 @@ var newAccountRows = []string{
         ('victim', 'newacct/s', 'newacct body text', '[0.1,0.2,0.3]')`,
 	`INSERT INTO note_permissions (owner_namespace, slug_pattern, grantee_actor_id, can_read, granted_by)
         VALUES ('victim', 'newacct/', 8, true, 2)`,
+	`INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('victim', 3, 60)`,
 }
 
 // registerAgainForRead is the new account that takes the name "victim"
@@ -167,6 +168,13 @@ func adminRead(h func(*ContentRoutes) func(http.ResponseWriter, *http.Request) e
 	}
 }
 
+// actorsNamespacesRead is adminRead for a route of Routes.
+func actorsNamespacesRead(ctx context.Context, fx *fenceFixture, ns *permissions.Namespaces, id int, name string) routeAnswer {
+	rt := dbRoutes(fx.pool)
+	rt.Namespaces = ns
+	return adminRead(func(*ContentRoutes) func(http.ResponseWriter, *http.Request) error { return rt.actorsNamespaces }, `{}`)(ctx, fx, ns, id, name)
+}
+
 const (
 	readNoteBody = `{"namespace":"victim","slug":"newacct/s"}`
 	listBody     = `{"namespace":"victim"}`
@@ -212,6 +220,8 @@ var readRoutes = []readRoute{
 	{name: "MCP read_note absent slug", run: mcpRead("read_note", absentBody), absent: true},
 	{name: "admin notes read absent slug", run: adminRead(func(c *ContentRoutes) func(http.ResponseWriter, *http.Request) error { return c.notesRead }, absentBody), absent: true},
 	{name: "admin notes namespaces", run: adminRead(func(c *ContentRoutes) func(http.ResponseWriter, *http.Request) error { return c.notesNamespaces }, `{}`), counts: true},
+	{name: "admin notes usage", run: adminRead(func(c *ContentRoutes) func(http.ResponseWriter, *http.Request) error { return c.notesUsage }, `{}`), counts: true},
+	{name: "admin actors namespaces", run: actorsNamespacesRead, counts: true},
 	{name: "admin shares for slug", run: adminRead(func(c *ContentRoutes) func(http.ResponseWriter, *http.Request) error { return c.sharesForSlug }, `{"owner_namespace":"victim","slug_pattern":"newacct/"}`)},
 }
 

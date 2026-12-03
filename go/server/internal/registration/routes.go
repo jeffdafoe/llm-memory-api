@@ -50,16 +50,21 @@ type Routes struct {
 	Mail      *mail.Service
 	Notes     *notes.Service
 	Moderator Moderator
+	// Limits are the daily limits per client address; nil is new ones.
+	Limits *Limits
 	// Now is the clock for invite expiry; nil is time.Now.
 	Now func() time.Time
 }
 
 // Register adds the routes to the top-level mux.
 func (rt *Routes) Register(m *httpapi.RawMux) {
+	if rt.Limits == nil {
+		rt.Limits = NewLimits(nil)
+	}
 	m.Handle(http.MethodGet, "/api/registration-mode", http.HandlerFunc(rt.mode))
 	m.Handle(http.MethodPost, "/api/check-name", http.HandlerFunc(rt.checkName))
-	m.Handle(http.MethodPost, "/api/register", http.HandlerFunc(rt.register))
-	m.Handle(http.MethodPost, "/api/access-request", http.HandlerFunc(rt.accessRequest))
+	m.Handle(http.MethodPost, registerPath, rt.limited(registerPath, rt.register))
+	m.Handle(http.MethodPost, accessRequestPath, rt.limited(accessRequestPath, rt.accessRequest))
 }
 
 func (rt *Routes) now() time.Time {
@@ -152,13 +157,11 @@ func (rt *Routes) checkName(w http.ResponseWriter, r *http.Request) {
 }
 
 // realmFromHost maps the request host to a realm through the realm_host_map
-// config (a JSON object); anything else is the llm-memory realm.
+// config (a JSON object); anything else is the llm-memory realm. Only the
+// Host header counts: the proxy sets it to the host name it serves, while a
+// client can send any other header itself.
 func (rt *Routes) realmFromHost(r *http.Request) string {
-	host := strings.Join(r.Header.Values("X-Forwarded-Host"), ", ")
-	if host == "" {
-		host = r.Host
-	}
-	host, _, _ = strings.Cut(host, ":")
+	host, _, _ := strings.Cut(r.Host, ":")
 	raw, err := rt.Config.Get("realm_host_map")
 	if err != nil {
 		return "llm-memory"

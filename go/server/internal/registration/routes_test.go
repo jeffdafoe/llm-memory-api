@@ -255,6 +255,37 @@ func TestOpenRegistrationWithoutCode(t *testing.T) {
 	testutil.WaitMet(t, rg.mock)
 }
 
+// The realm of a signup without a code is the one of the host name the proxy
+// served; a header the client sent itself does not pick it.
+func TestRegisterRealmFromHost(t *testing.T) {
+	cases := []struct{ host, forwarded, realm string }{
+		{"village.example", "", "village"},
+		{"village.example:443", "", "village"},
+		{"village.example", "memory.example", "village"},
+		{"memory.example", "", "llm-memory"},
+		{"memory.example", "village.example", "llm-memory"},
+	}
+	for _, c := range cases {
+		rg := newRig(t, true)
+		rg.rt.Config.Set("realm_host_map", `{"village.example":"village"}`)
+		var realm, email any
+		rg.expectPhase1("")
+		rg.expectPhase3(0, false, false, &realm, &email, false)
+		req := httptest.NewRequest(http.MethodPost, "/api/register", strings.NewReader(registerBody("")))
+		req.Host = c.host
+		req.Header.Set("Content-Type", "application/json")
+		if c.forwarded != "" {
+			req.Header.Set("X-Forwarded-Host", c.forwarded)
+		}
+		rec := httptest.NewRecorder()
+		rg.h.ServeHTTP(rec, req)
+		if rec.Code != 200 || realmOf(realm) != c.realm {
+			t.Errorf("%+v: %d %s, realm %v", c, rec.Code, rec.Body, realm)
+		}
+		testutil.WaitMet(t, rg.mock)
+	}
+}
+
 func TestInviteOnlyRefusesBadCodes(t *testing.T) {
 	for code, want := range map[string]string{
 		"used":         "This invite code has already been used",

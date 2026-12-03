@@ -430,19 +430,7 @@ func (rt *ContentRoutes) notesSearch(w http.ResponseWriter, r *http.Request) err
 // notesNamespaces is POST /admin/notes/namespaces: live note counts and
 // stored bytes per namespace, limited to the readable ones.
 func (rt *ContentRoutes) notesNamespaces(w http.ResponseWriter, r *http.Request) error {
-	// The counts are filtered by the caller's readable namespaces, which may
-	// come from grants cached before an actor delete, so the read is held to
-	// those namespaces' accounts (permissions.ReadFence). The readable list
-	// is read first so that the fence starts before the counts are read.
-	readable, all, err := rt.readable(r)
-	if err != nil {
-		return err
-	}
-	fence, err := rt.startRead(r, readable...)
-	if err != nil {
-		return err
-	}
-	rows, err := pgjson.Query(r.Context(), rt.DB,
+	rows, err := rt.readableNamespaceRows(r,
 		`SELECT d.namespace, COUNT(*) AS count, COALESCE(nu.total_bytes, 0) AS total_bytes
          FROM documents d
          LEFT JOIN namespace_usage nu ON nu.namespace = d.namespace
@@ -451,6 +439,28 @@ func (rt *ContentRoutes) notesNamespaces(w http.ResponseWriter, r *http.Request)
          ORDER BY d.namespace`)
 	if err != nil {
 		return err
+	}
+	return httpapi.WriteJSON(w, http.StatusOK, map[string][]pgjson.Row{"namespaces": rows})
+}
+
+// readableNamespaceRows runs sql, which has a namespace column, and keeps
+// the rows of the namespaces the caller may read.
+func (rt *ContentRoutes) readableNamespaceRows(r *http.Request, sql string, args ...any) ([]pgjson.Row, error) {
+	// The rows are filtered by the caller's readable namespaces, which may
+	// come from grants cached before an actor delete, so the read is held to
+	// those namespaces' accounts (permissions.ReadFence). The readable list
+	// is read first so that the fence starts before the rows are read.
+	readable, all, err := rt.readable(r)
+	if err != nil {
+		return nil, err
+	}
+	fence, err := rt.startRead(r, readable...)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := pgjson.Query(r.Context(), rt.DB, sql, args...)
+	if err != nil {
+		return nil, err
 	}
 	if !all {
 		rows = filterRows(rows, "namespace", readable)
@@ -462,9 +472,9 @@ func (rt *ContentRoutes) notesNamespaces(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if err := fence.Check(r.Context(), items...); err != nil {
-		return err
+		return nil, err
 	}
-	return httpapi.WriteJSON(w, http.StatusOK, map[string][]pgjson.Row{"namespaces": rows})
+	return rows, nil
 }
 
 // filterRows keeps the rows whose column is one of allowed.
@@ -479,7 +489,8 @@ func filterRows(rows []pgjson.Row, column string, allowed []string) []pgjson.Row
 }
 
 // notesUsage is POST /admin/notes/usage: namespace_usage with the actor of
-// the same name, for one namespace (bound as sent) or all, largest first.
+// the same name, for one namespace (bound as sent) or all, largest first,
+// limited to the namespaces the caller may read.
 func (rt *ContentRoutes) notesUsage(w http.ResponseWriter, r *http.Request) error {
 	f, ok := httpapi.BodyFields(r)
 	if !ok {
@@ -488,7 +499,7 @@ func (rt *ContentRoutes) notesUsage(w http.ResponseWriter, r *http.Request) erro
 	var rows []pgjson.Row
 	var err error
 	if f.Truthy("namespace") {
-		rows, err = pgjson.Query(r.Context(), rt.DB, `
+		rows, err = rt.readableNamespaceRows(r, `
             SELECT nu.namespace, nu.note_count, nu.total_bytes, nu.updated_at,
                    ac.name AS agent
             FROM namespace_usage nu
@@ -496,7 +507,7 @@ func (rt *ContentRoutes) notesUsage(w http.ResponseWriter, r *http.Request) erro
             WHERE nu.namespace = $1
             ORDER BY nu.namespace`, pgbind.Value(f.Raw("namespace")))
 	} else {
-		rows, err = pgjson.Query(r.Context(), rt.DB, `
+		rows, err = rt.readableNamespaceRows(r, `
             SELECT nu.namespace, nu.note_count, nu.total_bytes, nu.updated_at,
                    ac.name AS agent
             FROM namespace_usage nu

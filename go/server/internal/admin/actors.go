@@ -598,9 +598,29 @@ func (rt *Routes) actorsPassword(w http.ResponseWriter, r *http.Request) error {
 }
 
 // actorsNamespaces is POST /admin/actors/namespaces: the distinct document
-// namespaces, for the permissions dropdown.
+// namespaces, for the permissions dropdown: all of them for a superadmin,
+// who sets the permissions, else those the caller may read.
 func (rt *Routes) actorsNamespaces(w http.ResponseWriter, r *http.Request) error {
-	rows, err := rt.DB.Query(r.Context(), "SELECT DISTINCT namespace FROM documents WHERE namespace != '/' ORDER BY namespace")
+	ctx := r.Context()
+	all, err := rt.Admin.IsSuperadmin(ctx, httpapi.StateOf(r).ActorID)
+	if err != nil {
+		return err
+	}
+	var readable []string
+	// The fence is for the readable list alone (readableNamespaceRows says
+	// why); a superadmin's list comes from no grant.
+	var fence *permissions.ReadFence
+	if !all {
+		id, name := caller(r)
+		if readable, all, err = rt.Namespaces.ReadableNamespaces(ctx, id, name); err != nil {
+			return err
+		}
+		if fence, err = permissions.StartRead(ctx, rt.DB, id, name, readable...); err != nil {
+			return err
+		}
+	}
+	rows, err := rt.DB.Query(ctx,
+		"SELECT DISTINCT namespace FROM documents WHERE namespace != '/' AND ($1 OR namespace = ANY($2)) ORDER BY namespace", all, readable)
 	if err != nil {
 		return err
 	}
@@ -615,6 +635,15 @@ func (rt *Routes) actorsNamespaces(w http.ResponseWriter, r *http.Request) error
 	}
 	if err := rows.Err(); err != nil {
 		return err
+	}
+	if fence != nil {
+		items := make([]permissions.ReadItem, len(list))
+		for i, ns := range list {
+			items[i].Namespace = ns
+		}
+		if err := fence.Check(ctx, items...); err != nil {
+			return err
+		}
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, map[string][]string{"namespaces": list})
 }

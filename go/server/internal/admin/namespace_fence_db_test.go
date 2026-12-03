@@ -69,6 +69,8 @@ func newFenceFixture(t *testing.T) *fenceFixture {
 	pool := testutil.ScratchDB(t, reindexSchema(t)...)
 	seed(t, pool,
 		`INSERT INTO actors (id, name) VALUES (2, 'admin'), (5, 'victim'), (7, 'grantee'), (8, '123')`,
+		// Anyone may share with 8 (canShareWith).
+		`UPDATE actors SET visible_to_others = true WHERE id = 8`,
 		`INSERT INTO admin_permissions (actor_id, resource, action) VALUES (2, '*', '*')`,
 		`INSERT INTO agent_configuration (actor_id, virtual) VALUES (5, false), (8, false)`,
 		`INSERT INTO namespace_permissions (actor_id, namespace, can_read, can_write, can_delete) VALUES (2, '/', true, true, true)`,
