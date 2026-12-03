@@ -66,6 +66,25 @@ func (fx *accountFixture) appToken() string {
 	return auth.HMACToken("test-secret", "norma", salt)
 }
 
+// waitForLock waits until a query in this database waits for a row lock: the
+// request under test is at its guarded write.
+func (fx *accountFixture) waitForLock() {
+	fx.t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		var n int
+		if err := fx.pool.QueryRow(context.Background(),
+			"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").Scan(&n); err != nil {
+			fx.t.Fatal(err)
+		}
+		if n > 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	fx.t.Fatal("no query waited for the row lock")
+}
+
 // Changing your own password ends your other web sessions and disconnects your
 // apps. The session that did it, the agent session (the passphrase is another
 // secret) and other accounts keep working.
@@ -124,16 +143,12 @@ func TestLoginDuringPasswordChangeDB(t *testing.T) {
 	if _, err := tx.Exec(ctx, "UPDATE actors SET oauth_salt = 'changed' WHERE id = 2"); err != nil {
 		t.Fatal(err)
 	}
-	answer := make(chan int)
+	answer := make(chan int, 1)
 	go func() {
 		code, _ := fx.post("", "/admin/login", `{"username":"norma","password":"`+oldPassword+`"}`)
 		answer <- code
 	}()
-	select {
-	case code := <-answer:
-		t.Fatalf("the login did not wait for the change: %d", code)
-	case <-time.After(2 * time.Second):
-	}
+	fx.waitForLock()
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -185,17 +200,13 @@ func TestChangePasswordLosesToResetDB(t *testing.T) {
 	if _, err := tx.Exec(ctx, "UPDATE actors SET password_hash = 'reset', oauth_salt = 'reset' WHERE id = 2"); err != nil {
 		t.Fatal(err)
 	}
-	answer := make(chan int)
+	answer := make(chan int, 1)
 	go func() {
 		code, _ := fx.post("norma-token", "/admin/change-password",
 			`{"current_password":"`+oldPassword+`","new_password":"a brand new password"}`)
 		answer <- code
 	}()
-	select {
-	case code := <-answer:
-		t.Fatalf("the change did not wait for the reset: %d", code)
-	case <-time.After(2 * time.Second):
-	}
+	fx.waitForLock()
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
