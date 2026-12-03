@@ -159,7 +159,7 @@ func TestPublicCodeRefusedAfterNameReuse(t *testing.T) {
 	a := d.insertActor("nora")
 	d.rt.verifyPassword = func(ctx context.Context, conn db.DB, username, pw string) (*auth.PasswordAccount, error) {
 		if username == "nora" && pw == password {
-			return &auth.PasswordAccount{ID: a, Name: "nora"}, nil
+			return &auth.PasswordAccount{ID: a, Name: "nora", OAuthSalt: d.salt(a)}, nil
 		}
 		return nil, nil
 	}
@@ -185,17 +185,45 @@ func TestPublicCodeRefusedAfterNameReuse(t *testing.T) {
 	}
 }
 
+// A code from a login with the old password gives no token once the password
+// is changed, so nobody can finish connecting with it.
+func TestPublicCodeRefusedAfterPasswordChange(t *testing.T) {
+	d := newDBHarness(t)
+	a := d.insertActor("nora")
+	d.rt.verifyPassword = func(ctx context.Context, conn db.DB, username, pw string) (*auth.PasswordAccount, error) {
+		return &auth.PasswordAccount{ID: a, Name: "nora", OAuthSalt: d.salt(a)}, nil
+	}
+	verifier, challenge := pkce()
+	code, _ := codeFrom(t, d.login(authorizeParams(cimdClientID, challenge, nil), "nora", password, ""))
+	if _, err := d.pool.Exec(context.Background(), "UPDATE actors SET oauth_salt = 'new' WHERE id = $1", a); err != nil {
+		t.Fatal(err)
+	}
+	tok := d.exchange(url.Values{"code": {code}, "code_verifier": {verifier}, "client_id": {cimdClientID}, "redirect_uri": {claudeCallback}})
+	if tok.Code != http.StatusBadRequest || decode(t, tok)["error"] != "invalid_grant" {
+		t.Fatalf("exchange after the change: %d %s", tok.Code, tok.Body.String())
+	}
+}
+
+// salt is the account's oauth_salt as a password login reads it.
+func (d *dbHarness) salt(id int) (salt string) {
+	d.t.Helper()
+	if err := d.pool.QueryRow(context.Background(), "SELECT COALESCE(oauth_salt, '') FROM actors WHERE id = $1", id).Scan(&salt); err != nil {
+		d.t.Fatal(err)
+	}
+	return salt
+}
+
 // issueToken by itself: an id that was deleted, even with its name now held
 // by another account, gives errAgentGone.
 func TestIssueTokenForDeletedAccount(t *testing.T) {
 	d := newDBHarness(t)
 	a := d.insertActor("nora")
-	if _, err := d.rt.issueToken(context.Background(), a, "nora"); err != nil {
+	if _, err := d.rt.issueToken(context.Background(), a, "nora", nil); err != nil {
 		t.Fatal(err)
 	}
 	d.deleteActor(a)
 	d.insertActor("nora")
-	if _, err := d.rt.issueToken(context.Background(), a, "nora"); !errors.Is(err, errAgentGone) {
+	if _, err := d.rt.issueToken(context.Background(), a, "nora", nil); !errors.Is(err, errAgentGone) {
 		t.Fatalf("deleted id: %v", err)
 	}
 }

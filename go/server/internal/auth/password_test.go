@@ -15,7 +15,7 @@ import (
 // Ported from node/api/src/services/password-login.test.js: the database is
 // mocked, the hashing is real.
 
-const loginSQL = `SELECT id, name, password_hash, password_salt FROM actors WHERE name = \$1 AND password_hash IS NOT NULL`
+const loginSQL = `SELECT id, name, password_hash, password_salt, COALESCE\(oauth_salt, ''\) FROM actors WHERE name = \$1 AND password_hash IS NOT NULL`
 
 func expectAlice(t *testing.T, mock pgxmock.PgxPoolIface) {
 	salt := GenerateSalt()
@@ -24,7 +24,7 @@ func expectAlice(t *testing.T, mock pgxmock.PgxPoolIface) {
 		t.Fatal(err)
 	}
 	mock.ExpectQuery(loginSQL).WithArgs("alice").
-		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "password_hash", "password_salt"}).AddRow(7, "alice", &hash, &salt))
+		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "password_hash", "password_salt", "oauth_salt"}).AddRow(7, "alice", &hash, &salt, "s"))
 }
 
 func TestPasswordLoginRightPassword(t *testing.T) {
@@ -48,7 +48,7 @@ func TestPasswordLoginWrongPassword(t *testing.T) {
 func TestPasswordLoginUnknownName(t *testing.T) {
 	mock := testutil.NewMock(t)
 	mock.ExpectQuery(loginSQL).WithArgs("nobody").
-		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "password_hash", "password_salt"}))
+		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "password_hash", "password_salt", "oauth_salt"}))
 	got, err := VerifyPasswordLogin(context.Background(), mock, "nobody", "right password")
 	if err != nil || got != nil {
 		t.Fatalf("%v %v", got, err)

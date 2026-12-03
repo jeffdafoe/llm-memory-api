@@ -253,14 +253,34 @@ func TestLoginDirectAnswers(t *testing.T) {
 func passwordRow(mock pgxmock.PgxPoolIface, name string, id int, password string) {
 	salt := "00ff"
 	hash, _ := auth.HashPassword(password, salt)
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name, password_hash, password_salt, COALESCE(oauth_salt, '') FROM actors WHERE name = $1 AND password_hash IS NOT NULL")).
+		WithArgs(name).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "password_hash", "password_salt", "oauth_salt"}).AddRow(id, name, &hash, &salt, "salt-1"))
+}
+
+// linkRow is the account-link route's own read of the target.
+func linkRow(mock pgxmock.PgxPoolIface, name string, id int, password string) {
+	salt := "00ff"
+	hash, _ := auth.HashPassword(password, salt)
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name, password_hash, password_salt FROM actors WHERE name = $1 AND password_hash IS NOT NULL")).
 		WithArgs(name).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "password_hash", "password_salt"}).AddRow(id, name, &hash, &salt))
 }
 
+// expectSavePassword is savePassword's transaction.
+func expectSavePassword(mock pgxmock.PgxPoolIface, actorID int, token string) {
+	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE actors SET password_hash = $1, password_salt = $2, oauth_salt = replace(gen_random_uuid()::text, '-', '')")).
+		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), actorID, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+	mock.ExpectExec(regexp.QuoteMeta("DELETE FROM sessions WHERE actor_id = $1 AND kind = $2 AND token_lookup_hash IS DISTINCT FROM $3")).
+		WithArgs(actorID, "web", auth.TokenLookupHash(token)).WillReturnResult(pgxmock.NewResult("DELETE", 1))
+	mock.ExpectCommit()
+	mock.ExpectRollback()
+}
+
 func noPasswordRow(mock pgxmock.PgxPoolIface, name string) {
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name, password_hash, password_salt FROM actors WHERE name = $1 AND password_hash IS NOT NULL")).
-		WithArgs(name).WillReturnRows(pgxmock.NewRows([]string{"id", "name", "password_hash", "password_salt"}))
+	mock.ExpectQuery("SELECT id, name, password_hash, password_salt.* FROM actors WHERE name = .1 AND password_hash IS NOT NULL").
+		WithArgs(name).WillReturnRows(pgxmock.NewRows([]string{"id", "name", "password_hash", "password_salt", "oauth_salt"}))
 }
 
 // admin-login.test.js: the right password creates a web session for that
@@ -270,8 +290,8 @@ func TestLogin(t *testing.T) {
 	rt, mock, _ := newRoutes(t, nil)
 	passwordRow(mock, "alice", 7, "right password")
 	expires := testNow.Add(24 * time.Hour).Truncate(time.Millisecond)
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO sessions (actor_id, token_hash, token_salt, token_lookup_hash, kind, expires_at) VALUES ($1, $2, $3, $4, $5, $6)")).
-		WithArgs(7, pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), "web", expires).
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO sessions (actor_id, token_hash, token_salt, token_lookup_hash, kind, expires_at)")).
+		WithArgs(7, pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), "web", expires, "salt-1").
 		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	mock.ExpectExec(regexp.QuoteMeta("UPDATE actors SET last_seen = NOW() WHERE id = $1")).WithArgs(7).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
@@ -405,19 +425,19 @@ func TestLinkAccount(t *testing.T) {
 	rec := httptest.NewRecorder()
 	rt.linkAccount(rec, request(`{"username":"nobody","password":"pw"}`))
 	check(t, "unknown", rec, 400, errorBody("INVALID_CREDENTIALS", "Username or password is incorrect"))
-	passwordRow(mock, "bob", 9, "bob-pw")
+	linkRow(mock, "bob", 9, "bob-pw")
 	rec = httptest.NewRecorder()
 	rt.linkAccount(rec, request(`{"username":"bob","password":"wrong"}`))
 	check(t, "wrong", rec, 400, errorBody("INVALID_CREDENTIALS", "Username or password is incorrect"))
 
 	// Oneself.
-	passwordRow(mock, "admin", 2, "admin-pw")
+	linkRow(mock, "admin", 2, "admin-pw")
 	rec = httptest.NewRecorder()
 	rt.linkAccount(rec, request(`{"username":"admin","password":"admin-pw"}`))
 	check(t, "self", rec, 400, errorBody("BAD_REQUEST", "That is the account you are logged in as"))
 
 	// No shared realm.
-	passwordRow(mock, "bob", 9, "bob-pw")
+	linkRow(mock, "bob", 9, "bob-pw")
 	realm := regexp.QuoteMeta("SELECT 1 FROM actors a1 JOIN actors a2 ON a1.realms && a2.realms WHERE a1.id = $1 AND a2.id = $2")
 	mock.ExpectQuery(realm).WithArgs(2, 9).WillReturnRows(pgxmock.NewRows([]string{"?column?"}))
 	rec = httptest.NewRecorder()
@@ -427,7 +447,7 @@ func TestLinkAccount(t *testing.T) {
 	}
 
 	// The fifth attempt from this caller links; the sixth is throttled.
-	passwordRow(mock, "bob", 9, "bob-pw")
+	linkRow(mock, "bob", 9, "bob-pw")
 	mock.ExpectQuery(realm).WithArgs(2, 9).WillReturnRows(pgxmock.NewRows([]string{"?column?"}).AddRow(1))
 	mock.ExpectExec("INSERT INTO actor_visibility_configuration").WithArgs(2, 9).
 		WillReturnResult(pgxmock.NewResult("INSERT", 0))
@@ -465,23 +485,22 @@ func TestChangePassword(t *testing.T) {
 		check(t, c.name, rec, c.status, c.want)
 	}
 
-	current := regexp.QuoteMeta("SELECT password_hash, password_salt FROM actors WHERE id = $1")
+	current := regexp.QuoteMeta("SELECT password_hash, password_salt, COALESCE(oauth_salt, '') FROM actors WHERE id = $1")
 	salt := "00ff"
 	hash, _ := auth.HashPassword("old password", salt)
-	mock.ExpectQuery(current).WithArgs(2).WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt"}).AddRow(&hash, &salt))
+	mock.ExpectQuery(current).WithArgs(2).WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt", "oauth_salt"}).AddRow(&hash, &salt, "s"))
 	rec := httptest.NewRecorder()
 	rt.changePassword(rec, request(`{"current_password":"wrong","new_password":"a long new password"}`))
 	check(t, "wrong", rec, 400, errorBody("INVALID_CREDENTIALS", "Current password is incorrect"))
 
 	// No dashboard password yet: the same 400, with no hashing of a NULL salt.
-	mock.ExpectQuery(current).WithArgs(2).WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt"}).AddRow(nil, nil))
+	mock.ExpectQuery(current).WithArgs(2).WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt", "oauth_salt"}).AddRow(nil, nil, ""))
 	rec = httptest.NewRecorder()
 	rt.changePassword(rec, request(`{"current_password":"x","new_password":"a long new password"}`))
 	check(t, "none", rec, 400, errorBody("INVALID_CREDENTIALS", "Current password is incorrect"))
 
-	mock.ExpectQuery(current).WithArgs(2).WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt"}).AddRow(&hash, &salt))
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE actors SET password_hash = $1, password_salt = $2 WHERE id = $3")).
-		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), 2).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+	mock.ExpectQuery(current).WithArgs(2).WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt", "oauth_salt"}).AddRow(&hash, &salt, "s"))
+	expectSavePassword(mock, 2, "web-token")
 	rec = httptest.NewRecorder()
 	rt.changePassword(rec, request(`{"current_password":"old password","new_password":"a long new password"}`))
 	check(t, "changed", rec, 200, `{"message":"Password changed"}`)
@@ -503,8 +522,8 @@ func TestChangePasswordLimit(t *testing.T) {
 		return rec
 	}
 	for i := 0; i < 5; i++ {
-		mock.ExpectQuery(regexp.QuoteMeta("SELECT password_hash, password_salt FROM actors WHERE id = $1")).WithArgs(2).
-			WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt"}).AddRow(&hash, &salt))
+		mock.ExpectQuery(regexp.QuoteMeta("SELECT password_hash, password_salt, COALESCE(oauth_salt, '') FROM actors WHERE id = $1")).WithArgs(2).
+			WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt", "oauth_salt"}).AddRow(&hash, &salt, "s"))
 		check(t, "wrong", change("wrong"), 400, errorBody("INVALID_CREDENTIALS", "Current password is incorrect"))
 	}
 	limited := errorBody("RATE_LIMITED", "Too many attempts. Try again in 15 minutes.")

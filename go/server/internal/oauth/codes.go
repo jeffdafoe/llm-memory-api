@@ -26,7 +26,10 @@ type authCode struct {
 	// actorID is the account that logged in, with agent. The token is
 	// issued for that account only: if it was deleted before the code is
 	// spent, a new account with the same name gets nothing (LLM-1113).
-	actorID   int
+	actorID int
+	// oauthSalt is that account's salt at the login (PasswordAccount): after a
+	// password change the code gives nothing.
+	oauthSalt string
 	expiresAt time.Time
 }
 

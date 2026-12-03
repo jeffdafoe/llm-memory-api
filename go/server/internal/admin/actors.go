@@ -587,8 +587,7 @@ func (rt *Routes) actorsPassword(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	ctx := r.Context()
-	if _, err := rt.DB.Exec(ctx, "UPDATE actors SET password_hash = $1, password_salt = $2 WHERE id = $3", hash, salt, actorID); err != nil {
+	if err := rt.savePassword(r, actorID, hash, salt, nil); err != nil {
 		return err
 	}
 	rt.LogAdmin("actor_password_set", logger.Fields{{Key: "actor_id", Value: actorID}, {Key: "actor_name", Value: actor.Name}, {Key: "user_id", Value: userID}})

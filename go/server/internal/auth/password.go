@@ -122,6 +122,10 @@ func upgradeHash(ctx context.Context, conn db.DB, sql string, actorID int, plain
 type PasswordAccount struct {
 	ID   int
 	Name string
+	// OAuthSalt is the account's oauth_salt when the password was checked, ""
+	// for NULL. A password change replaces it, so whoever opens something on
+	// the strength of this login first checks that it is still the same.
+	OAuthSalt string
 	// UpgradeErr is why an old hash could not be replaced, for the log. The
 	// login is good all the same, and the next one tries again.
 	UpgradeErr error
@@ -138,10 +142,11 @@ func VerifyPasswordLogin(ctx context.Context, conn db.DB, username, password str
 		name       string
 		storedHash *string
 		salt       *string
+		oauthSalt  string
 	)
 	err := conn.QueryRow(ctx,
-		"SELECT id, name, password_hash, password_salt FROM actors WHERE name = $1 AND password_hash IS NOT NULL",
-		username).Scan(&id, &name, &storedHash, &salt)
+		"SELECT id, name, password_hash, password_salt, COALESCE(oauth_salt, '') FROM actors WHERE name = $1 AND password_hash IS NOT NULL",
+		username).Scan(&id, &name, &storedHash, &salt, &oauthSalt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		SpendPasswordTime(password)
 		return nil, nil
@@ -161,7 +166,7 @@ func VerifyPasswordLogin(ctx context.Context, conn db.DB, username, password str
 		return nil, nil
 	}
 	upgradeErr := upgradeHash(ctx, conn, upgradePasswordSQL, id, password, hashText)
-	return &PasswordAccount{ID: id, Name: name, UpgradeErr: upgradeErr}, nil
+	return &PasswordAccount{ID: id, Name: name, OAuthSalt: oauthSalt, UpgradeErr: upgradeErr}, nil
 }
 
 // nodeHexPrefix decodes hex the way Buffer.from(s, 'hex') does: pairs from

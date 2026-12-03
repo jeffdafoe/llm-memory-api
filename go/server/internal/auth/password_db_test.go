@@ -50,11 +50,17 @@ func TestLoginUpgradesOldHash(t *testing.T) {
 	if now, _ := storedHashes(t, pool); now != oldHash {
 		t.Fatal("a wrong password changed the hash")
 	}
+	salts := map[string]bool{}
 	for i := 0; i < 2; i++ {
 		got, err := VerifyPasswordLogin(ctx, pool, "alice", dbPassword)
 		if err != nil || got == nil || got.UpgradeErr != nil {
 			t.Fatalf("login %d: %+v %v", i, got, err)
 		}
+		salts[got.OAuthSalt] = true
+	}
+	// An upgrade is not a password change: the connected apps keep their tokens.
+	if len(salts) != 1 || salts[""] {
+		t.Fatalf("oauth_salt changed: %v", salts)
 	}
 	now, passphrase := storedHashes(t, pool)
 	if !strings.HasPrefix(now, "210000:") || passphrase != oldHash {
