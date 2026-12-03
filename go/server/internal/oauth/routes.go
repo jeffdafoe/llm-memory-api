@@ -539,6 +539,9 @@ func (rt *Routes) authorizePost(w http.ResponseWriter, r *http.Request) {
 	// request_log then names the account on this login's row, which is how the
 	// guard knows the address after a restart (attempts.LoginGuard.LoadKnown).
 	httpapi.StateOf(r).ActorID = login.ID
+	if login.UpgradeErr != nil {
+		rt.Log.Errorf("Password hash upgrade failed for actor %d: %s", login.ID, login.UpgradeErr)
+	}
 	rt.Log.Log("oauth", "connector_login", logger.Fields{{Key: "agent", Value: login.Name}, {Key: "client_kind", Value: kind}})
 	clientID, _ := body.String("client_id")
 	challenge, _ := body.String("code_challenge")
@@ -546,7 +549,7 @@ func (rt *Routes) authorizePost(w http.ResponseWriter, r *http.Request) {
 	// 303: the browser follows a POST's redirect with a GET.
 	rt.mintAndRedirect(w, r, http.StatusSeeOther, authCode{
 		clientID: clientID, redirectURI: redirectURI, codeChallenge: challenge, codeChallengeMethod: method,
-		agent: login.Name, actorID: login.ID,
+		agent: login.Name, actorID: login.ID, oauthSalt: login.OAuthSalt,
 	}, body["state"])
 }
 
@@ -558,17 +561,19 @@ type tokenResponse struct {
 }
 
 // errAgentGone: the account the client proved it is was deleted before the
-// token was issued (LLM-1113). Its name may already belong to a new
-// account, which must not get a token through the old account's login.
-var errAgentGone = errors.New("the account was deleted")
+// token was issued (LLM-1113), or its password was changed. Its name may
+// already belong to a new account, which must not get a token through the old
+// account's login.
+var errAgentGone = errors.New("the account was deleted or its password changed")
 
 // issueToken is the deterministic bearer token for the account the client
 // proved it is: actorID, as the API key or the password login resolved it.
 // The salt is read by that id, so a token is never computed for whoever
 // holds the name now if that is a different account. An account deleted
 // just after this read still gets its own token, computed with its own
-// salt; /mcp refuses that token for any later holder of the name.
-func (rt *Routes) issueToken(ctx context.Context, actorID int, agent string) (tokenResponse, error) {
+// salt; /mcp refuses that token for any later holder of the name. loginSalt
+// is the salt at the password login, nil for an API key.
+func (rt *Routes) issueToken(ctx context.Context, actorID int, agent string, loginSalt *string) (tokenResponse, error) {
 	secret, err := rt.Config.Get("mcp_oauth_bearer_secret")
 	if err != nil {
 		return tokenResponse{}, err
@@ -577,7 +582,7 @@ func (rt *Routes) issueToken(ctx context.Context, actorID int, agent string) (to
 	if err != nil {
 		return tokenResponse{}, err
 	}
-	if !found || holder.Name != agent {
+	if !found || holder.Name != agent || loginSalt != nil && holder.Salt != *loginSalt {
 		return tokenResponse{}, errAgentGone
 	}
 	return tokenResponse{auth.HMACToken(secret, agent, holder.Salt), "Bearer", tokenTTLSeconds}, nil
@@ -651,7 +656,7 @@ func (rt *Routes) clientCredentials(w http.ResponseWriter, r *http.Request, body
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "Invalid client_id or client_secret")
 		return
 	}
-	tok, err := rt.issueToken(r.Context(), actor.ID, actor.Name)
+	tok, err := rt.issueToken(r.Context(), actor.ID, actor.Name, nil)
 	if errors.Is(err, errAgentGone) {
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "Invalid client_id or client_secret")
 		return
@@ -709,7 +714,7 @@ func (rt *Routes) authorizationCode(w http.ResponseWriter, r *http.Request, body
 	// that flow. The token is for the agent bound into the code, never one
 	// the client names.
 	if data.agent != "" {
-		tok, err := rt.issueToken(r.Context(), data.actorID, data.agent)
+		tok, err := rt.issueToken(r.Context(), data.actorID, data.agent, &data.oauthSalt)
 		if errors.Is(err, errAgentGone) {
 			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "Invalid or expired authorization code")
 			return
@@ -746,7 +751,7 @@ func (rt *Routes) authorizationCode(w http.ResponseWriter, r *http.Request, body
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "Invalid client_secret")
 		return
 	}
-	tok, err := rt.issueToken(r.Context(), actor.ID, actor.Name)
+	tok, err := rt.issueToken(r.Context(), actor.ID, actor.Name, nil)
 	if errors.Is(err, errAgentGone) {
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "Invalid client_secret")
 		return

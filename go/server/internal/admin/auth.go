@@ -22,10 +22,6 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/sanitize"
 )
 
-// dummySalt is hashed against when the account-link target is unknown, so a
-// miss costs the same as a wrong password.
-var dummySalt = auth.GenerateSalt()
-
 // newSessionToken is 48 random bytes in base64url (64 characters).
 func newSessionToken() string {
 	b := make([]byte, 48)
@@ -96,7 +92,7 @@ func (rt *Routes) login(w http.ResponseWriter, r *http.Request) {
 	}
 	if account == nil {
 		try.Failed()
-		rt.LogAdmin("login_failed", logger.Fields{{Key: "username", Value: username}})
+		rt.LogAdmin("login_failed", logger.Fields{{Key: "username", Value: username}, {Key: "address", Value: address}})
 		httpapi.WriteError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Invalid username or password")
 		return
 	}
@@ -104,6 +100,9 @@ func (rt *Routes) login(w http.ResponseWriter, r *http.Request) {
 	// request_log then names the account on this login's row, which is how the
 	// guard knows the address after a restart (attempts.LoginGuard.LoadKnown).
 	httpapi.StateOf(r).ActorID = account.ID
+	if account.UpgradeErr != nil {
+		rt.Log.Errorf("Password hash upgrade failed for actor %d: %s", account.ID, account.UpgradeErr)
+	}
 
 	token := newSessionToken()
 	salt := auth.GenerateSalt()
@@ -115,10 +114,20 @@ func (rt *Routes) login(w http.ResponseWriter, r *http.Request) {
 	expiresAt := rt.now().Add(sessionTTL).Truncate(time.Millisecond)
 
 	ctx := r.Context()
-	if _, err := rt.DB.Exec(ctx,
-		"INSERT INTO sessions (actor_id, token_hash, token_salt, token_lookup_hash, kind, expires_at) VALUES ($1, $2, $3, $4, $5, $6)",
-		account.ID, tokenHash, salt, auth.TokenLookupHash(token), auth.SessionKindWeb, expiresAt); err != nil {
+	// FOR SHARE waits for a password change that is being saved. If one was
+	// saved since the password was checked, the salt differs and no session
+	// is opened (savePassword).
+	tag, err := rt.DB.Exec(ctx,
+		`INSERT INTO sessions (actor_id, token_hash, token_salt, token_lookup_hash, kind, expires_at)
+                     SELECT id, $2::text, $3::text, $4::text, $5::text, $6::timestamptz
+                     FROM actors WHERE id = $1 AND COALESCE(oauth_salt, '') = $7 FOR SHARE`,
+		account.ID, tokenHash, salt, auth.TokenLookupHash(token), auth.SessionKindWeb, expiresAt, account.OAuthSalt)
+	if err != nil {
 		rt.fail(w, "Admin login error", "Login failed", err)
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		httpapi.WriteError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Invalid username or password")
 		return
 	}
 	if _, err := rt.DB.Exec(ctx, "UPDATE actors SET last_seen = NOW() WHERE id = $1", account.ID); err != nil {
@@ -227,9 +236,9 @@ func (rt *Routes) linkAccount(w http.ResponseWriter, r *http.Request) {
 			rt.fail(w, "Admin link-account error", "Failed to link account", auth.ErrNullSalt)
 			return
 		}
-		valid = auth.VerifyLoose(password, *salt, *hash)
+		valid = auth.VerifyPassword(password, *salt, *hash)
 	} else {
-		auth.Hash(password, dummySalt)
+		auth.SpendPasswordTime(password)
 	}
 	if !valid {
 		rt.LogAdmin("account_link_failed", logger.Fields{{Key: "user_id", Value: callerID}, {Key: "username", Value: username}})
@@ -311,10 +320,24 @@ func (rt *Routes) changePassword(w http.ResponseWriter, r *http.Request) {
 		httpapi.BadRequest(w, "Password must be at least "+jsutil.NumberString(minLen)+" characters")
 		return
 	}
+	if auth.IsCommonPassword(next) {
+		httpapi.BadRequest(w, auth.CommonPasswordMessage)
+		return
+	}
 
 	userID := User(r).ID
+	// A wrong current password counts as a wrong guess at the login.
+	address := httpapi.ClientAddress(r)
+	try, retryAfter := rt.Logins.Begin(r.Context(), attempts.Password, User(r).Username, address)
+	if try == nil {
+		rt.LogAdmin("change_password_limited", logger.Fields{{Key: "user_id", Value: userID}, {Key: "address", Value: address}})
+		httpapi.WriteRateLimited(w, retryAfter)
+		return
+	}
+	defer try.Release()
 	var hash, salt *string
-	err = rt.DB.QueryRow(r.Context(), "SELECT password_hash, password_salt FROM actors WHERE id = $1", userID).Scan(&hash, &salt)
+	var oauthSalt string
+	err = rt.DB.QueryRow(r.Context(), "SELECT password_hash, password_salt, COALESCE(oauth_salt, '') FROM actors WHERE id = $1", userID).Scan(&hash, &salt, &oauthSalt)
 	found := err == nil
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		rt.fail(w, "Admin change-password error", "Failed to change password", err)
@@ -326,27 +349,73 @@ func (rt *Routes) changePassword(w http.ResponseWriter, r *http.Request) {
 			rt.fail(w, "Admin change-password error", "Failed to change password", auth.ErrNullSalt)
 			return
 		}
-		valid = auth.VerifyLoose(current, *salt, *hash)
+		valid = auth.VerifyPassword(current, *salt, *hash)
 	}
 	// 400, not 401: the dashboard logs the user out on any 401.
 	if !valid {
+		try.Failed()
 		httpapi.WriteError(w, http.StatusBadRequest, "INVALID_CREDENTIALS", "Current password is incorrect")
 		return
 	}
 
 	newSalt := auth.GenerateSalt()
-	newHash, err := auth.Hash(next, newSalt)
+	newHash, err := auth.HashPassword(next, newSalt)
 	if err != nil {
 		rt.fail(w, "Admin change-password error", "Failed to change password", err)
 		return
 	}
-	ctx := r.Context()
-	if _, err := rt.DB.Exec(ctx, "UPDATE actors SET password_hash = $1, password_salt = $2 WHERE id = $3", newHash, newSalt, userID); err != nil {
+	err = rt.savePassword(r, userID, newHash, newSalt, &oauthSalt)
+	if errors.Is(err, errPasswordChanged) {
+		httpapi.WriteError(w, http.StatusBadRequest, "INVALID_CREDENTIALS", "Current password is incorrect")
+		return
+	}
+	if err != nil {
 		rt.fail(w, "Admin change-password error", "Failed to change password", err)
 		return
 	}
 	rt.LogAdmin("password_changed", logger.Fields{{Key: "user_id", Value: userID}})
 	httpapi.WriteJSON(w, http.StatusOK, map[string]string{"message": "Password changed"})
+}
+
+// errPasswordChanged: the password was changed after the current one was
+// checked.
+var errPasswordChanged = errors.New("the password was changed meanwhile")
+
+// savePassword stores an account's new password and ends what the old one
+// opened: its web sessions, except the one r was sent with, and its connected
+// apps, whose tokens depend on oauth_salt. checked is the oauth_salt the
+// current password was verified with, nil when none was needed: if the password
+// changed since, nothing is saved, so a change on its way cannot undo a reset.
+func (rt *Routes) savePassword(r *http.Request, actorID int, hash, salt string, checked *string) error {
+	ctx := r.Context()
+	// After the commit, so no request can put an ended session back in the
+	// cache. It also closes the live feed of an ended session.
+	defer rt.SessionAuth.ForgetActor(actorID)
+	tx, err := rt.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	// The account first: a login with the old password locks this row before it
+	// adds its session, so the DELETE sees that session or the login sees the
+	// new salt.
+	tag, err := tx.Exec(ctx,
+		`UPDATE actors SET password_hash = $1, password_salt = $2, oauth_salt = replace(gen_random_uuid()::text, '-', '')
+                     WHERE id = $3 AND ($4::text IS NULL OR COALESCE(oauth_salt, '') = $4)`,
+		hash, salt, actorID, checked)
+	if err != nil {
+		return err
+	}
+	if checked != nil && tag.RowsAffected() == 0 {
+		return errPasswordChanged
+	}
+	own := strings.Replace(r.Header.Get("Authorization"), "Bearer ", "", 1)
+	if _, err := tx.Exec(ctx,
+		"DELETE FROM sessions WHERE actor_id = $1 AND kind = $2 AND token_lookup_hash IS DISTINCT FROM $3",
+		actorID, auth.SessionKindWeb, auth.TokenLookupHash(own)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // profileVisibility is POST /admin/profile/visibility: reads or sets

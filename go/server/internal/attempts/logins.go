@@ -61,6 +61,10 @@ const (
 // the addresses that have used the account, survives a restart: LoadKnown
 // reads them back from request_log, as far back as that keeps its rows.
 type LoginGuard struct {
+	// OnBurst is told once about many failed logins (Burst). It must not block.
+	// Nil means nobody is told.
+	OnBurst func(Burst)
+
 	now func() time.Time
 
 	mu      sync.Mutex
@@ -68,6 +72,7 @@ type LoginGuard struct {
 	account *tallies
 	address *tallies
 	known   map[string][]string // account to addresses, the latest last
+	burst   burst
 }
 
 // NewLoginGuard returns a guard. now is the clock; nil is time.Now.
@@ -191,19 +196,35 @@ func (t *LoginTry) Release() {
 
 func (t *LoginTry) finish(failed, succeeded bool) {
 	g := t.guard
+	if alert := g.finish(t, failed, succeeded); alert != nil && g.OnBurst != nil {
+		g.OnBurst(*alert)
+	}
+}
+
+// finish counts the try's outcome and returns the alert it sets off.
+func (g *LoginGuard) finish(t *LoginTry, failed, succeeded bool) *Burst {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if t.done {
-		return
+		return nil
 	}
 	t.done = true
 	now := g.now()
 	for _, tl := range t.tallies {
 		tl.finish(failed, now)
 	}
-	if succeeded {
-		g.remember(t.account, t.address)
+	if failed {
+		return g.burst.failed(t.account, t.address, now)
 	}
+	if !succeeded {
+		return nil
+	}
+	newAddress := !slices.Contains(g.known[t.account], t.address)
+	g.remember(t.account, t.address)
+	if newAddress {
+		return g.burst.succeeded(t.account, now)
+	}
+	return nil
 }
 
 // remember makes address the account's latest known one. The caller holds the

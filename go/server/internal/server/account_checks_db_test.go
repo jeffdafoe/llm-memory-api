@@ -80,13 +80,29 @@ func (fx *accountFixture) exec(sql string, args ...any) {
 	}
 }
 
+// postFrom posts without a session, as nginx forwards a request from address.
+func (fx *accountFixture) postFrom(address, path, body string) (int, string) {
+	fx.t.Helper()
+	return fx.send(address, "", path, body)
+}
+
 func (fx *accountFixture) post(token, path, body string) (int, string) {
+	fx.t.Helper()
+	return fx.send("", token, path, body)
+}
+
+func (fx *accountFixture) send(address, token, path, body string) (int, string) {
 	fx.t.Helper()
 	req, err := http.NewRequest("POST", fx.srv.URL+"/v1"+path, strings.NewReader(body))
 	if err != nil {
 		fx.t.Fatal(err)
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	if address != "" {
+		req.Header.Set("X-Forwarded-For", address)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {

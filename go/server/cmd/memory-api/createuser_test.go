@@ -39,17 +39,16 @@ func newMock(t *testing.T) pgxmock.PgxPoolIface {
 }
 
 // checkWritten fails unless the written hash is what a web login with the
-// password checks against. auth.TestHashMatchesNode pins auth.Hash to Node's
-// hashing.js, so the Node server also accepts it.
+// password checks against.
 func checkWritten(t *testing.T, password string, hash, salt *captured) {
 	t.Helper()
 	if len(salt.value) != 64 {
 		t.Fatalf("salt %q: want 64 hex characters", salt.value)
 	}
-	if !auth.Verify(password, salt.value, hash.value) {
+	if !auth.VerifyPassword(password, salt.value, hash.value) {
 		t.Fatal("the written hash does not verify with the password")
 	}
-	if auth.Verify("wrong", salt.value, hash.value) {
+	if auth.VerifyPassword("wrong", salt.value, hash.value) {
 		t.Fatal("the written hash verifies with a wrong password")
 	}
 }

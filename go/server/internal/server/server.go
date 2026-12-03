@@ -151,6 +151,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 			Chat: chatService, Mail: mailService, Visibility: vis, Discussions: discussions,
 		},
 	}
+	s.Logins.OnBurst = loginAlert(conn, log, mailService)
 	hub.Validate = adminTokenValidator(sessions, log.Errorf)
 	hub.LiveSessions = sessions.Live
 	rule := &feedRule{

@@ -11,22 +11,29 @@ import (
 	"encoding/hex"
 )
 
-// The PBKDF2 parameters every stored passphrase, session token and API key
-// hash was made with. Changing them breaks every existing credential.
+// The PBKDF2 parameters every stored session token and API key hash was made
+// with. Changing them breaks every existing one. Passwords have their own
+// count (passwordIterations).
 const (
 	pbkdf2Iterations = 100000
 	pbkdf2KeyLength  = 64
 )
 
-// Hash derives the stored hash of a credential. The salt is used as the bytes
-// of its hex string, not decoded: Node's crypto.pbkdf2 was given the hex
-// string itself, so that is what every existing row was hashed with.
+// Hash derives the stored hash of a session token or an API key. Both are long
+// random values; a password or a passphrase goes through HashPassword.
 func Hash(plaintext, saltHex string) (string, error) {
-	derived, err := pbkdf2.Key(sha512.New, plaintext, []byte(saltHex), pbkdf2Iterations, pbkdf2KeyLength)
+	derived, err := derive(plaintext, saltHex, pbkdf2Iterations)
 	if err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(derived), nil
+}
+
+// derive runs PBKDF2. The salt is used as the bytes of its hex string, not
+// decoded: Node's crypto.pbkdf2 was given the hex string itself, so that is
+// what every existing row was hashed with.
+func derive(plaintext, saltHex string, iterations int) ([]byte, error) {
+	return pbkdf2.Key(sha512.New, plaintext, []byte(saltHex), iterations, pbkdf2KeyLength)
 }
 
 // Verify reports whether plaintext hashes to expectedHex with saltHex. A

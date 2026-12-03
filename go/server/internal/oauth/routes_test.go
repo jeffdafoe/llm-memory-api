@@ -422,6 +422,15 @@ func TestWrongPasswordShowsFormAgain(t *testing.T) {
 
 func TestCIMDLoginThenSecretlessExchange(t *testing.T) {
 	hs := newHarness(t)
+	// A salted account (created after LLM-1113): the token mixes its salt in.
+	const salt = "0123456789abcdef0123456789abcdef"
+	hs.rt.verifyPassword = func(ctx context.Context, conn db.DB, username, pw string) (*auth.PasswordAccount, error) {
+		account, err := fakeVerify(ctx, conn, username, pw)
+		if account != nil {
+			account.OAuthSalt = salt
+		}
+		return account, err
+	}
 	verifier, challenge := pkce()
 	rec := hs.login(authorizeParams(cimdClientID, challenge, map[string]string{"state": `st<"&>`}), "Alice", password, "")
 	if rec.Code != http.StatusSeeOther {
@@ -437,10 +446,9 @@ func TestCIMDLoginThenSecretlessExchange(t *testing.T) {
 	if c, _ := hs.rt.codes.peek(code); c.actorID != 7 {
 		t.Fatalf("code bound to actor %d", c.actorID)
 	}
-	// A salted account (created after LLM-1113): the token mixes its salt in.
-	hs.expectHolder(7, "alice", "0123456789abcdef0123456789abcdef")
+	hs.expectHolder(7, "alice", salt)
 	tok := hs.exchange(url.Values{"code": {code}, "code_verifier": {verifier}, "client_id": {cimdClientID}, "redirect_uri": {claudeCallback}})
-	if tok.Code != 200 || decode(t, tok)["access_token"] != expectedToken("alice", "0123456789abcdef0123456789abcdef") {
+	if tok.Code != 200 || decode(t, tok)["access_token"] != expectedToken("alice", salt) {
 		t.Fatalf("%d %s", tok.Code, tok.Body.String())
 	}
 }

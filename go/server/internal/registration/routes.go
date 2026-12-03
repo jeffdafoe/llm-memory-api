@@ -84,6 +84,17 @@ func writeError(w http.ResponseWriter, status int, message string) {
 	httpapi.WriteJSON(w, status, errorBody{message})
 }
 
+// fieldError names the form field, so the signup page can go back to the step
+// that has it.
+type fieldError struct {
+	Error string `json:"error"`
+	Field string `json:"field"`
+}
+
+func writePasswordError(w http.ResponseWriter, message string) {
+	httpapi.WriteJSON(w, http.StatusBadRequest, fieldError{message, "password"})
+}
+
 func (rt *Routes) openRegistration() (bool, error) {
 	v, err := rt.Config.Get("open_registration")
 	return v == "true", err
@@ -275,7 +286,11 @@ func (rt *Routes) register(w http.ResponseWriter, r *http.Request) {
 	password := body["password"]
 	length, comparable := jsLength(password)
 	if !jsutil.Truthy(password) || comparable && length < minLen {
-		writeError(w, http.StatusBadRequest, "Password must be at least "+jsutil.NumberString(minLen)+" characters")
+		writePasswordError(w, "Password must be at least "+jsutil.NumberString(minLen)+" characters")
+		return
+	}
+	if text, isString := password.(string); isString && auth.IsCommonPassword(text) {
+		writePasswordError(w, auth.CommonPasswordMessage)
 		return
 	}
 	dreamMode := "none"
@@ -337,17 +352,14 @@ func (rt *Routes) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if approved, reason := rt.Moderator.ModerateActorName(ctx, agentName); !approved {
-		httpapi.WriteJSON(w, http.StatusBadRequest, struct {
-			Error string `json:"error"`
-			Field string `json:"field"`
-		}{reason, "name"})
+		httpapi.WriteJSON(w, http.StatusBadRequest, fieldError{reason, "name"})
 		return
 	}
 
 	// Phase 2: the hashing, with no connection or invite row lock held.
 	phrase := diceware.Passphrase()
 	salt := auth.GenerateSalt()
-	phraseHash, err := auth.Hash(phrase, salt)
+	phraseHash, err := auth.HashPassword(phrase, salt)
 	if err != nil {
 		rt.unhandled(w, err)
 		return
@@ -358,7 +370,7 @@ func (rt *Routes) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	passwordSalt := auth.GenerateSalt()
-	passwordHash, err := auth.Hash(passwordText, passwordSalt)
+	passwordHash, err := auth.HashPassword(passwordText, passwordSalt)
 	if err != nil {
 		rt.unhandled(w, err)
 		return

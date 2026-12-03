@@ -105,11 +105,10 @@ func TestWritesOutliveAHangUpAtTheCheck(t *testing.T) {
 			config: map[string]string{"minimum_password_length": "12"},
 			expect: func(mock pgxmock.PgxPoolIface) {
 				salt := "00ff"
-				hash, _ := auth.Hash("old password", salt)
-				mock.ExpectQuery(regexp.QuoteMeta("SELECT password_hash, password_salt FROM actors WHERE id = $1")).WithArgs(2).
-					WillDelayFor(delayed).WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt"}).AddRow(&hash, &salt))
-				mock.ExpectExec(regexp.QuoteMeta("UPDATE actors SET password_hash = $1, password_salt = $2 WHERE id = $3")).
-					WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), 2).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+				hash, _ := auth.HashPassword("old password", salt)
+				mock.ExpectQuery(regexp.QuoteMeta("SELECT password_hash, password_salt, COALESCE(oauth_salt, '') FROM actors WHERE id = $1")).WithArgs(2).
+					WillDelayFor(delayed).WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt", "oauth_salt"}).AddRow(&hash, &salt, "s"))
+				expectSavePassword(mock, 2, "")
 			},
 			status: 200,
 		},

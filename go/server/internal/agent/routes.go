@@ -131,11 +131,6 @@ func noBodyRead(field string) error {
 	return errors.New("Cannot read properties of undefined (reading '" + field + "')")
 }
 
-// dummySalt is hashed against when the agent is unknown, so that path takes
-// as long as a wrong passphrase and the response time does not tell which
-// agents exist.
-var dummySalt = auth.GenerateSalt()
-
 // newSessionToken is 48 random bytes in URL-safe base64 (64 characters).
 func newSessionToken() string {
 	b := make([]byte, 48)
@@ -200,9 +195,9 @@ func (rt *Routes) login(w http.ResponseWriter, r *http.Request) error {
          JOIN agent_configuration agc ON agc.actor_id = a.id
          WHERE a.name = $1 AND a.token_hash IS NOT NULL`, agent).Scan(&actorID, &name, &hash, &salt, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
-		auth.Hash(passphrase, dummySalt)
+		auth.SpendPasswordTime(passphrase)
 		try.Failed()
-		rt.logAgent("login-failed", logger.Fields{{Key: "agent", Value: agent}})
+		rt.logAgent("login-failed", logger.Fields{{Key: "agent", Value: agent}, {Key: "address", Value: address}})
 		httpapi.WriteError(w, http.StatusForbidden, "INVALID_CREDENTIALS", "Invalid agent or passphrase")
 		return nil
 	}
@@ -212,9 +207,9 @@ func (rt *Routes) login(w http.ResponseWriter, r *http.Request) error {
 	if salt == nil {
 		return auth.ErrNullSalt
 	}
-	if !auth.VerifyLoose(passphrase, *salt, *hash) {
+	if !auth.VerifyPassword(passphrase, *salt, *hash) {
 		try.Failed()
-		rt.logAgent("login-failed", logger.Fields{{Key: "agent", Value: agent}})
+		rt.logAgent("login-failed", logger.Fields{{Key: "agent", Value: agent}, {Key: "address", Value: address}})
 		httpapi.WriteError(w, http.StatusForbidden, "INVALID_CREDENTIALS", "Invalid agent or passphrase")
 		return nil
 	}
@@ -222,6 +217,9 @@ func (rt *Routes) login(w http.ResponseWriter, r *http.Request) error {
 	// request_log then names the agent on this login's row, which is how the
 	// guard knows the address after a restart (attempts.LoginGuard.LoadKnown).
 	httpapi.StateOf(r).ActorID = actorID
+	if err := auth.UpgradePassphrase(r.Context(), rt.DB, actorID, passphrase, *hash); err != nil {
+		rt.Log.Errorf("Passphrase hash upgrade failed for actor %d: %s", actorID, err)
+	}
 
 	// The token is stored as a PBKDF2 hash (at rest) and a SHA-256 lookup
 	// hash (an indexed lookup, so a request verifies one row).
@@ -298,6 +296,17 @@ func (rt *Routes) rotate(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
+	// A wrong current passphrase counts as a wrong guess at the login.
+	caller := httpapi.ActorOf(r).Name
+	address := httpapi.ClientAddress(r)
+	try, retryAfter := rt.Logins.Begin(r.Context(), attempts.Passphrase, caller, address)
+	if try == nil {
+		rt.logAgent("rotate-limited", logger.Fields{{Key: "agent", Value: caller}, {Key: "address", Value: address}})
+		httpapi.WriteRateLimited(w, retryAfter)
+		return nil
+	}
+	defer try.Release()
+
 	var hash, salt *string
 	if err := rt.DB.QueryRow(r.Context(), "SELECT token_hash, token_salt FROM actors WHERE id = $1", st.ActorID).Scan(&hash, &salt); err != nil {
 		return err
@@ -309,14 +318,15 @@ func (rt *Routes) rotate(w http.ResponseWriter, r *http.Request) error {
 	if hash != nil {
 		stored = *hash
 	}
-	if !auth.VerifyLoose(current, *salt, stored) {
+	if !auth.VerifyPassword(current, *salt, stored) {
+		try.Failed()
 		httpapi.WriteError(w, http.StatusForbidden, "INVALID_PASSPHRASE", "Current passphrase does not match")
 		return nil
 	}
 
 	passphrase := diceware.Passphrase()
 	newSalt := auth.GenerateSalt()
-	newHash, err := auth.Hash(passphrase, newSalt)
+	newHash, err := auth.HashPassword(passphrase, newSalt)
 	if err != nil {
 		return err
 	}

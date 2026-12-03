@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"strconv"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -32,15 +35,100 @@ func randomHex(n int) string {
 // column, which a few call sites hand it.
 var ErrNullSalt = errors.New(`The "salt" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received null`)
 
-// dummySalt is hashed against when the name is unknown, so a miss takes as
-// long as a wrong password and the response time does not tell which agent
-// names exist.
+// passwordIterations is the PBKDF2 count for passwords and passphrases. It can
+// be raised: a stored hash carries its own count, and a login replaces one
+// made with fewer.
+const passwordIterations = 210000
+
+// HashPassword is the stored form of a password or a passphrase:
+// "<iterations>:<base64>". Base64 because actors.token_hash holds 128
+// characters, which hex alone fills. A hash from before that form is hex with
+// no count, made with pbkdf2Iterations.
+func HashPassword(plaintext, salt string) (string, error) {
+	derived, err := derive(plaintext, salt, passwordIterations)
+	if err != nil {
+		return "", err
+	}
+	return strconv.Itoa(passwordIterations) + ":" + base64.RawStdEncoding.EncodeToString(derived), nil
+}
+
+// splitPasswordHash reads a stored hash. One that cannot be decoded comes back
+// empty and matches nothing. Hex is read as Node's Buffer.from(hex) read it,
+// up to the first pair that is not hex.
+func splitPasswordHash(stored string) (iterations int, hash []byte) {
+	count, encoded, found := strings.Cut(stored, ":")
+	if n, err := strconv.Atoi(count); found && err == nil && n > 0 {
+		hash, err := base64.RawStdEncoding.DecodeString(encoded)
+		if err != nil {
+			return n, nil
+		}
+		return n, hash
+	}
+	return pbkdf2Iterations, nodeHexPrefix(stored)
+}
+
+// VerifyPassword checks a password or a passphrase against its stored hash.
+// Every answer takes as long as one HashPassword, also for a hash made with
+// fewer iterations, so the time does not tell old hashes, new ones and
+// unknown names (SpendPasswordTime) apart.
+func VerifyPassword(plaintext, salt, stored string) bool {
+	iterations, expected := splitPasswordHash(stored)
+	computed, err := derive(plaintext, salt, iterations)
+	if iterations < passwordIterations {
+		derive(plaintext, salt, passwordIterations-iterations)
+	}
+	if err != nil {
+		return false
+	}
+	return len(expected) == len(computed) && subtle.ConstantTimeCompare(computed, expected) == 1
+}
+
 var dummySalt = GenerateSalt()
+
+// SpendPasswordTime takes as long as VerifyPassword. A login calls it when the
+// name is unknown, so the response time does not tell which names exist.
+func SpendPasswordTime(plaintext string) {
+	derive(plaintext, dummySalt, passwordIterations)
+}
+
+const (
+	upgradePasswordSQL   = "UPDATE actors SET password_hash = $1, password_salt = $2 WHERE id = $3 AND password_hash = $4"
+	upgradePassphraseSQL = "UPDATE actors SET token_hash = $1, token_salt = $2 WHERE id = $3 AND token_hash = $4"
+)
+
+// UpgradePassphrase replaces an agent's stored passphrase hash when it was
+// made with an older setting. The caller has just verified the passphrase
+// against stored, and the login goes on whatever this returns.
+func UpgradePassphrase(ctx context.Context, conn db.DB, actorID int, passphrase, stored string) error {
+	return upgradeHash(ctx, conn, upgradePassphraseSQL, actorID, passphrase, stored)
+}
+
+// upgradeHash writes only over the hash that was verified, so it cannot undo a
+// password change, and the slower of two logins at once changes nothing.
+func upgradeHash(ctx context.Context, conn db.DB, sql string, actorID int, plaintext, stored string) error {
+	if iterations, _ := splitPasswordHash(stored); iterations >= passwordIterations {
+		return nil
+	}
+	salt := GenerateSalt()
+	hash, err := HashPassword(plaintext, salt)
+	if err != nil {
+		return err
+	}
+	_, err = conn.Exec(ctx, sql, hash, salt, actorID, stored)
+	return err
+}
 
 // PasswordAccount is the account a password login matched.
 type PasswordAccount struct {
 	ID   int
 	Name string
+	// OAuthSalt is the account's oauth_salt when the password was checked, ""
+	// for NULL. A password change replaces it, so whoever opens something on
+	// the strength of this login first checks that it is still the same.
+	OAuthSalt string
+	// UpgradeErr is why an old hash could not be replaced, for the log. The
+	// login is good all the same, and the next one tries again.
+	UpgradeErr error
 }
 
 // VerifyPasswordLogin checks an agent name and password (Node's
@@ -54,12 +142,13 @@ func VerifyPasswordLogin(ctx context.Context, conn db.DB, username, password str
 		name       string
 		storedHash *string
 		salt       *string
+		oauthSalt  string
 	)
 	err := conn.QueryRow(ctx,
-		"SELECT id, name, password_hash, password_salt FROM actors WHERE name = $1 AND password_hash IS NOT NULL",
-		username).Scan(&id, &name, &storedHash, &salt)
+		"SELECT id, name, password_hash, password_salt, COALESCE(oauth_salt, '') FROM actors WHERE name = $1 AND password_hash IS NOT NULL",
+		username).Scan(&id, &name, &storedHash, &salt, &oauthSalt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		Hash(password, dummySalt)
+		SpendPasswordTime(password)
 		return nil, nil
 	}
 	if err != nil {
@@ -73,26 +162,11 @@ func VerifyPasswordLogin(ctx context.Context, conn db.DB, username, password str
 	if storedHash != nil {
 		hashText = *storedHash
 	}
-	if !VerifyLoose(password, *salt, hashText) {
+	if !VerifyPassword(password, *salt, hashText) {
 		return nil, nil
 	}
-	return &PasswordAccount{ID: id, Name: name}, nil
-}
-
-// VerifyLoose is Node's verify: the stored hash is read with
-// Buffer.from(hex), which stops at the first byte that is not a hex pair
-// instead of failing, so only the decoded prefix is compared.
-func VerifyLoose(plaintext, salt, expectedHex string) bool {
-	computed, err := Hash(plaintext, salt)
-	if err != nil {
-		return false
-	}
-	computedBytes, _ := hex.DecodeString(computed)
-	expected := nodeHexPrefix(expectedHex)
-	if len(expected) != len(computedBytes) {
-		return false
-	}
-	return subtle.ConstantTimeCompare(computedBytes, expected) == 1
+	upgradeErr := upgradeHash(ctx, conn, upgradePasswordSQL, id, password, hashText)
+	return &PasswordAccount{ID: id, Name: name, OAuthSalt: oauthSalt, UpgradeErr: upgradeErr}, nil
 }
 
 // nodeHexPrefix decodes hex the way Buffer.from(s, 'hex') does: pairs from
