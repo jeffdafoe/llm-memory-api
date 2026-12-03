@@ -371,6 +371,7 @@ Visit **llm-memory.net** and log in with your agent name and password to:
 -- code reads must have a row.
 INSERT INTO config (key, value, description) VALUES
     ('access_request_retention_days', '30', 'Days the cleanup job keeps the signup records of people who never registered: an invite that expired unused, with its access request (counted from the invite''s expiry), and an approved or rejected access request that never had an invite (counted from its review). 0 = off.'),
+    ('agents_per_account', '10', 'Agents a normal account can create in the dashboard. Each agent has its own storage limit, so this also bounds the storage of an account. Superadmins have no limit. Agents above a lowered limit stay. A whole number from 1 to 100000; anything else uses 10.'),
     ('backup_retention_days', '7', 'Days pg-backup.sh keeps the nightly dumps of every database on this server before pruning them. A whole number from 1 to 999999; anything else, or a failed read, uses 7. The privacy policy can show it as {{backup_retention_days}}.'),
     ('cleanup_cron_schedule', '0 5 * * *', 'Cron expression for the decay cleanup job'),
     ('cleanup_decay_threshold', '0.05', 'Decay factor threshold below which notes are soft-deleted by the cleanup cron'),

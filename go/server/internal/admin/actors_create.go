@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"strconv"
@@ -25,6 +26,19 @@ const defaultRealm = "llm-memory"
 
 // maxEmailLength is the actors.email column width.
 const maxEmailLength = 255
+
+// The limit on the actors a normal account creates: each has its own
+// namespace, and the storage limit is per namespace. agentLimitKey is its
+// config key.
+const (
+	agentLimitKey     = "agents_per_account"
+	defaultAgentLimit = 10
+	maxAgentLimit     = 100000
+)
+
+// createLockClass is the advisory lock class of actors/create. Class and
+// creator make the key.
+const createLockClass = 1160001
 
 type actorCreated struct {
 	ActorID          int    `json:"actor_id"`
@@ -116,6 +130,17 @@ func (rt *Routes) actorsCreate(w http.ResponseWriter, r *http.Request) error {
 	if emailIsString && jsutil.UTF16Len(jsutil.Trim(email)) > maxEmailLength {
 		return httpapi.BadRequest(w, "email must be 255 characters or less")
 	}
+	super, err := rt.Admin.IsSuperadmin(r.Context(), User(r).ID)
+	if err != nil {
+		return err
+	}
+	// Checked again in the transaction; this check comes before the
+	// moderation's model call.
+	if !super {
+		if ok, err := rt.belowAgentLimit(w, r, rt.DB); !ok {
+			return err
+		}
+	}
 	availability, err := rt.Actors.CheckNameAvailability(r.Context(), rt.DB, actorName)
 	if err != nil {
 		return err
@@ -173,6 +198,16 @@ func (rt *Routes) actorsCreate(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if !super {
+		// Parallel creates would each count the same actors and all pass, so
+		// they run one after the other for one creator.
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1, $2)", createLockClass, User(r).ID); err != nil {
+			return err
+		}
+		if ok, err := rt.belowAgentLimit(w, r, tx); !ok {
+			return err
+		}
+	}
 
 	// The new actor inherits the creator's realms and, unless it is virtual,
 	// the creator's email; an explicit email wins.
@@ -303,6 +338,23 @@ func (rt *Routes) actorsCreate(w http.ResponseWriter, r *http.Request) error {
 		Status: "active", WelcomeMailSent: welcomeMailSent, WelcomeNoteSaved: welcomeNoteSaved,
 		Message: message, Warning: warning,
 	})
+}
+
+// belowAgentLimit answers 403 unless the caller has created fewer actors than
+// its limit. Actors it has above a lowered limit stay.
+func (rt *Routes) belowAgentLimit(w http.ResponseWriter, r *http.Request, q rowQuerier) (bool, error) {
+	var count int
+	// An account that signed up is its own creator.
+	if err := q.QueryRow(r.Context(), "SELECT COUNT(*) FROM actors WHERE created_by = $1 AND id <> $1", User(r).ID).Scan(&count); err != nil {
+		return false, err
+	}
+	limit := rt.Config.WholeNumber(agentLimitKey, maxAgentLimit, defaultAgentLimit)
+	if count >= limit {
+		httpapi.WriteError(w, http.StatusForbidden, "AGENT_LIMIT",
+			fmt.Sprintf("An account can have %d agents. Delete one to create another, or ask an administrator.", limit))
+		return false, nil
+	}
+	return true, nil
 }
 
 // templateByID is the content of the template with that id and kind; found
