@@ -50,16 +50,21 @@ type Routes struct {
 	Mail      *mail.Service
 	Notes     *notes.Service
 	Moderator Moderator
+	// Limits are the daily limits per client address; nil is new ones.
+	Limits *Limits
 	// Now is the clock for invite expiry; nil is time.Now.
 	Now func() time.Time
 }
 
 // Register adds the routes to the top-level mux.
 func (rt *Routes) Register(m *httpapi.RawMux) {
+	if rt.Limits == nil {
+		rt.Limits = NewLimits(nil)
+	}
 	m.Handle(http.MethodGet, "/api/registration-mode", http.HandlerFunc(rt.mode))
 	m.Handle(http.MethodPost, "/api/check-name", http.HandlerFunc(rt.checkName))
-	m.Handle(http.MethodPost, "/api/register", http.HandlerFunc(rt.register))
-	m.Handle(http.MethodPost, "/api/access-request", http.HandlerFunc(rt.accessRequest))
+	m.Handle(http.MethodPost, registerPath, rt.limited(registerPath, rt.register))
+	m.Handle(http.MethodPost, accessRequestPath, rt.limited(accessRequestPath, rt.accessRequest))
 }
 
 func (rt *Routes) now() time.Time {

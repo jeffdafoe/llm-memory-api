@@ -79,6 +79,17 @@ func (s *Store) Set(key, value string) {
 	s.mu.Unlock()
 }
 
+// WholeNumber is the key's value when it is a whole number from 1 to most,
+// else fallback.
+func (s *Store) WholeNumber(key string, most, fallback int) int {
+	value, _ := s.Lookup(key)
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || n < 1 || n > most {
+		return fallback
+	}
+	return n
+}
+
 // ParseNonNegativeFinite reads a config value that must be a non-negative
 // number. It returns fallback when the value is absent (present=false), blank,
 // unparseable, negative or not finite.

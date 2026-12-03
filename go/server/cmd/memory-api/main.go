@@ -97,6 +97,11 @@ func run() error {
 	}
 
 	services := server.NewServices(pool, store, server.LogDir())
+	// Before the listener, so that no request is counted twice. A failed read
+	// only gives addresses a new day.
+	if err := services.Signups.Load(ctx, pool); err != nil {
+		services.Log.Errorf("signup limits: read the last day: %v", err)
+	}
 	// At start and every hour, in the background: the addresses matter only
 	// once an account has many wrong guesses, and a failed read must not stop
 	// the server.

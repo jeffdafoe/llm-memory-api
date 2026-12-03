@@ -66,6 +66,8 @@ type Services struct {
 	MCP         *mcp.Server
 	// Logins limits wrong guesses; the three logins share it.
 	Logins *attempts.LoginGuard
+	// Signups limits signups and access requests per client address.
+	Signups *registration.Limits
 }
 
 // NewServices wires the shared services over one database and config store.
@@ -145,6 +147,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 		Agents:      vaService,
 		Visibility:  vis,
 		Logins:      attempts.NewLoginGuard(nil),
+		Signups:     registration.NewLimits(nil),
 		MCP: &mcp.Server{
 			DB: conn, Config: store, Log: log, Events: bc, Namespaces: namespaces,
 			Shares: &permissions.NoteShares{DB: conn}, Notes: notesService, Memory: mem,
@@ -262,7 +265,7 @@ func Handler(s *Services) http.Handler {
 	oauth.New(s.DB, s.Config, s.Actors, s.APIKeys, s.Log, s.Logins, os.Getenv("BASE_URL")).Register(top)
 	(&registration.Routes{
 		DB: s.DB, Config: s.Config, Actors: s.Actors, Log: s.Log, Mail: s.Mail, Notes: s.Notes,
-		Moderator: virtualagent.Moderator{DB: s.DB, Log: s.Log},
+		Moderator: virtualagent.Moderator{DB: s.DB, Log: s.Log}, Limits: s.Signups,
 	}).Register(top)
 	// GET /privacy, the operator's privacy policy from config (LLM-1021).
 	(&privacy.Routes{Config: s.Config, Log: s.Log}).Register(top)
