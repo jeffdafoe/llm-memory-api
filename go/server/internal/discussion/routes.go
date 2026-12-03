@@ -691,6 +691,17 @@ func (rt *Routes) join(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	actor, err := s.Actors.RequireByName(ctx, agent)
+	if err != nil {
+		return err
+	}
+	current, ok, err := s.participantStatus(ctx, id.Param(), actor.ID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return writeError(w, http.StatusForbidden, notParticipant.code, notParticipant.message)
+	}
 	if status == "waiting" {
 		if err := s.EvaluateReadiness(ctx, id); err != nil {
 			return err
@@ -702,31 +713,14 @@ func (rt *Routes) join(w http.ResponseWriter, r *http.Request) error {
 	if status != "waiting" && status != "active" {
 		return httpapi.BadRequest(w, "Discussion is "+status+" and not accepting joins")
 	}
-
-	actor, err := s.Actors.RequireByName(ctx, agent)
-	if err != nil {
-		return err
-	}
-	current, ok, err := s.participantStatus(ctx, id.Param(), actor.ID)
-	if err != nil {
-		return err
-	}
-	switch {
-	case ok && current == "joined":
+	if current == "joined" {
 		return httpapi.WriteJSON(w, http.StatusOK, joinResult{DiscussionID: id, Agent: agent, Status: "joined", DiscussionStatus: status, Message: "Already joined"})
-	case ok:
-		// timed_out, invited and left participants may join again.
-		if _, err := s.DB.Exec(ctx,
-			"UPDATE discussion_participants SET status = $1, joined_at = NOW() WHERE discussion_id = $2 AND actor_id = $3",
-			"joined", id.Param(), actor.ID); err != nil {
-			return err
-		}
-	default:
-		if _, err := s.DB.Exec(ctx,
-			"INSERT INTO discussion_participants (discussion_id, actor_id, status, role, joined_at) VALUES ($1, $2, $3, $4, NOW())",
-			id.Param(), actor.ID, "joined", "required"); err != nil {
-			return err
-		}
+	}
+	// timed_out, deferred and left participants may join again.
+	if _, err := s.DB.Exec(ctx,
+		"UPDATE discussion_participants SET status = $1, joined_at = NOW() WHERE discussion_id = $2 AND actor_id = $3",
+		"joined", id.Param(), actor.ID); err != nil {
+		return err
 	}
 	s.log("join", logger.Fields{field("discussion_id", id), field("agent", agent)})
 	// Written before readiness, as in Service.Join.

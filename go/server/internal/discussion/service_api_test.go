@@ -160,18 +160,18 @@ func TestList(t *testing.T) {
 func TestStatusAndVoteStatusRefusals(t *testing.T) {
 	ctx := context.Background()
 	s, mock := newService(t)
-	if _, err := s.Status(ctx, RawID(nil)); err == nil || err.Error() != "Required field: discussion_id" {
+	if _, err := s.Status(ctx, RawID(nil), "a"); err == nil || err.Error() != "Required field: discussion_id" {
 		t.Errorf("status without id: %v", err)
 	}
 	mock.ExpectQuery(q("SELECT status FROM discussions WHERE id = $1")).WithArgs(num("9")).WillReturnRows(pgxmock.NewRows([]string{"status"}))
-	if _, err := s.Status(ctx, IntID(9)); err == nil || err.Error() != "Discussion not found" || status(err) != 404 {
+	if _, err := s.Status(ctx, IntID(9), "a"); err == nil || err.Error() != "Discussion not found" || status(err) != 404 {
 		t.Errorf("status unknown: %v", err)
 	}
-	if _, err := s.VoteStatus(ctx, RawID(nil)); err == nil || err.Error() != "Required field: vote_id" {
+	if _, err := s.VoteStatus(ctx, RawID(nil), "a"); err == nil || err.Error() != "Required field: vote_id" {
 		t.Errorf("vote status without id: %v", err)
 	}
-	mock.ExpectQuery(q("SELECT status FROM discussion_votes WHERE id = $1")).WithArgs(num("9")).WillReturnRows(pgxmock.NewRows([]string{"status"}))
-	if _, err := s.VoteStatus(ctx, IntID(9)); err == nil || err.Error() != "Vote not found" || status(err) != 404 {
+	mock.ExpectQuery(q("SELECT status, discussion_id FROM discussion_votes WHERE id = $1")).WithArgs(num("9")).WillReturnRows(pgxmock.NewRows([]string{"status", "discussion_id"}))
+	if _, err := s.VoteStatus(ctx, IntID(9), "a"); err == nil || err.Error() != "Vote not found" || status(err) != 404 {
 		t.Errorf("vote status unknown: %v", err)
 	}
 	if _, err := s.Pending(ctx, "", RawID(nil)); err == nil || err.Error() != "Required field: agent" {
@@ -198,6 +198,9 @@ func TestJoinAndDeferRefusals(t *testing.T) {
 	statusOf := q("SELECT status FROM discussions WHERE id = $1")
 	mock.ExpectQuery(statusOf).WithArgs(num("4")).WillReturnRows(pgxmock.NewRows([]string{"status"}).AddRow("concluded"))
 	mock.ExpectQuery(statusOf).WithArgs(num("4")).WillReturnRows(pgxmock.NewRows([]string{"status"}).AddRow("concluded"))
+	expectActorByName(mock, "a", 1)
+	mock.ExpectQuery(q("SELECT status FROM discussion_participants WHERE discussion_id = $1 AND actor_id = $2")).WithArgs(num("4"), 1).
+		WillReturnRows(pgxmock.NewRows([]string{"status"}).AddRow("invited"))
 	if _, err := s.Join(ctx, IntID(4), "a"); err == nil || err.Error() != "Discussion is concluded and not accepting joins" {
 		t.Errorf("join concluded: %v", err)
 	}

@@ -279,30 +279,21 @@ func (s *Service) creatorName(ctx context.Context, actorID int) (*string, error)
 	return &actor.Name, nil
 }
 
-// List is discussionList: every discussion, or those the agent takes part
-// in (none for an unknown agent), optionally of one status, newest first.
+// List is discussionList: the discussions the agent takes part in (none for
+// an unknown agent), optionally of one status, newest first.
 func (s *Service) List(ctx context.Context, status ID, agent string) ([]Discussion, error) {
-	query := "SELECT " + discussionColumns + " FROM discussions d"
-	var params []any
-	var conditions []string
-	if agent != "" {
-		actor, ok, err := s.Actors.ResolveByName(ctx, agent)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return []Discussion{}, nil
-		}
-		query += " JOIN discussion_participants dp ON d.id = dp.discussion_id"
-		params = append(params, actor.ID)
-		conditions = append(conditions, "dp.actor_id = $"+strconv.Itoa(len(params)))
+	actor, ok, err := s.Actors.ResolveByName(ctx, agent)
+	if err != nil {
+		return nil, err
 	}
+	if !ok {
+		return []Discussion{}, nil
+	}
+	query := "SELECT " + discussionColumns + " FROM discussions d JOIN discussion_participants dp ON d.id = dp.discussion_id WHERE dp.actor_id = $1"
+	params := []any{actor.ID}
 	if status.Truthy() {
 		params = append(params, status.Param())
-		conditions = append(conditions, "d.status = $"+strconv.Itoa(len(params)))
-	}
-	if len(conditions) > 0 {
-		query += " WHERE " + strings.Join(conditions, " AND ")
+		query += " AND d.status = $2"
 	}
 	query += " ORDER BY d.created_at DESC"
 	rows, err := s.DB.Query(ctx, query, params...)
@@ -327,10 +318,7 @@ func (s *Service) List(ctx context.Context, status ID, agent string) ([]Discussi
 	if len(status.raw) > 0 {
 		fields = append(fields, field("status", status))
 	}
-	if agent != "" {
-		fields = append(fields, field("agent", agent))
-	}
-	s.log("list", append(fields, field("count", len(out))))
+	s.log("list", append(fields, field("agent", agent), field("count", len(out))))
 	return out, nil
 }
 
@@ -341,9 +329,19 @@ type StatusResult struct {
 	Votes        []Vote        `json:"votes"`
 }
 
-// Status is discussionStatus: the discussion (its readiness and open votes
-// evaluated first), its participants and its votes, newest first.
-func (s *Service) Status(ctx context.Context, discussionID ID) (*StatusResult, error) {
+// requireParticipant refuses an agent that is no participant of any kind.
+func (s *Service) requireParticipant(ctx context.Context, discussionID any, agent string) error {
+	ok, err := s.participantOf(ctx, discussionID, agent)
+	if err == nil && !ok {
+		err = apierr.WithCode(http.StatusForbidden, "FORBIDDEN", "Not a participant in this discussion")
+	}
+	return err
+}
+
+// Status is discussionStatus, for a participant: the discussion (its
+// readiness and open votes evaluated first), its participants and its votes,
+// newest first.
+func (s *Service) Status(ctx context.Context, discussionID ID, agent string) (*StatusResult, error) {
 	if !discussionID.Truthy() {
 		return nil, apierr.New(http.StatusBadRequest, "Required field: discussion_id")
 	}
@@ -353,6 +351,9 @@ func (s *Service) Status(ctx context.Context, discussionID ID) (*StatusResult, e
 		return nil, apierr.New(http.StatusNotFound, "Discussion not found")
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := s.requireParticipant(ctx, discussionID.Param(), agent); err != nil {
 		return nil, err
 	}
 	if status == "waiting" {
@@ -491,8 +492,9 @@ type JoinResult struct {
 	Message          string `json:"message,omitempty"`
 }
 
-// Join is discussionJoin: the agent joins a waiting or active discussion
-// (a non-participant is added as required), which may make it active.
+// Join is discussionJoin: an invited agent joins a waiting or active
+// discussion, which may make it active. An agent that deferred, timed out or
+// left was invited too, so it may join again.
 func (s *Service) Join(ctx context.Context, discussionID ID, agent string) (*JoinResult, error) {
 	if !discussionID.Truthy() || agent == "" {
 		return nil, apierr.New(http.StatusBadRequest, "Required fields: discussion_id, agent")
@@ -505,6 +507,17 @@ func (s *Service) Join(ctx context.Context, discussionID ID, agent string) (*Joi
 	if err != nil {
 		return nil, err
 	}
+	actor, err := s.Actors.RequireByName(ctx, agent)
+	if err != nil {
+		return nil, err
+	}
+	current, ok, err := s.participantStatus(ctx, discussionID.Param(), actor.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, notParticipant.err()
+	}
 	if status == "waiting" {
 		if err := s.EvaluateReadiness(ctx, discussionID); err != nil {
 			return nil, err
@@ -516,29 +529,13 @@ func (s *Service) Join(ctx context.Context, discussionID ID, agent string) (*Joi
 	if status != "waiting" && status != "active" {
 		return nil, apierr.New(http.StatusBadRequest, "Discussion is "+status+" and not accepting joins")
 	}
-	actor, err := s.Actors.RequireByName(ctx, agent)
-	if err != nil {
-		return nil, err
-	}
-	current, ok, err := s.participantStatus(ctx, discussionID.Param(), actor.ID)
-	if err != nil {
-		return nil, err
-	}
-	switch {
-	case ok && current == "joined":
+	if current == "joined" {
 		return &JoinResult{DiscussionID: discussionID, Agent: agent, Status: "joined", DiscussionStatus: status, Message: "Already joined"}, nil
-	case ok:
-		if _, err := s.DB.Exec(ctx,
-			"UPDATE discussion_participants SET status = $1, joined_at = NOW() WHERE discussion_id = $2 AND actor_id = $3",
-			"joined", discussionID.Param(), actor.ID); err != nil {
-			return nil, err
-		}
-	default:
-		if _, err := s.DB.Exec(ctx,
-			"INSERT INTO discussion_participants (discussion_id, actor_id, status, role, joined_at) VALUES ($1, $2, $3, $4, NOW())",
-			discussionID.Param(), actor.ID, "joined", "required"); err != nil {
-			return nil, err
-		}
+	}
+	if _, err := s.DB.Exec(ctx,
+		"UPDATE discussion_participants SET status = $1, joined_at = NOW() WHERE discussion_id = $2 AND actor_id = $3",
+		"joined", discussionID.Param(), actor.ID); err != nil {
+		return nil, err
 	}
 	s.log("join", logger.Fields{field("discussion_id", discussionID), field("agent", agent)})
 	// Written before the readiness check below, so the event takes lower chat
@@ -808,18 +805,22 @@ type VoteStatusResult struct {
 	Ballots []Ballot `json:"ballots"`
 }
 
-// VoteStatus is voteStatus: the vote (evaluated first when open) with its
-// ballots, oldest first.
-func (s *Service) VoteStatus(ctx context.Context, voteID ID) (*VoteStatusResult, error) {
+// VoteStatus is voteStatus, for a participant of the vote's discussion: the
+// vote (evaluated first when open) with its ballots, oldest first.
+func (s *Service) VoteStatus(ctx context.Context, voteID ID, agent string) (*VoteStatusResult, error) {
 	if !voteID.Truthy() {
 		return nil, apierr.New(http.StatusBadRequest, "Required field: vote_id")
 	}
 	var status string
-	err := s.DB.QueryRow(ctx, "SELECT status FROM discussion_votes WHERE id = $1", voteID.Param()).Scan(&status)
+	var discussionID int
+	err := s.DB.QueryRow(ctx, "SELECT status, discussion_id FROM discussion_votes WHERE id = $1", voteID.Param()).Scan(&status, &discussionID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, apierr.New(http.StatusNotFound, "Vote not found")
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := s.requireParticipant(ctx, discussionID, agent); err != nil {
 		return nil, err
 	}
 	if status == "open" {

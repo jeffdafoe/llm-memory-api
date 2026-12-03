@@ -357,8 +357,8 @@ func TestSendEveryone(t *testing.T) {
 // participant), up to the commit.
 func expectDiscussionPost(mock pgxmock.PgxPoolIface) {
 	expectActor(mock, "agent-a", 11)
-	mock.ExpectQuery("FROM discussion_participants dp").WithArgs(jsutil.Num(7), "joined", 11).
-		WillReturnRows(pgxmock.NewRows([]string{"agent"}).AddRow("agent-b"))
+	mock.ExpectQuery("FROM discussion_participants dp").WithArgs(jsutil.Num(7), "joined").
+		WillReturnRows(pgxmock.NewRows([]string{"agent"}).AddRow("agent-a").AddRow("agent-b"))
 	expectActors(mock, []string{"agent-b"}, []int{12})
 	mock.ExpectBegin()
 	expectText(mock, 100, str("in the room"), 11, jsutil.Num(7), nil, (*string)(nil), (*string)(nil), (*string)(nil), false, (*string)(nil))
