@@ -1,6 +1,6 @@
 // Package system is Node's services/system-handler.js and the notifySystem
-// part of services/system-notify.js: chat messages addressed to the "system"
-// agent carry a JSON payload whose "type" picks a handler.
+// part of services/system-notify.js: the messages the server writes to the
+// "system" agent carry a JSON payload whose "type" picks a handler.
 package system
 
 import (
@@ -54,11 +54,12 @@ func (h *Handler) log(action string, fields logger.Fields) {
 	h.Log.Log("system-handler", action, fields)
 }
 
-// HandleMessage parses a message sent to system and runs its handler.
-// message nil is a message with no text (Node passed undefined). Callers run
-// it in the background, as Node did not await it; every failure is only
-// logged.
-func (h *Handler) HandleMessage(ctx context.Context, messageID int, fromAgent string, message *string, channel *string) {
+// handleMessage parses a message NotifySystem wrote and runs its handler.
+// It is for the server's own messages only: an account's message to system
+// is stored like any other. message nil is a message with no text (Node
+// passed undefined). NotifySystem runs it in the background, as Node did not
+// await it; every failure is only logged.
+func (h *Handler) handleMessage(ctx context.Context, messageID int, fromAgent string, message *string, channel *string) {
 	var payload any
 	err := errNoText
 	if message != nil {
@@ -152,7 +153,7 @@ func (n *Notifier) NotifySystem(ctx context.Context, payload any) (*Notified, er
 		return nil, err
 	}
 	db.BackgroundUnbounded(func(ctx context.Context) {
-		n.Handler.HandleMessage(ctx, sent.ID, "system", &message, nil)
+		n.Handler.handleMessage(ctx, sent.ID, "system", &message, nil)
 	})
 	return sent, nil
 }

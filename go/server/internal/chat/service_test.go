@@ -73,7 +73,7 @@ func newService(t *testing.T) (*Service, pgxmock.PgxPoolIface, *fakeAgents, *fak
 	ev := &fakeEvents{}
 	handler := &system.Handler{Log: log}
 	return &Service{
-		DB: mock, Actors: cache, Log: log, Events: ev, Agents: agents, System: handler,
+		DB: mock, Actors: cache, Log: log, Events: ev, Agents: agents,
 		Notifier: &system.Notifier{DB: mock, Actors: cache, Handler: handler},
 	}, mock, agents, ev
 }

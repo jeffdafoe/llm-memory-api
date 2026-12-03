@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -267,5 +268,70 @@ func TestDiscussionAgentAnswerNeedsAccessDB(t *testing.T) {
 			t.Fatal("the vote still waits for the agent that left")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The system handler runs for the server's own messages only. Another
+// account's message to system is stored and starts nothing, whoever sends it.
+func TestSystemHandlerIsForTheServerDB(t *testing.T) {
+	fx := newDiscussionFixture(t)
+	fx.exec(`INSERT INTO agent_configuration (actor_id) VALUES (4)`)
+	ran := make(chan string, 10)
+	fx.s.System.Register("probe", func(ctx context.Context, payload json.RawMessage, meta system.Meta) error {
+		ran <- string(payload)
+		return nil
+	})
+	const message = `"message":"{\"type\":\"probe\",\"by\":\"account\"}"`
+	fx.want("norma-token", "/chat/send", `{"to_agents":["system"],`+message+`}`, 200)
+	fx.want("bob-token", "/chat/send", `{"to_agents":["*"],`+message+`}`, 200)
+	fx.want("bob-token", "/chat/send", `{"discussion_id":1,"to_agents":["system"],`+message+`}`, 200)
+	fx.want("root-token", "/chat/send", `{"from_agent":"system","to_agents":["norma","system"],`+message+`}`, 200)
+	fx.wantTool("norma", "chat_send", `{"to":"system",`+message+`}`, "Message sent to system")
+	if n := fx.count("SELECT count(*) FROM chat_message_texts WHERE message LIKE '%account%'"); n != 5 {
+		t.Errorf("%d messages stored, want 5", n)
+	}
+
+	if _, err := fx.s.Chat.Notifier.NotifySystem(t.Context(), map[string]string{"type": "probe"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case got := <-ran:
+			if i > 0 || got != `{"type":"probe"}` {
+				t.Errorf("the handler ran for %s", got)
+			}
+		case <-time.After(300 * time.Millisecond):
+			if i == 0 {
+				t.Fatal("the handler did not run for the server's message")
+			}
+		}
+	}
+}
+
+// An agent's ballot needs a vote of that discussion and an agent that has
+// joined it.
+func TestAgentMayVoteDB(t *testing.T) {
+	fx := newAgentFixture(t)
+	fx.exec(`INSERT INTO discussions (id, topic, status, created_by_actor_id) VALUES (50, 't', 'active', 3)`)
+	fx.exec(`INSERT INTO discussion_votes (id, discussion_id, question, status, proposed_by_actor_id) VALUES (50, 50, 'q', 'open', 3), (51, 50, 'q', 'closed', 3)`)
+	fx.setParticipant(50, 5, "joined")
+	for _, c := range []struct {
+		discussion, vote, actor int
+		status                  string
+		want                    bool
+	}{
+		{50, 50, 5, "joined", true},
+		{50, 51, 5, "joined", false},
+		{50, 3, 5, "joined", false},
+		{1, 3, 5, "joined", false},
+		{50, 50, 6, "joined", false},
+		{50, 50, 5, "left", false},
+		{50, 50, 5, "invited", false},
+	} {
+		fx.setParticipant(50, 5, c.status)
+		got, err := fx.s.Discussions.AgentMayVote(t.Context(), discussion.IntID(c.discussion), discussion.IntID(c.vote), c.actor)
+		if err != nil || got != c.want {
+			t.Errorf("%+v: %v %v", c, got, err)
+		}
 	}
 }

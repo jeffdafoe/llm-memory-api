@@ -22,10 +22,11 @@ import (
 )
 
 // Discussions is the discussion service a virtual participant calls
-// (discussion.Service): whether it may still answer, a ballot's evaluation,
-// and leaving.
+// (discussion.Service): whether it may still answer or vote, a ballot's
+// evaluation, and leaving.
 type Discussions interface {
 	AgentStanding(ctx context.Context, discussionID discussion.ID, actorID int) (joined, allowed bool, err error)
+	AgentMayVote(ctx context.Context, discussionID, voteID discussion.ID, actorID int) (bool, error)
 	EvaluateVote(ctx context.Context, voteID discussion.ID) error
 	Leave(ctx context.Context, discussionID discussion.ID, agent string) (*discussion.LeaveResult, error)
 }
@@ -229,30 +230,40 @@ func parseVoteResponse(response string) *voteChoice {
 }
 
 // castVote is castVote: the agent's ballot, once, then the vote's
-// evaluation (it may close the vote and conclude the discussion).
-func (s *Service) castVote(ctx context.Context, voteID discussion.ID, agentName string, v *voteChoice) error {
+// evaluation (it may close the vote and conclude the discussion). It is
+// refused, with ok false, for a vote of another discussion, for a closed vote
+// and for an agent that is not in this discussion.
+func (s *Service) castVote(ctx context.Context, discussionID, voteID discussion.ID, agentName string, v *voteChoice) (ok bool, err error) {
 	actor, err := s.Actors.RequireByName(ctx, agentName)
 	if err != nil {
-		return err
+		return false, err
+	}
+	ok, err = s.Discussions.AgentMayVote(ctx, discussionID, voteID, actor.ID)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		s.logVA("vote-refused", logger.Fields{{Key: "voteId", Value: voteID}, {Key: "discussionId", Value: discussionID}, {Key: "agent", Value: agentName}})
+		return false, nil
 	}
 	var one int
 	err = s.DB.QueryRow(ctx, "SELECT 1 FROM discussion_ballots WHERE vote_id = $1 AND actor_id = $2", voteID.Param(), actor.ID).Scan(&one)
 	if err == nil {
 		s.logVA("already-voted", logger.Fields{{Key: "voteId", Value: voteID}, {Key: "agent", Value: agentName}})
-		return nil
+		return true, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return err
+		return false, err
 	}
 	if _, err := s.DB.Exec(ctx, "INSERT INTO discussion_ballots (vote_id, actor_id, choice, reason) VALUES ($1, $2, $3, $4)",
 		voteID.Param(), actor.ID, bindJS(v.choice), bindJS(v.reason)); err != nil {
-		return err
+		return false, err
 	}
 	if err := s.Discussions.EvaluateVote(ctx, voteID); err != nil {
-		return err
+		return false, err
 	}
 	s.logVA("vote-cast", logger.Fields{{Key: "voteId", Value: voteID}, {Key: "agent", Value: agentName}, {Key: "choice", Value: jsNumber(v.choice)}})
-	return nil
+	return true, nil
 }
 
 // discussionSend posts as the agent to the discussion.
@@ -770,10 +781,11 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 			return false, err
 		}
 		if v := parseVoteResponse(text); v != nil {
-			if err := s.castVote(ctx, p.voteID, agent.Name, v); err != nil {
+			cast, err := s.castVote(ctx, p.discussionID, p.voteID, agent.Name, v)
+			if err != nil {
 				return false, err
 			}
-			if v.reason != nil {
+			if cast && v.reason != nil {
 				reasonText, err := messageParam(v.reason)
 				if err != nil {
 					return false, err

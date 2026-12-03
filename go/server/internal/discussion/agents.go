@@ -82,3 +82,16 @@ func (s *Service) AgentStanding(ctx context.Context, discussionID ID, actorID in
 	allowed, err = s.creatorMayUse(ctx, discussionID.Param(), actorID)
 	return true, allowed, err
 }
+
+// AgentMayVote is whether the vote is an open one of the discussion and the
+// agent has joined it.
+func (s *Service) AgentMayVote(ctx context.Context, discussionID, voteID ID, actorID int) (bool, error) {
+	var ok bool
+	err := s.DB.QueryRow(ctx,
+		`SELECT EXISTS(
+            SELECT 1 FROM discussion_votes v
+            JOIN discussion_participants dp ON dp.discussion_id = v.discussion_id
+            WHERE v.id = $1 AND v.discussion_id = $2 AND v.status = 'open' AND dp.actor_id = $3 AND dp.status = 'joined')`,
+		voteID.Param(), discussionID.Param(), actorID).Scan(&ok)
+	return ok, err
+}

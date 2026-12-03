@@ -123,6 +123,48 @@ func TestDiscussionSlotFreedOnEveryExit(t *testing.T) {
 	}
 }
 
+// noVotes refuses every ballot, as for a vote of another discussion.
+type noVotes struct{ Discussions }
+
+func (noVotes) AgentMayVote(ctx context.Context, discussionID, voteID discussion.ID, actorID int) (bool, error) {
+	return false, nil
+}
+
+// A refused ballot writes nothing: no ballot, no evaluation and no reason
+// posted. The same reply with the vote allowed writes all three.
+func TestRefusedBallotWritesNothing(t *testing.T) {
+	var sc *discussionScenario
+	for _, c := range loadDiscussionGoldens(t).Scenarios {
+		if c.Name == "vote valid" {
+			sc = &c
+			break
+		}
+	}
+	if sc == nil {
+		t.Fatal("scenario missing")
+	}
+	for _, refuse := range []bool{false, true} {
+		s, r := newDiscussionService(t, sc)
+		if refuse {
+			s.Discussions = noVotes{s.Discussions}
+		}
+		if err := s.HandleVirtualAgent(context.Background(), json.RawMessage(sc.Payloads[0]), system.Meta{}); err != nil {
+			t.Fatal(err)
+		}
+		r.mu.Lock()
+		written := map[string]bool{}
+		for _, q := range r.queries {
+			written[q.Kind] = true
+		}
+		r.mu.Unlock()
+		for _, kind := range []string{"ballot-insert", "evaluate-vote", "chat-send"} {
+			if written[kind] == refuse {
+				t.Errorf("refuse %v: %s written %v", refuse, kind, written[kind])
+			}
+		}
+	}
+}
+
 // leavesDuringCall has one agent leave while its reply is generated.
 type leavesDuringCall struct {
 	Discussions
