@@ -96,6 +96,7 @@ func TestCreateAutoJoinsVirtualAgents(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows([]string{"id", "created_at"}).AddRow(201, fixedNow))
 	mock.ExpectQuery(q("SELECT actor_id FROM agent_configuration WHERE actor_id = ANY($1) AND virtual = TRUE")).WithArgs([]int{1, 5, 3}).
 		WillReturnRows(pgxmock.NewRows([]string{"actor_id"}).AddRow(5))
+	mock.ExpectQuery("virtual_agent_access").WithArgs(1, 5).WillReturnRows(pgxmock.NewRows([]string{"has_access"}).AddRow(true))
 	insertParticipant := q("INSERT INTO discussion_participants (discussion_id, actor_id, status, role, joined_at) VALUES ($1, $2, $3, $4, $5)")
 	mock.ExpectExec(insertParticipant).WithArgs(201, 1, "joined", "required", pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	mock.ExpectExec(insertParticipant).WithArgs(201, 5, "joined", "required", pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("INSERT", 1))
@@ -160,18 +161,18 @@ func TestList(t *testing.T) {
 func TestStatusAndVoteStatusRefusals(t *testing.T) {
 	ctx := context.Background()
 	s, mock := newService(t)
-	if _, err := s.Status(ctx, RawID(nil)); err == nil || err.Error() != "Required field: discussion_id" {
+	if _, err := s.Status(ctx, RawID(nil), "a"); err == nil || err.Error() != "Required field: discussion_id" {
 		t.Errorf("status without id: %v", err)
 	}
 	mock.ExpectQuery(q("SELECT status FROM discussions WHERE id = $1")).WithArgs(num("9")).WillReturnRows(pgxmock.NewRows([]string{"status"}))
-	if _, err := s.Status(ctx, IntID(9)); err == nil || err.Error() != "Discussion not found" || status(err) != 404 {
+	if _, err := s.Status(ctx, IntID(9), "a"); err == nil || err.Error() != "Discussion not found" || status(err) != 404 {
 		t.Errorf("status unknown: %v", err)
 	}
-	if _, err := s.VoteStatus(ctx, RawID(nil)); err == nil || err.Error() != "Required field: vote_id" {
+	if _, err := s.VoteStatus(ctx, RawID(nil), "a"); err == nil || err.Error() != "Required field: vote_id" {
 		t.Errorf("vote status without id: %v", err)
 	}
-	mock.ExpectQuery(q("SELECT status FROM discussion_votes WHERE id = $1")).WithArgs(num("9")).WillReturnRows(pgxmock.NewRows([]string{"status"}))
-	if _, err := s.VoteStatus(ctx, IntID(9)); err == nil || err.Error() != "Vote not found" || status(err) != 404 {
+	mock.ExpectQuery(q("SELECT status, discussion_id FROM discussion_votes WHERE id = $1")).WithArgs(num("9")).WillReturnRows(pgxmock.NewRows([]string{"status", "discussion_id"}))
+	if _, err := s.VoteStatus(ctx, IntID(9), "a"); err == nil || err.Error() != "Vote not found" || status(err) != 404 {
 		t.Errorf("vote status unknown: %v", err)
 	}
 	if _, err := s.Pending(ctx, "", RawID(nil)); err == nil || err.Error() != "Required field: agent" {
@@ -198,6 +199,9 @@ func TestJoinAndDeferRefusals(t *testing.T) {
 	statusOf := q("SELECT status FROM discussions WHERE id = $1")
 	mock.ExpectQuery(statusOf).WithArgs(num("4")).WillReturnRows(pgxmock.NewRows([]string{"status"}).AddRow("concluded"))
 	mock.ExpectQuery(statusOf).WithArgs(num("4")).WillReturnRows(pgxmock.NewRows([]string{"status"}).AddRow("concluded"))
+	expectActorByName(mock, "a", 1)
+	mock.ExpectQuery(q("SELECT status FROM discussion_participants WHERE discussion_id = $1 AND actor_id = $2")).WithArgs(num("4"), 1).
+		WillReturnRows(pgxmock.NewRows([]string{"status"}).AddRow("invited"))
 	if _, err := s.Join(ctx, IntID(4), "a"); err == nil || err.Error() != "Discussion is concluded and not accepting joins" {
 		t.Errorf("join concluded: %v", err)
 	}

@@ -25,12 +25,12 @@ func TestHandleMessage(t *testing.T) {
 		return errors.New("handler failed")
 	})
 	for _, m := range []*string{nil, str("not json"), str("null"), str("5"), str(`{}`), str(`{"type":""}`), str(`{"type":"other"}`), str(`{"type":["virtual-agent"]}`)} {
-		h.HandleMessage(context.Background(), 9, "agent-a", m, nil)
+		h.handleMessage(context.Background(), 9, "agent-a", m, nil)
 	}
 	if len(got) != 0 {
 		t.Fatalf("dispatched %v", got)
 	}
-	h.HandleMessage(context.Background(), 9, "agent-a", str(`{"type":"virtual-agent","discussionId":7}`), nil)
+	h.handleMessage(context.Background(), 9, "agent-a", str(`{"type":"virtual-agent","discussionId":7}`), nil)
 	if len(got) != 1 || got[0] != `{"type":"virtual-agent","discussionId":7}` {
 		t.Errorf("got %v", got)
 	}
