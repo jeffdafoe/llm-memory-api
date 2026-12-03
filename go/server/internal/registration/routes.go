@@ -152,13 +152,11 @@ func (rt *Routes) checkName(w http.ResponseWriter, r *http.Request) {
 }
 
 // realmFromHost maps the request host to a realm through the realm_host_map
-// config (a JSON object); anything else is the llm-memory realm.
+// config (a JSON object); anything else is the llm-memory realm. Only the
+// Host header counts: the proxy sets it to the host name it serves, while a
+// client can send any other header itself.
 func (rt *Routes) realmFromHost(r *http.Request) string {
-	host := strings.Join(r.Header.Values("X-Forwarded-Host"), ", ")
-	if host == "" {
-		host = r.Host
-	}
-	host, _, _ = strings.Cut(host, ":")
+	host, _, _ := strings.Cut(r.Host, ":")
 	raw, err := rt.Config.Get("realm_host_map")
 	if err != nil {
 		return "llm-memory"

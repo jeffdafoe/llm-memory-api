@@ -262,13 +262,15 @@ func TestAgentsExpertiseSave(t *testing.T) {
 	}
 }
 
+// A superadmin, which may set every field.
 func TestAgentsUpdate(t *testing.T) {
 	rt, mock, _ := newRoutes(t, nil)
 	first := true
 	// The actor cache answers the name after the first lookup.
 	existing := func() {
 		if first {
-			ownAgent(mock, true)
+			ownAgent(mock, false)
+			grants(mock, 2, "*", "*")
 		}
 		first = false
 		mock.ExpectQuery(regexp.QuoteMeta("SELECT actor_id, virtual FROM agent_configuration WHERE actor_id = $1")).WithArgs(2).
@@ -305,6 +307,37 @@ func TestAgentsUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(t, "update", rec, 200, `{"agent":"admin","updated":true}`)
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Realms and the storage limit are not an agent owner's to set: an account
+// that owns the agent (here itself) is refused, whatever the value, and
+// nothing of the request is written. Its other fields still save.
+func TestAgentsUpdateOwnerCannotSetRealmsOrQuota(t *testing.T) {
+	rt, mock, _ := newRoutes(t, nil)
+	ownAgent(mock, true)
+	for _, field := range []string{
+		`"realms":["llm-memory","other"]`, `"realms":[]`,
+		`"storage_quota":0`, `"storage_quota":999999999999`, `"storage_quota":null`, `"storage_quota":""`,
+	} {
+		rec := httptest.NewRecorder()
+		if err := rt.agentsUpdate(rec, request(`{"agent":"admin","personality":"p",`+field+`}`)); err != nil {
+			t.Fatalf("%s: %v", field, err)
+		}
+		check(t, field, rec, 403, errorBody("FORBIDDEN", "Only an administrator can change realms or the storage limit"))
+	}
+
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT actor_id, virtual FROM agent_configuration WHERE actor_id = $1")).WithArgs(2).
+		WillReturnRows(pgxmock.NewRows([]string{"actor_id", "virtual"}).AddRow(2, false))
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE agent_configuration SET personality = $1, dream_mode = $2 WHERE actor_id = $3")).
+		WithArgs("p", "none", 2).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+	rec := httptest.NewRecorder()
+	if err := rt.agentsUpdate(rec, request(`{"agent":"admin","personality":"p","dream_mode":"none"}`)); err != nil {
+		t.Fatal(err)
+	}
+	check(t, "other fields", rec, 200, `{"agent":"admin","updated":true}`)
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
 	}

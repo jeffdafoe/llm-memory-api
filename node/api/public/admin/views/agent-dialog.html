@@ -110,14 +110,14 @@
                             :options="[{ value: 'none', label: 'None' }, { value: 'companion', label: 'Companion' }, { value: 'technical', label: 'Technical' }, { value: 'sim', label: 'Sim' }]"
                             placeholder="None" />
                     </label>
-                    <label>Storage Quota (MB)
+                    <label v-if="isSuperadmin()">Storage Quota (MB)
                         <input type="number" v-model="agentProfileStorageQuota" placeholder="blank = default" min="1">
                     </label>
                 </div>
                 <label class="checkbox-label">
                     <input type="checkbox" v-model="agentProfileLearningEnabled"> Learning enabled
                 </label>
-                <div>
+                <div v-if="isSuperadmin()">
                     <label style="margin-bottom: 4px; display: block;">Realms</label>
                     <div class="realm-toggle-group">
                         <button v-for="r in hostedRealms" :key="r" type="button" class="realm-chip"
