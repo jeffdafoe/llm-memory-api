@@ -44,7 +44,7 @@ func TestHealth(t *testing.T) {
 func TestUnknownRouteIsExpress404AndLogged(t *testing.T) {
 	h, mock := newHandler(t)
 	mock.ExpectExec("INSERT INTO request_log").
-		WithArgs("POST", "/nope?a=1", 404, pgxmock.AnyArg(), (*int)(nil), "192.0.2.1", (*int)(nil), pgxmock.AnyArg()).
+		WithArgs("POST", "/nope", 404, pgxmock.AnyArg(), (*int)(nil), "192.0.2.1", (*int)(nil), pgxmock.AnyArg()).
 		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 	rec := httptest.NewRecorder()

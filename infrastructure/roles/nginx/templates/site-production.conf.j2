@@ -1,17 +1,33 @@
 # {{ project_name }} — managed by Ansible
 # Multi-domain reverse proxy for the memory API
 
+# nginx's "combined" log format without query strings, which can hold a login
+# token or an invite code. A referer can be one of our own URLs.
+map $request_uri $memory_log_path {
+    default                          "-";
+    "~^(?<memory_path_only>[^?]*)"   $memory_path_only;
+}
+map $http_referer $memory_log_referer {
+    default                             "-";
+    "~^(?<memory_referer_only>[^?]+)"   $memory_referer_only;
+}
+log_format memory_no_query '$remote_addr - $remote_user [$time_local] '
+                           '"$request_method $memory_log_path $server_protocol" '
+                           '$status $body_bytes_sent "$memory_log_referer" "$http_user_agent"';
+
 # Default catch-all — drop unmatched requests
 # Prevents fallback to other server blocks (e.g., downtowndevelopmentplan.com)
 server {
     listen 80 default_server;
     server_name _;
+    access_log /var/log/nginx/access.log memory_no_query;
     return 444;
 }
 
 server {
     listen 443 ssl default_server;
     server_name _;
+    access_log /var/log/nginx/access.log memory_no_query;
 
     ssl_certificate /etc/letsencrypt/live/{{ server_name_list[0] }}/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/{{ server_name_list[0] }}/privkey.pem;
@@ -46,6 +62,7 @@ add_header Strict-Transport-Security "max-age=86400; includeSubDomains" always;
 server {
     listen 80;
     server_name {{ domain }} www.{{ domain }};
+    access_log /var/log/nginx/access.log memory_no_query;
     return 301 https://{{ domain }}$request_uri;
 }
 
@@ -59,6 +76,7 @@ server {
     include /etc/letsencrypt/options-ssl-nginx.conf;
     ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
 
+    access_log /var/log/nginx/access.log memory_no_query;
     return 301 https://{{ domain }}$request_uri;
 }
 
@@ -252,6 +270,35 @@ server {
         add_header Cache-Control "no-store" always;
     }
 
+    # /mcp with a login token in the URL. The error log has no format setting
+    # and writes the full URL, so these requests get a location where level
+    # emerg turns it off.
+    # The rest matches "location /" below. LLM-1156 removes this.
+    if ($args ~* token) {
+        rewrite ^/mcp$ /mcp-url-login last;
+    }
+    location = /mcp-url-login {
+        internal;
+        error_log /var/log/nginx/{{ project_name }}_{{ domain }}_error.log emerg;
+
+        limit_req zone=api_limit burst=60 nodelay;
+        limit_req_status 429;
+
+        proxy_pass http://127.0.0.1:{{ memory_api_port }}/mcp;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 86400s;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+
+        proxy_intercept_errors on;
+    }
+
     # All other requests — rate limited to prevent DB exhaustion via auth checks
     location / {
         limit_req zone=api_limit burst=60 nodelay;
@@ -273,7 +320,7 @@ server {
         proxy_intercept_errors on;
     }
 
-    access_log /var/log/nginx/{{ project_name }}_{{ domain }}_access.log;
+    access_log /var/log/nginx/{{ project_name }}_{{ domain }}_access.log memory_no_query;
     error_log /var/log/nginx/{{ project_name }}_{{ domain }}_error.log;
 }
 
