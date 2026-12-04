@@ -2,6 +2,7 @@ package admin
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
@@ -19,6 +20,8 @@ type configRow struct {
 	Key         string  `json:"key"`
 	Value       *string `json:"value"`
 	Description *string `json:"description"`
+	// Secret tells the dashboard that Value is not the real value.
+	Secret bool `json:"secret,omitempty"`
 }
 
 // configList is POST /admin/config/list: every config row by key, secrets
@@ -38,6 +41,7 @@ func (rt *Routes) configList(w http.ResponseWriter, r *http.Request) error {
 		if secretConfigKeys[row.Key] {
 			redacted := redactedValue
 			row.Value = &redacted
+			row.Secret = true
 		}
 		list = append(list, row)
 	}
@@ -65,6 +69,11 @@ func (rt *Routes) configUpdate(w http.ResponseWriter, r *http.Request) error {
 	value, err := f.OptionalString("value")
 	if err != nil {
 		return err
+	}
+	// A dot anywhere means that the value was made from the one configList sends,
+	// not typed as new.
+	if secretConfigKeys[key] && (strings.TrimSpace(value) == "" || strings.ContainsAny(value, redactedValue)) {
+		return httpapi.BadRequest(w, "Enter a new value for this secret")
 	}
 	// Whoever knows the signing secret can make login tokens for other accounts,
 	// so config:write is not enough to choose it.
