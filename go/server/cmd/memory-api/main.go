@@ -29,6 +29,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/cron"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/dream"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/server"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/watchdog"
@@ -38,6 +39,14 @@ const (
 	shutdownGrace   = 10 * time.Second
 	backgroundDrain = 5 * time.Second
 	poolCloseWait   = 5 * time.Second
+)
+
+const (
+	// bodyTimeout is for the whole body of one request. nginx sends a body on
+	// only when it has all of it, so it arrives in well under a second.
+	bodyTimeout = 60 * time.Second
+	// maxHeaderBytes is twice what nginx accepts by default (4 x 8 KB).
+	maxHeaderBytes = 64 * 1024
 )
 
 // version is set at build time with -ldflags "-X main.version=...": the tag
@@ -74,6 +83,26 @@ func envOr(key, fallback string) string {
 		return fallback
 	}
 	return value
+}
+
+// newHTTPServer sets the limits on what one connection can hold.
+//
+// It has no WriteTimeout and no ReadTimeout on purpose. Both count from the
+// start of the request, so a WriteTimeout would cut the /mcp streams and the
+// answers that wait for a model. A ReadTimeout cancels the request's context
+// when it passes, even after the whole body has been read. BodyTimeout bounds
+// the reading of the body alone.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           httpapi.BodyTimeout(bodyTimeout, handler),
+		ReadHeaderTimeout: 30 * time.Second,
+		// Longer than the 90 s after which Go clients, the salem engine's
+		// among them, close an idle connection: a server that closes first
+		// can lose a request the client is just sending.
+		IdleTimeout:    120 * time.Second,
+		MaxHeaderBytes: maxHeaderBytes,
+	}
 }
 
 func run() error {
@@ -153,11 +182,7 @@ func run() error {
 	// client address.
 	host := envOr("MEMORY_API_HOST", "127.0.0.1")
 	port := envOr("PORT", "3100")
-	srv := &http.Server{
-		Addr:              net.JoinHostPort(host, port),
-		Handler:           server.Handler(services),
-		ReadHeaderTimeout: 30 * time.Second,
-	}
+	srv := newHTTPServer(net.JoinHostPort(host, port), server.Handler(services))
 	// Shutdown does not track hijacked connections, so the admin WebSocket
 	// clients are dropped when it starts.
 	srv.RegisterOnShutdown(services.Hub.Close)

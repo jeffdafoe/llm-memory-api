@@ -163,3 +163,14 @@ func TestRegistryCopies(t *testing.T) {
 		t.Error("GetModelPricing shares the registry")
 	}
 }
+
+func TestAnswerSize(t *testing.T) {
+	for size, ok := range map[int]bool{maxAnswerBytes: true, maxAnswerBytes + 1: false} {
+		fake := &fakeUpstream{queue: []fakeReply{{status: 200, body: strings.Repeat(" ", size)}}}
+		p := &Providers{Client: &http.Client{Transport: fake}}
+		_, err := p.send(context.Background(), http.MethodGet, "http://provider.test/", nil, nil)
+		if (err == nil) != ok {
+			t.Errorf("an answer of %d bytes: %v", size, err)
+		}
+	}
+}

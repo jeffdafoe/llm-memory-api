@@ -13,6 +13,12 @@ RestartSec=5
 # the default NotifyAccess=main is enough.
 WatchdogSec=60
 NotifyAccess=main
+# The service shares a small server with PostgreSQL and the Salem engine. Above
+# GOMEMLIMIT the Go runtime frees memory more often. At MemoryMax (plus the
+# swap) the kernel kills the service alone, and Restart starts it again.
+Environment=GOMEMLIMIT=400MiB
+MemoryMax=512M
+MemorySwapMax=256M
 
 [Install]
 WantedBy=multi-user.target

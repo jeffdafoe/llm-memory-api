@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"reflect"
@@ -493,6 +494,80 @@ func TestCreateProviderTimeout(t *testing.T) {
 	if _, err := call(ctx, TextPrompt("s"), "q", nil); err == nil || strings.Contains(err.Error(), "timed out") {
 		t.Errorf("cancelled call: %v", err)
 	}
+}
+
+// transport is an http.RoundTripper from a function.
+type transport func(*http.Request) (*http.Response, error)
+
+func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// At most maxCalls model calls run at the same time. A call that waits for its
+// turn starts when another ends, and loses none of its own time.
+func TestModelCallLimit(t *testing.T) {
+	started := make(chan struct{}, maxCalls+1)
+	finish := make(chan struct{})
+	p := &Providers{
+		Config: mapConfig{"virtual_agent_request_timeout": "30"},
+		Client: &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+			started <- struct{}{}
+			select {
+			case <-finish:
+				return nil, errors.New("no answer")
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		})},
+	}
+	call, err := p.CreateProvider("perplexity", "sonar", "k", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var running sync.WaitGroup
+	for range maxCalls + 1 {
+		running.Go(func() { call(context.Background(), TextPrompt("s"), "q", nil) })
+	}
+	for range maxCalls {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("too few calls started")
+		}
+	}
+	select {
+	case <-started:
+		t.Errorf("more than %d calls at the same time", maxCalls)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// A caller that gives up stops waiting.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := call(ctx, TextPrompt("s"), "q", nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("a cancelled wait: %v", err)
+	}
+
+	select {
+	case finish <- struct{}{}:
+	case <-time.After(5 * time.Second):
+		t.Error("no call was running")
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Error("the waiting call did not start")
+	}
+	close(finish)
+	running.Wait()
+}
+
+func TestCatalogFetchHasATimeout(t *testing.T) {
+	p := &Providers{Client: &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		if _, ok := r.Context().Deadline(); !ok {
+			t.Error("the fetch has no deadline")
+		}
+		return nil, errors.New("no answer")
+	})}}
+	p.FetchCatalog(context.Background())
 }
 
 // ── openai.test.js ─────────────────────────────────────────────────────────

@@ -68,6 +68,9 @@ func (c *Catalog) Len() int {
 	return len(c.entries)
 }
 
+// catalogTimeout bounds one fetch of the catalog.
+const catalogTimeout = 30 * time.Second
+
 // FetchCatalog returns the cached catalog, fetching it when it is missing
 // or older than four hours. A failed fetch is logged and returns the stale
 // catalog, or an empty one, without caching anything.
@@ -98,6 +101,8 @@ func (p *Providers) FetchCatalog(ctx context.Context) *Catalog {
 	if err != nil {
 		return fail(err)
 	}
+	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
+	defer cancel()
 	resp, err := p.send(ctx, http.MethodGet, url, []header{{"Accept", "application/json"}}, nil)
 	if err != nil {
 		return fail(err)

@@ -546,3 +546,24 @@ func TestAbortResponse(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 }
+
+// The dashboard sends no messages; a large one ends the connection.
+func TestClientMessageSize(t *testing.T) {
+	h, srv, _ := newTestHub(t, time.Hour)
+	conn := dial(t, srv, "bearer", "good")
+	readText(t, conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := conn.Write(ctx, websocket.MessageText, make([]byte, maxPayload)); err != nil {
+		t.Fatal(err)
+	}
+	h.Broadcast("e1", nil)
+	if msg := readText(t, conn); !strings.Contains(msg, "e1") {
+		t.Errorf("after a message of the largest size: %s", msg)
+	}
+	// The write itself may fail, when the server closes before it ends.
+	_ = conn.Write(ctx, websocket.MessageText, make([]byte, maxPayload+1))
+	if _, _, err := read(conn); websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
+		t.Errorf("after a larger message: %v, want close status 1009", err)
+	}
+}

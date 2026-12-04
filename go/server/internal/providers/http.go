@@ -20,6 +20,10 @@ type header struct {
 	value string
 }
 
+// maxAnswerBytes bounds one provider answer. The largest normal one is
+// OpenRouter's model list, a few MB.
+const maxAnswerBytes = 32 * 1024 * 1024
+
 // response is a provider's answer.
 type response struct {
 	status int
@@ -191,7 +195,7 @@ func (p *Providers) send(ctx context.Context, method, url string, headers []head
 		return nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := apibase.ReadAnswer(resp.Body, maxAnswerBytes)
 	if err != nil {
 		return nil, err
 	}
