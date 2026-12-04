@@ -130,6 +130,86 @@ func TestAdminPasswordSetEndsSessionsDB(t *testing.T) {
 	}
 }
 
+// No session sets or removes the password of its own account without the
+// current one, however the body writes the account's ID. That includes a
+// superadmin's.
+func TestOwnPasswordNeedsCurrentDB(t *testing.T) {
+	fx := newPasswordFixture(t)
+	app := fx.appToken()
+	fx.exec("INSERT INTO admin_permissions (actor_id, resource, action) VALUES (2, 'agents', 'write')")
+	fx.s.Admin.ClearCache(2)
+	fx.exec("UPDATE actors SET password_hash = 'roots', password_salt = 'roots' WHERE id = 1")
+	for _, c := range []struct{ token, id string }{
+		{"norma-token", `2`}, {"norma-token", `"2"`}, {"norma-token", `" 0x2 "`}, {"norma-token", `2.0`}, {"norma-token", `3,"actor_id":2`},
+		{"root-token", `1`}, {"root-token", `"1"`},
+	} {
+		for _, password := range []string{`,"password":"a brand new password"`, `,"password":null`, ``} {
+			fx.want(c.token, "/admin/actors/password", `{"actor_id":`+c.id+password+`}`, 400, "with your current password")
+		}
+	}
+	fx.sessions("norma-token", 200, "norma-second", 200, "root-token", 200)
+	if code := fx.mcpStatus(app); code != 200 {
+		t.Errorf("app: %d", code)
+	}
+	fx.want("", "/admin/login", `{"username":"norma","password":"`+oldPassword+`"}`, 200)
+	var hash *string
+	if err := fx.pool.QueryRow(context.Background(), "SELECT password_hash FROM actors WHERE id = 1").Scan(&hash); err != nil || hash == nil || *hash != "roots" {
+		t.Errorf("root's password changed: %v", err)
+	}
+
+	// An account without a password cannot give itself a first one either.
+	fx.exec("UPDATE actors SET password_hash = NULL, password_salt = NULL WHERE id = 2")
+	fx.want("norma-token", "/admin/actors/password", `{"actor_id":2,"password":"a brand new password"}`, 400, "with your current password")
+	fx.want("norma-token", "/admin/change-password", `{"current_password":"anything","new_password":"a brand new password"}`, 400, "INVALID_CREDENTIALS")
+}
+
+// The creator of an agent sets and removes its password without the old one.
+// Both end the agent's web sessions and disconnect its apps, and none of the
+// creator's. Another account's password stays out of reach.
+func TestCreatedAgentPasswordDB(t *testing.T) {
+	fx := newPasswordFixture(t)
+	fx.exec("UPDATE actors SET created_by = 3 WHERE id = 2")
+	fx.exec("INSERT INTO admin_permissions (actor_id, resource, action) VALUES (3, 'agents', 'write')")
+	fx.addSession(3, auth.SessionKindWeb, "bob-web")
+
+	app := fx.appToken()
+	fx.want("bob-web", "/admin/actors/password", `{"actor_id":2,"password":"set by its creator"}`, 200, `"is_user":true`)
+	fx.sessions("norma-token", 403, "norma-second", 403, "norma-agent", 200, "bob-web", 200)
+	if code := fx.mcpStatus(app); code != 401 {
+		t.Errorf("app after the new password: %d", code)
+	}
+	fx.want("", "/admin/login", `{"username":"norma","password":"set by its creator"}`, 200)
+
+	app = fx.appToken()
+	fx.addSession(2, auth.SessionKindWeb, "norma-third")
+	fx.sessions("norma-third", 200)
+	fx.want("bob-web", "/admin/actors/password", `{"actor_id":2,"password":null}`, 200, `"is_user":false`)
+	fx.sessions("norma-third", 403, "norma-agent", 200, "bob-web", 200)
+	if code := fx.mcpStatus(app); code != 401 {
+		t.Errorf("app after the removal: %d", code)
+	}
+	fx.want("", "/admin/login", `{"username":"norma","password":"set by its creator"}`, 401)
+
+	// A removed password can be set again.
+	fx.want("bob-web", "/admin/actors/password", `{"actor_id":2,"password":"set by its creator"}`, 200)
+	fx.want("", "/admin/login", `{"username":"norma","password":"set by its creator"}`, 200)
+
+	fx.want("bob-web", "/admin/actors/password", `{"actor_id":1,"password":"not his to choose"}`, 403)
+	fx.want("bob-web", "/admin/actors/password", `{"actor_id":1,"password":null}`, 403)
+}
+
+// An admin who removes an account's password logs it out too. A body without a
+// password removes it, as null does.
+func TestAdminPasswordRemoveEndsSessionsDB(t *testing.T) {
+	fx := newPasswordFixture(t)
+	app := fx.appToken()
+	fx.want("root-token", "/admin/actors/password", `{"actor_id":2}`, 200, `"is_user":false`)
+	fx.sessions("norma-token", 403, "norma-second", 403, "norma-agent", 200, "root-token", 200)
+	if code := fx.mcpStatus(app); code != 401 {
+		t.Errorf("app after: %d", code)
+	}
+}
+
 // A login whose password was right when it was checked opens no session when
 // the password changes before the session is stored.
 func TestLoginDuringPasswordChangeDB(t *testing.T) {

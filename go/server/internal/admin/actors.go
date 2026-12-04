@@ -530,8 +530,8 @@ func (rt *Routes) actorsVisibilitySave(w http.ResponseWriter, r *http.Request) e
 }
 
 // actorsPassword is POST /admin/actors/password: sets or clears (password
-// null or absent) an actor's dashboard password, for oneself or an agent
-// one created.
+// null or absent) the dashboard password of an account the caller created, or
+// of any other account for a superadmin. Never the caller's own.
 func (rt *Routes) actorsPassword(w http.ResponseWriter, r *http.Request) error {
 	f, ok := httpapi.BodyFields(r)
 	if !ok {
@@ -540,6 +540,12 @@ func (rt *Routes) actorsPassword(w http.ResponseWriter, r *http.Request) error {
 	actorID, ok := parseActorID(w, f)
 	if !ok {
 		return nil
+	}
+	userID := User(r).ID
+	// This route asks for no current password, so a session alone must not be
+	// enough to change the account it belongs to. change-password asks for it.
+	if actorID == userID {
+		return httpapi.BadRequest(w, "Change your own password in your profile, with your current password")
 	}
 	actor, found, err := rt.Actors.ResolveByID(r.Context(), actorID)
 	if err != nil {
@@ -552,12 +558,10 @@ func (rt *Routes) actorsPassword(w http.ResponseWriter, r *http.Request) error {
 	if ok, err := rt.RequireOwnershipID(w, r, actorID); !ok {
 		return err
 	}
-	userID := User(r).ID
 
 	raw := f.Raw("password")
 	if raw == nil || string(raw) == "null" {
-		ctx := r.Context()
-		if _, err := rt.DB.Exec(ctx, "UPDATE actors SET password_hash = NULL, password_salt = NULL WHERE id = $1", actorID); err != nil {
+		if err := rt.savePassword(r, actorID, nil, nil, nil); err != nil {
 			return err
 		}
 		rt.LogAdmin("actor_password_clear", logger.Fields{{Key: "actor_id", Value: actorID}, {Key: "actor_name", Value: actor.Name}, {Key: "user_id", Value: userID}})
@@ -587,7 +591,7 @@ func (rt *Routes) actorsPassword(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := rt.savePassword(r, actorID, hash, salt, nil); err != nil {
+	if err := rt.savePassword(r, actorID, &hash, &salt, nil); err != nil {
 		return err
 	}
 	rt.LogAdmin("actor_password_set", logger.Fields{{Key: "actor_id", Value: actorID}, {Key: "actor_name", Value: actor.Name}, {Key: "user_id", Value: userID}})

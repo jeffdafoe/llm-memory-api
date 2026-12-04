@@ -328,7 +328,9 @@
                             {{ selectedActorConfig.is_user ? 'Password set' : 'No access' }}
                         </span>
                     </div>
-                    <div style="display: flex; gap: 8px; align-items: center;">
+                    <!-- The server refuses your own account here: that needs your current password. -->
+                    <p v-if="selectedActorConfig.id === user.id" class="ts" style="margin: 0;">To change your own password, click your name at the bottom of the sidebar.</p>
+                    <div v-else style="display: flex; gap: 8px; align-items: center;">
                         <input type="password" v-model="actorPasswordInput" :placeholder="selectedActorConfig.is_user ? 'New password' : 'Set password'" style="flex: 1; max-width: 20em;">
                         <button class="btn btn-primary btn-compact" @click="setActorPassword" :disabled="actorPasswordSaving || !actorPasswordInput">
                             {{ actorPasswordSaving ? 'Saving...' : (selectedActorConfig.is_user ? 'Change' : 'Set') }}
@@ -337,7 +339,7 @@
                             Remove
                         </button>
                     </div>
-                    <p class="ts" style="margin: 8px 0 0;">A new password logs this account out everywhere else. Apps that it connected by logging in, such as claude.ai, must connect again.</p>
+                    <p v-if="selectedActorConfig.id !== user.id" class="ts" style="margin: 8px 0 0;">Changing or removing the password logs this account out everywhere. Apps that it connected by logging in, such as claude.ai, must connect again.</p>
                 </div>
             </template>
 

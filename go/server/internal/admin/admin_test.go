@@ -539,11 +539,11 @@ func TestChangePasswordLimit(t *testing.T) {
 // The dashboard's "set password" for an account refuses a common one too.
 func TestActorsPasswordCommon(t *testing.T) {
 	rt, mock, _ := newRoutes(t, map[string]string{"minimum_password_length": "10"})
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name FROM actors WHERE id = $1")).WithArgs(2).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(2, "admin"))
-	grants(mock, 2, "agents", "write")
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name FROM actors WHERE id = $1")).WithArgs(5).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(5, "helper"))
+	grants(mock, 2, "*", "*")
 	rec := httptest.NewRecorder()
-	if err := rt.actorsPassword(rec, request(`{"actor_id":2,"password":"Password123"}`)); err != nil {
+	if err := rt.actorsPassword(rec, request(`{"actor_id":5,"password":"Password123"}`)); err != nil {
 		t.Fatal(err)
 	}
 	check(t, "common", rec, 400, errorBody("BAD_REQUEST", "This password is on a list of common passwords. Choose a different one."))
