@@ -296,7 +296,7 @@ func TestRequestLogRow(t *testing.T) {
 	testutil.WaitMet(t, mock)
 }
 
-// A request_log row never holds the query string: /mcp accepts its token there.
+// A request_log row never holds the query string: a client can put a secret there.
 func TestRequestLogLeavesOutQuery(t *testing.T) {
 	cases := []struct{ target, body, want string }{
 		{"/mcp?token=secret", `{"method":"tools/call","params":{"name":"save_note"}}`, "/mcp → save_note"},

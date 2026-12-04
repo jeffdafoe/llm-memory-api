@@ -20,7 +20,7 @@ import (
 
 // MCPAuth guards /mcp. It accepts an HMAC bearer token ("agent:hmac_hex",
 // issued by /oauth/token, never expires) or an API key, from the
-// Authorization header or a ?token= query parameter.
+// Authorization header only: URLs end up in logs.
 type MCPAuth struct {
 	DB      db.DB
 	Config  *config.Store
@@ -184,15 +184,8 @@ func (m *MCPAuth) heartbeat(actorID int, agent string, since *string) {
 // last-resort 500, as the Node middleware's rejected promise was.
 func (m *MCPAuth) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var token string
-		header := r.Header.Get("Authorization")
-		if strings.HasPrefix(header, "Bearer ") {
-			token = header[len("Bearer "):]
-		} else if q, ok := httpapi.Query(r).String("token"); ok && q != "" {
-			// req.query.token as Express parsed it: a repeated name is an
-			// array, which is not a token.
-			token = q
-		} else {
+		token, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !found {
 			m.challenge(w, r)
 			httpapi.WriteJSON(w, http.StatusUnauthorized, oauthError{"unauthorized", "Missing or invalid Authorization header"})
 			return

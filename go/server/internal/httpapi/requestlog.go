@@ -55,8 +55,8 @@ type RequestLog struct {
 
 func (rl *RequestLog) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// The path only. A query string can hold a login token (/mcp accepts
-		// one), and a log row must never hold one.
+		// The path only. A query string can hold a login token or an invite
+		// code, and a log row must never hold one.
 		path := RawPath(r)
 		for _, prefix := range requestLogExcluded {
 			if strings.HasPrefix(path, prefix) {

@@ -270,35 +270,6 @@ server {
         add_header Cache-Control "no-store" always;
     }
 
-    # /mcp with a login token in the URL. The error log has no format setting
-    # and writes the full URL, so these requests get a location where level
-    # emerg turns it off.
-    # The rest matches "location /" below. LLM-1156 removes this.
-    if ($args ~* token) {
-        rewrite ^/mcp$ /mcp-url-login last;
-    }
-    location = /mcp-url-login {
-        internal;
-        error_log /var/log/nginx/{{ project_name }}_{{ domain }}_error.log emerg;
-
-        limit_req zone=api_limit burst=60 nodelay;
-        limit_req_status 429;
-
-        proxy_pass http://127.0.0.1:{{ memory_api_port }}/mcp;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        proxy_buffering off;
-        proxy_cache off;
-        proxy_read_timeout 86400s;
-        proxy_http_version 1.1;
-        proxy_set_header Connection "";
-
-        proxy_intercept_errors on;
-    }
-
     # All other requests — rate limited to prevent DB exhaustion via auth checks
     location / {
         limit_req zone=api_limit burst=60 nodelay;
