@@ -642,26 +642,28 @@ func (s *Service) answerDiscussion(ctx context.Context, agent *Agent, d *discuss
 		if s.beforeRerunCheck != nil {
 			s.beforeRerunCheck(key)
 		}
-		if !s.takeRerunOrFree(key) {
-			released = true
-			return nil
-		}
-		fresh, err := s.loadChatHistory(ctx, p.discussionID)
-		if err != nil {
-			return s.discussionFailed(ctx, agent, d, p, err)
-		}
-		hasNew := false
-		for _, m := range fresh {
-			if isHumanMessage(m, virtualNames) && (watermark == nil || m.ID > *watermark) {
-				hasNew = true
-				break
+		// A message that comes after this history read marks a rerun again, so
+		// the check repeats until none is marked, which frees the slot.
+		for hasNew := false; !hasNew; {
+			if !s.takeRerunOrFree(key) {
+				released = true
+				return nil
 			}
+			fresh, err := s.loadChatHistory(ctx, p.discussionID)
+			if err != nil {
+				return s.discussionFailed(ctx, agent, d, p, err)
+			}
+			for _, m := range fresh {
+				if isHumanMessage(m, virtualNames) && (watermark == nil || m.ID > *watermark) {
+					hasNew = true
+					break
+				}
+			}
+			if !hasNew {
+				s.logVA("rerun-skip-no-new-message", logger.Fields{{Key: "discussionId", Value: p.discussionID}, {Key: "agent", Value: agent.Name}})
+			}
+			history = fresh
 		}
-		if !hasNew {
-			s.logVA("rerun-skip-no-new-message", logger.Fields{{Key: "discussionId", Value: p.discussionID}, {Key: "agent", Value: agent.Name}})
-			return nil
-		}
-		history = fresh
 		trigger = "message"
 		triggerType = "message"
 		s.logVA("rerun", logger.Fields{{Key: "discussionId", Value: p.discussionID}, {Key: "agent", Value: agent.Name}})

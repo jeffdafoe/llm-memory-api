@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/discussion"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/system"
 )
 
@@ -87,6 +88,67 @@ func TestDiscussionTriggerAtGenerationEndIsNotLost(t *testing.T) {
 				t.Fatalf("delay %v: %d slots left taken", delay, left)
 			}
 		}
+	}
+}
+
+// logHook calls on for each log action, after the recorder has it.
+type logHook struct {
+	*recorder
+	on func(action string)
+}
+
+func (l logHook) Log(subsystem, action string, details logger.Fields) {
+	l.recorder.Log(subsystem, action, details)
+	l.on(action)
+}
+
+// A message that comes after a rerun check's history read, and before the
+// slot is free, is answered: its trigger only marks a rerun on the slot.
+func TestDiscussionMessageDuringRerunCheckIsAnswered(t *testing.T) {
+	var sc *discussionScenario
+	for _, c := range loadDiscussionGoldens(t).Scenarios {
+		if c.Name == "message addressed" {
+			sc = &c
+			break
+		}
+	}
+	if sc == nil {
+		t.Fatal("scenario missing")
+	}
+	s, r := newDiscussionService(t, sc)
+	trigger := func() {
+		if err := s.HandleVirtualAgent(context.Background(), json.RawMessage(sc.Payloads[0]), system.Meta{}); err != nil {
+			t.Error(err)
+		}
+	}
+	// A trigger with no new message has the generation's end check for one.
+	var mark, late sync.Once
+	s.beforeRerunCheck = func(string) { mark.Do(trigger) }
+	// The check logs the skip between its history read and the release.
+	s.Log = logHook{r, func(action string) {
+		if action != "rerun-skip-no-new-message" {
+			return
+		}
+		late.Do(func() {
+			r.mu.Lock()
+			r.sc.Rows["discussion-history"] = json.RawMessage(`[
+				{"id": 92, "from_agent": "wendy", "message": "Prudence, shall we walk?", "sent_at": "2026-11-06T18:33:12.000Z"},
+				{"id": 94, "from_agent": "wendy", "message": "Prudence, bring a lantern.", "sent_at": "2026-11-06T18:33:14.000Z"}]`)
+			r.mu.Unlock()
+			trigger()
+		})
+	}}
+	trigger()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.calls) != 2 || !strings.Contains(jsonOf(r.calls[len(r.calls)-1]), "bring a lantern") {
+		t.Errorf("%d generations, want 2, the last one with the late message", len(r.calls))
+	}
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	if len(s.inFlight) != 0 {
+		t.Errorf("%d slots left taken", len(s.inFlight))
 	}
 }
 
