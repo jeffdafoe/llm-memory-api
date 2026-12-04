@@ -243,6 +243,22 @@ func member(elem any, name string) (any, error) {
 	return nil, nil
 }
 
+// addsAccess reports whether after has a grant that before does not. A named
+// grant next to "/" counts too: it stays when "/" is taken away.
+func addsAccess(before, after []namespacePermission) bool {
+	had := map[string]namespacePermission{}
+	for _, p := range before {
+		had[p.Namespace] = p
+	}
+	for _, p := range after {
+		old := had[p.Namespace]
+		if p.CanRead && !old.CanRead || p.CanWrite && !old.CanWrite || p.CanDelete && !old.CanDelete {
+			return true
+		}
+	}
+	return false
+}
+
 // actorsPermissionsSave is POST /admin/actors/permissions/save: a full
 // replace of one actor's namespace grants. Superadmin only: granting
 // cross-actor namespace access (the '/' wildcard included) is an admin
@@ -323,6 +339,15 @@ func (rt *Routes) actorsPermissionsSave(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	ctx := r.Context()
+	// A save that adds access needs the password. What it adds is known only
+	// below, in the transaction.
+	proven := false
+	if f.Truthy("current_password") {
+		if ok, err := rt.requirePassword(w, r, f); !ok {
+			return err
+		}
+		proven = true
+	}
 	owners, err := memory.ReadNamespaceOwners(ctx, rt.DB, names...)
 	if err != nil {
 		return err
@@ -340,8 +365,16 @@ func (rt *Routes) actorsPermissionsSave(w http.ResponseWriter, r *http.Request) 
 	if err := memory.CheckNamespaceOwners(ctx, tx, owners); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, "DELETE FROM namespace_permissions WHERE actor_id = $1", actorID); err != nil {
+	rows, err := tx.Query(ctx, "DELETE FROM namespace_permissions WHERE actor_id = $1 RETURNING namespace, can_read, can_write, can_delete", actorID)
+	if err != nil {
 		return err
+	}
+	before, err := pgx.CollectRows(rows, pgx.RowToStructByPos[namespacePermission])
+	if err != nil {
+		return err
+	}
+	if !proven && addsAccess(before, normalized) {
+		return passwordNeeded(w)
 	}
 	for _, p := range normalized {
 		if _, err := tx.Exec(ctx,
@@ -542,8 +575,8 @@ func (rt *Routes) actorsPassword(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 	userID := User(r).ID
-	// This route asks for no current password, so a session alone must not be
-	// enough to change the account it belongs to. change-password asks for it.
+	// A session alone must not be enough to change the password of the account
+	// it belongs to. change-password asks for the current one.
 	if actorID == userID {
 		return httpapi.BadRequest(w, "Change your own password in your profile, with your current password")
 	}
@@ -556,6 +589,9 @@ func (rt *Routes) actorsPassword(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 	if ok, err := rt.RequireOwnershipID(w, r, actorID); !ok {
+		return err
+	}
+	if ok, err := rt.requirePasswordFor(w, r, f, actorID); !ok {
 		return err
 	}
 

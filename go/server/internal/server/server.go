@@ -213,12 +213,13 @@ func Handler(s *Services) http.Handler {
 	adminMux := admin.NewMux()
 	adminCommon := &admin.Common{
 		DB: s.DB, Log: s.Log, Router: s.Router, Admin: s.Admin, Actors: s.Actors, Visibility: s.Visibility,
+		Logins: s.Logins,
 	}
 	(&admin.Routes{
 		Common: adminCommon, Config: s.Config, Sessions: s.Sessions, SessionAuth: s.SessionAuth,
 		Providers: s.Providers, Namespaces: s.Namespaces, Agents: s.Agents, Mail: s.Mail, Notes: s.Notes,
 		Moderator: virtualagent.Moderator{Agents: s.Agents, DB: s.DB, Log: s.Log}, NameChecks: s.NameChecks,
-		BaseURL: os.Getenv("BASE_URL"), Logins: s.Logins,
+		BaseURL: os.Getenv("BASE_URL"),
 	}).Register(adminMux)
 	(&admin.ContentRoutes{
 		Common: adminCommon, Config: s.Config, Notes: s.Notes, Memory: s.Memory, Namespaces: s.Namespaces,

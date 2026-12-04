@@ -11,8 +11,8 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/ttlcache"
 )
 
-// sessionCacheTTL bounds how long a validated token skips the database.
-const sessionCacheTTL = 5 * time.Minute
+// SessionCacheTTL bounds how long a validated token skips the database.
+const SessionCacheTTL = 5 * time.Minute
 
 // unauthenticatedV1 are the /v1 paths that need no token.
 var unauthenticatedV1 = map[string]bool{
@@ -158,6 +158,13 @@ func (a *SessionAuth) Middleware(prefix string, next http.Handler) http.Handler 
 
 		header := r.Header.Get("Authorization")
 		if header == "" {
+			if cookie := httpapi.SessionCookie(r); cookie != "" {
+				// Routes read the token from the header too (logout, for one).
+				header = "Bearer " + cookie
+				r.Header.Set("Authorization", header)
+			}
+		}
+		if header == "" {
 			httpapi.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing Authorization header")
 			return
 		}
@@ -202,7 +209,7 @@ func (a *SessionAuth) lookup(ctx context.Context, token string) (cachedSession, 
 		return cachedSession{
 			agent:   apiRow.Name,
 			actorID: apiRow.ActorID,
-			expires: earlier(now.Add(sessionCacheTTL), apiRow.ExpiresAt),
+			expires: earlier(now.Add(SessionCacheTTL), apiRow.ExpiresAt),
 			method:  "session",
 		}, true
 	}
@@ -215,7 +222,7 @@ func (a *SessionAuth) lookup(ctx context.Context, token string) (cachedSession, 
 			isUser:  true,
 			user:    httpapi.User{ID: webRow.ActorID, Username: webRow.Name},
 			actorID: webRow.ActorID,
-			expires: earlier(now.Add(sessionCacheTTL), webRow.ExpiresAt),
+			expires: earlier(now.Add(SessionCacheTTL), webRow.ExpiresAt),
 			method:  "session",
 		}, true
 	}
@@ -229,7 +236,7 @@ func (a *SessionAuth) lookup(ctx context.Context, token string) (cachedSession, 
 		return cachedSession{
 			agent:   key.Agent,
 			actorID: key.ActorID,
-			expires: now.Add(sessionCacheTTL),
+			expires: now.Add(SessionCacheTTL),
 			method:  "api-key",
 		}, true
 	}

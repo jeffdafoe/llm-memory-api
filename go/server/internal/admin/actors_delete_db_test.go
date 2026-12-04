@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/attempts"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
@@ -42,6 +43,7 @@ func dbRoutes(pool *pgxpool.Pool) *Routes {
 		Common: &Common{
 			DB: pool, Log: log, Router: &httpapi.Router{Log: log}, Admin: adm, Actors: cache,
 			Visibility: &visibility.Visibility{DB: pool, Admin: adm},
+			Logins:     attempts.NewLoginGuard(nil),
 		},
 		SessionAuth: &fakeCache{},
 		Namespaces:  &permissions.Namespaces{DB: pool},

@@ -116,8 +116,9 @@ func TestPermissionsSaveWrites(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock_shared($1, hashtext($2))")).
 		WithArgs(memory.MoveFolderLockClass, "shared").WillReturnResult(pgxmock.NewResult("SELECT", 1))
-	mock.ExpectExec(regexp.QuoteMeta("DELETE FROM namespace_permissions WHERE actor_id = $1")).WithArgs(5).
-		WillReturnResult(pgxmock.NewResult("DELETE", 2))
+	mock.ExpectQuery(regexp.QuoteMeta("DELETE FROM namespace_permissions WHERE actor_id = $1 RETURNING")).WithArgs(5).
+		WillReturnRows(pgxmock.NewRows([]string{"namespace", "can_read", "can_write", "can_delete"}).
+			AddRow("shared", true, true, false).AddRow("/", true, true, true))
 	insert := regexp.QuoteMeta("INSERT INTO namespace_permissions (actor_id, namespace, can_read, can_write, can_delete) VALUES ($1, $2, $3, $4, $5)")
 	mock.ExpectExec(insert).WithArgs(5, "shared", true, false, false).WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	mock.ExpectExec(insert).WithArgs(5, "/", false, true, true).WillReturnResult(pgxmock.NewResult("INSERT", 1))

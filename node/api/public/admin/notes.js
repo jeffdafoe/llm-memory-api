@@ -51,7 +51,7 @@ mermaid.initialize({
     }
 });
 
-function useNotes({ api, showToast, showConfirm, onEvent }) {
+function useNotes({ api, apiConfirmed, showToast, showConfirm, onEvent }) {
     const notesNamespaces = ref([]);
     const notesTreesRaw = ref({});
     const expandedNamespaces = ref({});
@@ -1048,7 +1048,7 @@ function useNotes({ api, showToast, showConfirm, onEvent }) {
         }
 
         try {
-            await api('/admin/shares/create', payload);
+            await apiConfirmed('/admin/shares/create', payload);
             showToast('Shared successfully', 'success');
             // Reload shares and tree indicators
             loadSharesForNamespace(d.namespace);

@@ -185,6 +185,13 @@ func (rt *Routes) actorsAdminPermissionsSave(w http.ResponseWriter, r *http.Requ
 		seen[key] = true
 		validated = append(validated, adminPermission{resource, action})
 	}
+	// Also when the account is a superadmin already: one that is losing the
+	// permission right now would get it back.
+	if seen["*:*"] {
+		if ok, err := rt.requirePassword(w, r, f); !ok {
+			return err
+		}
+	}
 
 	// One transaction, where Node ran the delete and each insert on their
 	// own: a crash part way no longer leaves the actor with a partial set.

@@ -9,7 +9,6 @@ const USER_ROLE_LABEL = 'Chipkeeper';
 
 function useCore() {
     const authenticated = ref(false);
-    const sessionToken = ref(null);
     const user = ref(null);
     const permissions = ref({});
     const loginForm = ref({ username: '', password: '' });
@@ -67,21 +66,17 @@ function useCore() {
     // Clear session state and notify listeners (e.g. WebSocket disconnect, stop polling)
     function clearSession() {
         authenticated.value = false;
-        sessionToken.value = null;
         permissions.value = {};
         localStorage.removeItem('admin_session');
         if (onSessionExpired) onSessionExpired();
     }
 
-    // API helper
+    // API helper. The browser adds the login itself: it is in a cookie that
+    // scripts cannot read.
     async function api(endpoint, body = {}) {
-        const headers = { 'Content-Type': 'application/json' };
-        if (sessionToken.value) {
-            headers['Authorization'] = 'Bearer ' + sessionToken.value;
-        }
         const response = await fetch(API_BASE + endpoint, {
             method: 'POST',
-            headers,
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body)
         });
         if (response.status === 401) {
@@ -114,18 +109,17 @@ function useCore() {
             const response = await fetch(API_BASE + '/admin/login', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(loginForm.value)
+                body: JSON.stringify({ ...loginForm.value, cookie: true })
             });
             const data = await response.json();
             if (!response.ok) {
                 throw new Error(data.error?.message || 'Login failed');
             }
-            sessionToken.value = data.session_token;
             user.value = data.user;
             permissions.value = data.permissions || {};
             authenticated.value = true;
+            // Only what the page needs to draw itself after a reload.
             localStorage.setItem('admin_session', JSON.stringify({
-                token: data.session_token,
                 user: data.user,
                 permissions: data.permissions || {},
                 expires: data.expires_at
@@ -143,11 +137,15 @@ function useCore() {
         try {
             await api('/admin/logout');
         } catch (err) {
-            // Ignore — clear local state regardless
+            // Only the server can delete the cookie, so without its answer the
+            // user is still logged in. An expired session is logged out already.
+            if (authenticated.value) {
+                showToast('Could not log out. Try again.', 'error');
+                return;
+            }
         }
         if (onLogout) onLogout();
         authenticated.value = false;
-        sessionToken.value = null;
         user.value = null;
         permissions.value = {};
         localStorage.removeItem('admin_session');
@@ -265,8 +263,8 @@ function useCore() {
         if (saved) {
             try {
                 const session = JSON.parse(saved);
-                if (new Date(session.expires) > new Date() && session.permissions) {
-                    sessionToken.value = session.token;
+                // An entry with a token is from before the cookie.
+                if (!session.token && new Date(session.expires) > new Date() && session.permissions) {
                     user.value = session.user;
                     permissions.value = session.permissions;
                     authenticated.value = true;
@@ -280,6 +278,13 @@ function useCore() {
         }
         return false;
     }
+
+    // The tabs of one browser share the cookie. When another tab logs in as
+    // someone else, this one would act as that user: start it again.
+    window.addEventListener('storage', (event) => {
+        if (event.key !== 'admin_session' || !event.newValue || !authenticated.value) return;
+        if (JSON.parse(event.newValue).user?.id !== user.value.id) location.reload();
+    });
 
     // Formatting
     function formatDate(dateStr) {
@@ -448,7 +453,7 @@ function useCore() {
     }
 
     return {
-        authenticated, sessionToken, user, permissions, canDo, isSuperadmin,
+        authenticated, user, permissions, canDo, isSuperadmin,
         loginForm, loginError, loggingIn,
         showProfile, showChangePassword, closeProfile, changePasswordForm, changePasswordError, changePasswordSaving, changePassword, visibleToOthers, loadVisibility, toggleVisibleToOthers,
         linkAccountForm, linkAccountError, linkAccountSaving, linkAccount,

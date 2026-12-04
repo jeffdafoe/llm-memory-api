@@ -12,6 +12,7 @@ import (
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/auth"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
@@ -59,6 +60,9 @@ type fenceFixture struct {
 	memory  *memory.Service
 }
 
+// fencePassword is the password of the fixture's actors 2 and 7 in a request.
+const fencePassword = `"current_password":"fence"`
+
 // The actors: 2 "admin" (superadmin, write access to every namespace),
 // 5 "victim" (the one deleted), 7 "grantee" (the target of grants and
 // shares), 8 "123" (a name a JSON number in a request matches).
@@ -77,6 +81,12 @@ func newFenceFixture(t *testing.T) *fenceFixture {
 		`INSERT INTO access_requests (id, email, usage_description, status) VALUES (9, 'a@example.com', 'x', 'pending')`,
 		`INSERT INTO documents (namespace, slug, title, content) VALUES ('shared', 'notes/m-victim', 'M', 'moved text'), ('shared', 'notes/m-projects', 'M', 'moved text')`,
 		`INSERT INTO memory_chunks (namespace, source_file, chunk_text) VALUES ('shared', 'notes/m-victim', 'moved text'), ('shared', 'notes/m-projects', 'moved text')`)
+	salt := auth.GenerateSalt()
+	hash, err := auth.HashPassword("fence", salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed(t, pool, `UPDATE actors SET password_hash = '`+hash+`', password_salt = '`+salt+`' WHERE id IN (2, 7)`)
 	cfg := config.NewStore()
 	cfg.Set("note_maximum_size", "512000")
 	mem := &memory.Service{DB: pool, Embedder: embedHook{hook: func([]string) {}}}
@@ -123,7 +133,7 @@ var fenceWriters = []fenceWriter{
 	{
 		name: "namespace permission save",
 		write: func(ctx context.Context, fx *fenceFixture, ns string, _ int) error {
-			r := request(`{"actor_id":7,"permissions":[{"namespace":"` + ns + `","can_read":true}]}`)
+			r := request(`{"actor_id":7,"permissions":[{"namespace":"` + ns + `","can_read":true}],` + fencePassword + `}`)
 			return runHandler(ctx, fx.rt.actorsPermissionsSave, r)
 		},
 		rows: []string{`SELECT count(*) FROM namespace_permissions WHERE namespace = $1`},
@@ -131,7 +141,7 @@ var fenceWriters = []fenceWriter{
 	{
 		name: "note share",
 		write: func(ctx context.Context, fx *fenceFixture, ns string, _ int) error {
-			r := request(`{"owner_namespace":"` + ns + `","slug_pattern":"notes/","grantee_actor_id":7}`)
+			r := request(`{"owner_namespace":"` + ns + `","slug_pattern":"notes/","grantee_actor_id":7,` + fencePassword + `}`)
 			return runHandler(ctx, fx.content.sharesCreate, r)
 		},
 		rows: []string{`SELECT count(*) FROM note_permissions WHERE owner_namespace = $1`},

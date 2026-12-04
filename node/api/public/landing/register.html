@@ -850,15 +850,14 @@ function selectClient(client) {
 
 async function goToDashboard() {
     try {
-        const res = await fetch('/admin/login', {
+        const res = await fetch('/v1/admin/login', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ username: registeredAgent, password: registeredPassword })
+            body: JSON.stringify({ username: registeredAgent, password: registeredPassword, cookie: true })
         });
         const data = await res.json();
         if (res.ok) {
             localStorage.setItem('admin_session', JSON.stringify({
-                token: data.session_token,
                 user: data.user,
                 permissions: data.permissions || {},
                 expires: data.expires_at

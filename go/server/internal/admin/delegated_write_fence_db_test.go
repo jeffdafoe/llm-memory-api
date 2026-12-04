@@ -230,7 +230,7 @@ var delegatedRoutes = []delegatedRoute{
 		rows: []string{`SELECT count(*) FROM note_permissions WHERE owner_namespace = $1`},
 		run: func(ctx context.Context, fx *fenceFixture, ns *permissions.Namespaces) routeAnswer {
 			return adminAnswer(ctx, fx, ns, func(c *ContentRoutes) func(http.ResponseWriter, *http.Request) error { return c.sharesCreate },
-				`{"owner_namespace":"victim","slug_pattern":"notes/","grantee_actor_id":8}`)
+				`{"owner_namespace":"victim","slug_pattern":"notes/","grantee_actor_id":8,`+fencePassword+`}`)
 		},
 	},
 }

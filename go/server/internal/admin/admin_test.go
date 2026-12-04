@@ -53,6 +53,7 @@ func newRoutes(t *testing.T, values map[string]string) (*Routes, pgxmock.PgxPool
 		Common: &Common{
 			DB: mock, Log: log, Router: &httpapi.Router{Log: log}, Admin: adm, Actors: cache,
 			Visibility: &visibility.Visibility{DB: mock, Admin: adm},
+			Logins:     attempts.NewLoginGuard(func() time.Time { return testNow }),
 		},
 		Config:      store,
 		Sessions:    &auth.Sessions{DB: mock},
@@ -60,7 +61,6 @@ func newRoutes(t *testing.T, values map[string]string) (*Routes, pgxmock.PgxPool
 		Providers:   &providers.Providers{Config: store, Log: log},
 		Namespaces:  &permissions.Namespaces{DB: mock},
 		Now:         func() time.Time { return testNow },
-		Logins:      attempts.NewLoginGuard(func() time.Time { return testNow }),
 	}
 	// A fixed clock, so Retry-After does not depend on how long the
 	// hashing in the earlier attempts took.
@@ -542,6 +542,7 @@ func TestActorsPasswordCommon(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name FROM actors WHERE id = $1")).WithArgs(5).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(5, "helper"))
 	grants(mock, 2, "*", "*")
+	grants(mock, 5)
 	rec := httptest.NewRecorder()
 	if err := rt.actorsPassword(rec, request(`{"actor_id":5,"password":"Password123"}`)); err != nil {
 		t.Fatal(err)

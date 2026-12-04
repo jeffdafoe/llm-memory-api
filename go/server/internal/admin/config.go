@@ -66,6 +66,16 @@ func (rt *Routes) configUpdate(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	// Whoever knows the signing secret can make login tokens for other accounts,
+	// so config:write is not enough to choose it.
+	if key == "mcp_oauth_bearer_secret" {
+		if ok, err := rt.requireSuperadmin(w, r, "Changing the signing secret requires superadmin"); !ok {
+			return err
+		}
+		if ok, err := rt.requirePassword(w, r, f); !ok {
+			return err
+		}
+	}
 	// Node's write and its in-memory update ran on after a disconnect.
 	ctx := r.Context()
 	tag, err := rt.DB.Exec(ctx, "UPDATE config SET value = $1 WHERE key = $2", value, key)

@@ -3,7 +3,7 @@ import { ref } from 'vue';
 import { useSortable } from './core.js';
 import { safeInt } from './util.js';
 
-function useAgents({ api, showToast, showConfirm, onEvent, isSuperadmin }) {
+function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuperadmin }) {
     const agents = ref([]);
     const selectedAgent = ref(null);
     const defaultStorageQuota = ref(52428800); // updated from backend on load
@@ -596,7 +596,7 @@ function useAgents({ api, showToast, showConfirm, onEvent, isSuperadmin }) {
         const agent = selectedAgent.value.agent;
         agentPassphraseConfirming.value = false;
         try {
-            const data = await api('/admin/agents/reset-passphrase', { agent });
+            const data = await apiConfirmed('/admin/agents/reset-passphrase', { agent });
             agentNewPassphrase.value = data.passphrase;
             await loadAgents();
             const updated = agents.value.find(a => a.agent === agent);
@@ -605,6 +605,7 @@ function useAgents({ api, showToast, showConfirm, onEvent, isSuperadmin }) {
             }
         } catch (err) {
             console.error('Failed to reset passphrase:', err);
+            showToast('Failed: ' + err.message, 'error');
         }
     }
 

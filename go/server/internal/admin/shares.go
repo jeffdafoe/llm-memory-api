@@ -127,6 +127,14 @@ func (rt *ContentRoutes) sharesCreate(w http.ResponseWriter, r *http.Request) er
 		}
 	}
 
+	// Sharing other people's notes gives an account access that stays, as a
+	// namespace grant does.
+	if _, name := caller(r); owner != name {
+		if ok, err := rt.requirePassword(w, r, f); !ok {
+			return err
+		}
+	}
+
 	// A share is a row keyed by its owner namespace's name, which the admin
 	// actor delete erases with the namespace's actor (GDPR Art. 17). The
 	// owner's actor, read above, is checked again under the namespace's
