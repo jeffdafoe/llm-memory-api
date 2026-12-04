@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	selectActor = `SELECT id, password_hash FROM actors WHERE name = \$1`
+	selectActor = `SELECT id, password_hash FROM actors WHERE name = \$1 FOR UPDATE`
 	insertActor = `INSERT INTO actors \(name, password_hash, password_salt\) VALUES \(\$1, \$2, \$3\)`
-	updateActor = `UPDATE actors SET password_hash = \$1, password_salt = \$2 WHERE id = \$3`
+	updateActor = `UPDATE actors SET password_hash = \$1, password_salt = \$2, oauth_salt = .* WHERE id = \$3`
+	deleteWeb   = `DELETE FROM sessions WHERE actor_id = \$1 AND kind = \$2`
 )
 
 // captured is a pgxmock argument that matches any string and keeps it, so a
@@ -56,8 +57,10 @@ func checkWritten(t *testing.T, password string, hash, salt *captured) {
 func TestCreateUserNew(t *testing.T) {
 	mock := newMock(t)
 	hash, salt := &captured{}, &captured{}
+	mock.ExpectBegin()
 	mock.ExpectQuery(selectActor).WithArgs("admin").WillReturnError(pgx.ErrNoRows)
 	mock.ExpectExec(insertActor).WithArgs("admin", hash, salt).WillReturnResult(pgxmock.NewResult("INSERT", 1))
+	mock.ExpectCommit()
 
 	var stdout, stderr bytes.Buffer
 	if err := createUser(context.Background(), mock, "admin", "s3cret", &stdout, &stderr); err != nil {
@@ -78,15 +81,21 @@ func TestCreateUserNew(t *testing.T) {
 func TestCreateUserUpdatesWebUser(t *testing.T) {
 	mock := newMock(t)
 	hash, salt := &captured{}, &captured{}
+	mock.ExpectBegin()
 	mock.ExpectQuery(selectActor).WithArgs("admin").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "password_hash"}).AddRow(int64(7), new("oldhash")))
 	mock.ExpectExec(updateActor).WithArgs(hash, salt, int64(7)).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+	mock.ExpectExec(deleteWeb).WithArgs(int64(7), auth.SessionKindWeb).WillReturnResult(pgxmock.NewResult("DELETE", 2))
+	mock.ExpectCommit()
 
 	var stdout, stderr bytes.Buffer
 	if err := createUser(context.Background(), mock, "admin", "n3w", &stdout, &stderr); err != nil {
 		t.Fatalf("createUser: %v", err)
 	}
-	if got, want := stdout.String(), "User \"admin\" password updated.\n"; got != want {
+	want := "User \"admin\" password updated.\n" +
+		"The user's web sessions and connected apps are logged out. " +
+		"A web session in use now can keep working for up to 5 minutes. To end it at once, restart the server.\n"
+	if got := stdout.String(); got != want {
 		t.Errorf("stdout %q, want %q", got, want)
 	}
 	checkWritten(t, "n3w", hash, salt)
@@ -97,8 +106,10 @@ func TestCreateUserUpdatesWebUser(t *testing.T) {
 
 func TestCreateUserRefusesAgentOnly(t *testing.T) {
 	mock := newMock(t)
+	mock.ExpectBegin()
 	mock.ExpectQuery(selectActor).WithArgs("home").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "password_hash"}).AddRow(int64(3), (*string)(nil)))
+	mock.ExpectRollback()
 
 	var stdout, stderr bytes.Buffer
 	err := createUser(context.Background(), mock, "home", "x", &stdout, &stderr)
@@ -121,7 +132,9 @@ func TestCreateUserRefusesAgentOnly(t *testing.T) {
 
 func TestCreateUserDatabaseError(t *testing.T) {
 	mock := newMock(t)
+	mock.ExpectBegin()
 	mock.ExpectQuery(selectActor).WithArgs("admin").WillReturnError(errors.New("connection refused"))
+	mock.ExpectRollback()
 
 	var stdout, stderr bytes.Buffer
 	err := createUser(context.Background(), mock, "admin", "x", &stdout, &stderr)

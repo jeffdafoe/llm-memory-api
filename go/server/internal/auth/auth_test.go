@@ -251,7 +251,7 @@ func TestSessionAuthAgentSessionIsCached(t *testing.T) {
 	}
 
 	// Past the cache TTL the token is validated again.
-	now = now.Add(sessionCacheTTL + time.Second)
+	now = now.Add(SessionCacheTTL + time.Second)
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs(SessionKindAPI, vectorSHA).
 		WillReturnRows(sessionRow(now.Add(20*time.Hour), 4, "work"))
 	serveV1(a, "Bearer "+vectorToken, "/v1/mail/check")

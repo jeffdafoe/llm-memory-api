@@ -8,7 +8,6 @@ import (
 	"os"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/auth"
@@ -17,8 +16,7 @@ import (
 // userStore is the part of a pool createUser uses, so the tests can hand it
 // a pgxmock pool.
 type userStore interface {
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Begin(ctx context.Context) (pgx.Tx, error)
 }
 
 // errAgentOnly ends a run that would give an agent-only actor web
@@ -26,9 +24,10 @@ type userStore interface {
 var errAgentOnly = errors.New("agent-only actor")
 
 // createUserCommand is `memory-api create-user <username> <password>`: it
-// creates an admin web user, or sets a new password on one that exists. It
-// replaces scripts/create-user.js, which infrastructure/tasks/create-admin.yml
-// ran; the messages and exit codes are the same. An actor that exists
+// creates an admin web user, or sets a new password on one that exists, which
+// also ends that user's web sessions and connected apps. It replaces
+// scripts/create-user.js, which infrastructure/tasks/create-admin.yml
+// ran; the exit codes are the same. An actor that exists
 // without a password_hash is an agent with no web login, and the command
 // refuses to add one, because that would open the dashboard to it.
 func createUserCommand(args []string) int {
@@ -65,14 +64,26 @@ func createUser(ctx context.Context, store userStore, username, password string,
 		return err
 	}
 
+	tx, err := store.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	// Does nothing after a commit.
+	defer tx.Rollback(ctx)
+
 	var id int64
 	var existingHash *string
-	err = store.QueryRow(ctx, "SELECT id, password_hash FROM actors WHERE name = $1", username).Scan(&id, &existingHash)
+	// FOR UPDATE waits for a login or a password change that is being saved, so
+	// the statements below see its result.
+	err = tx.QueryRow(ctx, "SELECT id, password_hash FROM actors WHERE name = $1 FOR UPDATE", username).Scan(&id, &existingHash)
 	if errors.Is(err, pgx.ErrNoRows) {
-		_, err = store.Exec(ctx,
+		_, err = tx.Exec(ctx,
 			"INSERT INTO actors (name, password_hash, password_salt) VALUES ($1, $2, $3)",
 			username, passwordHash, salt)
 		if err != nil {
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
 			return err
 		}
 		fmt.Fprintf(stdout, "User \"%s\" created.\n", username)
@@ -86,12 +97,25 @@ func createUser(ctx context.Context, store userStore, username, password string,
 		fmt.Fprintln(stderr, "Refusing to add web credentials. To grant dual identity, use the admin UI.")
 		return errAgentOnly
 	}
-	_, err = store.Exec(ctx,
-		"UPDATE actors SET password_hash = $1, password_salt = $2 WHERE id = $3",
+	// The same as savePassword in internal/admin/auth.go: the tokens of the
+	// user's connected apps depend on oauth_salt.
+	_, err = tx.Exec(ctx,
+		`UPDATE actors SET password_hash = $1, password_salt = $2, oauth_salt = replace(gen_random_uuid()::text, '-', '')
+                     WHERE id = $3`,
 		passwordHash, salt, id)
 	if err != nil {
 		return err
 	}
+	_, err = tx.Exec(ctx, "DELETE FROM sessions WHERE actor_id = $1 AND kind = $2", id, auth.SessionKindWeb)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
 	fmt.Fprintf(stdout, "User \"%s\" password updated.\n", username)
+	// This process cannot clear the running server's token cache.
+	fmt.Fprintf(stdout, "The user's web sessions and connected apps are logged out. A web session in use now can keep working for up to %d minutes. To end it at once, restart the server.\n",
+		int(auth.SessionCacheTTL.Minutes()))
 	return nil
 }
