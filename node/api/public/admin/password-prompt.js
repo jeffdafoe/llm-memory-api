@@ -37,7 +37,7 @@ function usePasswordPrompt({ api }) {
 
     // api(), and when the server wants the current password: ask for it and send
     // the same request again with it.
-    async function apiWithPassword(endpoint, body) {
+    async function apiConfirmed(endpoint, body) {
         try {
             return await api(endpoint, body);
         } catch (err) {
@@ -56,7 +56,7 @@ function usePasswordPrompt({ api }) {
         }
     }
 
-    return { passwordPrompt, submitPasswordPrompt, cancelPasswordPrompt, apiWithPassword };
+    return { passwordPrompt, submitPasswordPrompt, cancelPasswordPrompt, apiConfirmed };
 }
 
 export { usePasswordPrompt };

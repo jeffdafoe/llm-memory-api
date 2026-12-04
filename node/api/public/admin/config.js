@@ -1,7 +1,7 @@
 // config.js — System configuration viewer/editor
 import { ref } from 'vue';
 
-function useConfig({ api, apiWithPassword, showToast }) {
+function useConfig({ api, apiConfirmed, showToast }) {
     const configEntries = ref([]);
     const configLoading = ref(false);
     const configEditKey = ref(null);
@@ -32,7 +32,7 @@ function useConfig({ api, apiWithPassword, showToast }) {
     async function saveConfig() {
         configSaving.value = true;
         try {
-            await apiWithPassword('/admin/config/update', {
+            await apiConfirmed('/admin/config/update', {
                 key: configEditKey.value,
                 value: configEditValue.value
             });

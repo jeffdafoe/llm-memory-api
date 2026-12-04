@@ -3,7 +3,7 @@ import { ref, computed, watch } from 'vue';
 import { useSortable } from './core.js';
 import { safeInt } from './util.js';
 
-function useActorsConfig({ api, apiWithPassword, showToast, showConfirm, agentsModule, user, permissions, canDo, isSuperadmin }) {
+function useActorsConfig({ api, apiConfirmed, showToast, showConfirm, agentsModule, user, permissions, canDo, isSuperadmin }) {
     const actorsConfigList = ref([]);
     const actorsConfigLoading = ref(false);
 
@@ -353,7 +353,7 @@ function useActorsConfig({ api, apiWithPassword, showToast, showConfirm, agentsM
             // server. Sending them for anyone else 403s, and Promise.all then
             // reports the whole save as failed even though visibility landed.
             if (isSuperadmin()) {
-                savePromises.push(apiWithPassword('/admin/actors/permissions/save', {
+                savePromises.push(apiConfirmed('/admin/actors/permissions/save', {
                     actor_id: selectedActorConfig.value.id,
                     permissions: nsPerms
                 }));
@@ -374,7 +374,7 @@ function useActorsConfig({ api, apiWithPassword, showToast, showConfirm, agentsM
                         }
                     }
                 }
-                savePromises.push(apiWithPassword('/admin/actors/admin-permissions/save', {
+                savePromises.push(apiConfirmed('/admin/actors/admin-permissions/save', {
                     actor_id: selectedActorConfig.value.id,
                     permissions: adminPerms
                 }));
@@ -550,7 +550,7 @@ function useActorsConfig({ api, apiWithPassword, showToast, showConfirm, agentsM
         if (!selectedActorConfig.value || !actorPasswordInput.value) return;
         actorPasswordSaving.value = true;
         try {
-            const data = await apiWithPassword('/admin/actors/password', {
+            const data = await apiConfirmed('/admin/actors/password', {
                 actor_id: selectedActorConfig.value.id,
                 password: actorPasswordInput.value
             });
@@ -572,7 +572,7 @@ function useActorsConfig({ api, apiWithPassword, showToast, showConfirm, agentsM
         if (!confirmed) return;
         actorPasswordSaving.value = true;
         try {
-            const data = await apiWithPassword('/admin/actors/password', {
+            const data = await apiConfirmed('/admin/actors/password', {
                 actor_id: selectedActorConfig.value.id,
                 password: null
             });

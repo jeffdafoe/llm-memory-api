@@ -153,7 +153,7 @@ createApp({
         const passwordPromptModule = usePasswordPrompt({ api: core.api });
 
         // Feature composables — each gets the shared deps it needs
-        const deps = { api: core.api, apiWithPassword: passwordPromptModule.apiWithPassword, showToast: core.showToast, showConfirm: core.showConfirm, authenticated: core.authenticated, onEvent: eventsModule.onEvent };
+        const deps = { api: core.api, apiConfirmed: passwordPromptModule.apiConfirmed, showToast: core.showToast, showConfirm: core.showConfirm, authenticated: core.authenticated, onEvent: eventsModule.onEvent };
 
         const agentsModule = useAgents({ ...deps, isSuperadmin: core.isSuperadmin });
         const discussionsModule = useDiscussions(deps);
