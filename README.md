@@ -212,7 +212,7 @@ An install script sets everything up on Debian or Ubuntu (amd64 or arm64). Pass 
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/jeffdafoe/llm-memory-api/main/install.sh -o /tmp/install.sh
-sudo bash /tmp/install.sh server-v1.0.0
+sudo bash /tmp/install.sh server-v1.2.0
 ```
 
 You'll need your own OpenAI API key for embeddings.
