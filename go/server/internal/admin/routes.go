@@ -42,6 +42,8 @@ type Routes struct {
 	Mail        *mail.Service
 	Notes       *notes.Service
 	Moderator   Moderator
+	// NameChecks limits the names an account has reviewed; nil is new ones.
+	NameChecks *NameChecks
 	// Logins limits wrong password guesses.
 	Logins *attempts.LoginGuard
 	// BaseURL is BASE_URL; empty means the request's own http://host.
@@ -79,6 +81,10 @@ func (rt *Routes) Register(mux *httpapi.RawMux) {
 	if rt.linkCaller == nil {
 		rt.linkCaller = attempts.New(attempts.Options{MaxAttempts: linkCallerAttempts, Window: linkWindow})
 		rt.linkTarget = attempts.New(attempts.Options{MaxAttempts: linkTargetAttempts, Window: linkWindow})
+	}
+
+	if rt.NameChecks == nil {
+		rt.NameChecks = NewNameChecks(nil)
 	}
 
 	// These four have their own try/catch in Node, not adminRoute: a failure

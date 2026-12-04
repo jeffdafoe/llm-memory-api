@@ -454,20 +454,59 @@ func TestMCPAuthValidHMAC(t *testing.T) {
 	}
 }
 
-func TestMCPAuthQueryToken(t *testing.T) {
+// A valid token in the URL is not a login: the answer is the one for no token
+// at all, with the hint that starts the OAuth login.
+func TestMCPAuthTokenInURL(t *testing.T) {
+	cases := []struct{ label, token, header string }{
+		{"OAuth token", HMACToken("test-secret", "work", ""), ""},
+		{"API key", vectorHash[:64], ""},
+		{"OAuth token and a header that is not a bearer token", HMACToken("test-secret", "work", ""), "Basic d29yazp4"},
+	}
+	for _, c := range cases {
+		t.Run(c.label, func(t *testing.T) {
+			m, _ := newMCPAuth(t, testutil.NewMock(t), standardConfig)
+			r := mcpRequest(c.header)
+			r.URL.RawQuery = "token=" + c.token
+			rec, _, reached := serveMCP(m, r)
+			want := `{"error":"unauthorized","error_description":"Missing or invalid Authorization header"}`
+			if reached || rec.Code != 401 || rec.Body.String() != want || rec.Header().Get("WWW-Authenticate") != challenge {
+				t.Fatalf("got %d %s %q", rec.Code, rec.Body.String(), rec.Header().Get("WWW-Authenticate"))
+			}
+		})
+	}
+}
+
+// With a bearer header, a token in the URL changes nothing.
+func TestMCPAuthTokenInURLAndHeader(t *testing.T) {
 	mock := testutil.NewMock(t)
 	m, _ := newMCPAuth(t, mock, standardConfig)
-	expectHolder(mock, "work", 4, "")
-	mock.ExpectQuery("FROM agent_permissions").WithArgs(4).WillReturnRows(pgxmock.NewRows([]string{"name"}))
-	mock.ExpectQuery("UPDATE actors").WithArgs(4, pgxmock.AnyArg()).
+	expectHolder(mock, "home", 5, "")
+	mock.ExpectQuery("FROM agent_permissions").WithArgs(5).WillReturnRows(pgxmock.NewRows([]string{"name"}))
+	mock.ExpectQuery("UPDATE actors").WithArgs(5, pgxmock.AnyArg()).
 		WillReturnRows(pgxmock.NewRows([]string{"was_active"}).AddRow(false))
 
-	r := httptest.NewRequest("POST", "/mcp?token="+HMACToken("test-secret", "work", ""), nil)
+	r := mcpRequest("Bearer " + HMACToken("test-secret", "home", ""))
+	r.URL.RawQuery = "token=" + HMACToken("test-secret", "work", "")
 	_, st, reached := serveMCP(m, r)
-	if !reached || st.MCPAgent != "work" {
+	if !reached || st.MCPAgent != "home" {
 		t.Fatalf("reached=%v state=%+v", reached, st)
 	}
 	testutil.WaitMet(t, mock)
+}
+
+// A wrong bearer header is refused, also next to a valid token in the URL.
+func TestMCPAuthTokenInURLAndWrongHeader(t *testing.T) {
+	mock := testutil.NewMock(t)
+	m, _ := newMCPAuth(t, mock, standardConfig)
+	expectHolder(mock, "home", 5, "")
+
+	r := mcpRequest("Bearer " + HMACToken("wrong-secret", "home", ""))
+	r.URL.RawQuery = "token=" + HMACToken("test-secret", "work", "")
+	rec, _, reached := serveMCP(m, r)
+	want := `{"error":"invalid_token","error_description":"Invalid token or API key"}`
+	if reached || rec.Code != 401 || rec.Body.String() != want || rec.Header().Get("WWW-Authenticate") != challenge {
+		t.Fatalf("got %d %s %q", rec.Code, rec.Body.String(), rec.Header().Get("WWW-Authenticate"))
+	}
 }
 
 func TestMCPAuthForgedHMAC(t *testing.T) {

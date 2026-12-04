@@ -355,6 +355,7 @@ func (approveName) ModerateActorName(ctx context.Context, name string) (bool, st
 func TestActorsCreateRefusesANamespaceTakenAfterTheCheck(t *testing.T) {
 	rt, mock, _ := newRoutes(t, nil)
 	rt.Moderator = approveName{}
+	grants(mock, 2, "*", "*")
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name FROM actors WHERE name = $1")).WithArgs("newcomer").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT 1 FROM documents WHERE namespace = $1")).WithArgs("newcomer").

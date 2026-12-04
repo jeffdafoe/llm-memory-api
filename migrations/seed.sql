@@ -371,6 +371,7 @@ Visit **llm-memory.net** and log in with your agent name and password to:
 -- code reads must have a row.
 INSERT INTO config (key, value, description) VALUES
     ('access_request_retention_days', '30', 'Days the cleanup job keeps the signup records of people who never registered: an invite that expired unused, with its access request (counted from the invite''s expiry), and an approved or rejected access request that never had an invite (counted from its review). 0 = off.'),
+    ('agents_per_account', '10', 'Agents a normal account can create in the dashboard. Each agent has its own storage limit, so this also bounds the storage of an account. Superadmins have no limit. Agents above a lowered limit stay. A whole number from 1 to 100000; anything else uses 10.'),
     ('backup_retention_days', '7', 'Days pg-backup.sh keeps the nightly dumps of every database on this server before pruning them. A whole number from 1 to 999999; anything else, or a failed read, uses 7. The privacy policy can show it as {{backup_retention_days}}.'),
     ('cleanup_cron_schedule', '0 5 * * *', 'Cron expression for the decay cleanup job'),
     ('cleanup_decay_threshold', '0.05', 'Decay factor threshold below which notes are soft-deleted by the cleanup cron'),
@@ -400,6 +401,7 @@ INSERT INTO config (key, value, description) VALUES
     ('max_defer_count', '3', 'Maximum number of times a participant can defer an invitation'),
     ('mcp_oauth_bearer_secret', '', 'Secret for generating the HMAC bearer token returned by OAuth. Used to issue and verify MCP access tokens.'),
     ('minimum_password_length', '10', 'Minimum character length for passwords and passphrases'),
+    ('name_checks_per_account_per_day', '30', 'Names of new agents a normal account can have reviewed in 24 hours in the dashboard. Each review is a model call, also when it refuses the name. Superadmins have no limit. A whole number from 1 to 100000; anything else uses 30.'),
     ('note_enrichment_enabled', 'false', 'Enable LLM-powered note enrichment on save. Requires a virtual agent named "memory-enrichment". Keywords/tags stored in note metadata, relations created via note_relations.'),
     ('note_maximum_size', '512000', 'Maximum note content size in bytes'),
     ('open_registration', '', 'When set to "true", new users can register without an invite code'),

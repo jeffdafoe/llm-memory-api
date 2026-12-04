@@ -364,7 +364,7 @@ func (rt *Routes) changePassword(w http.ResponseWriter, r *http.Request) {
 		rt.fail(w, "Admin change-password error", "Failed to change password", err)
 		return
 	}
-	err = rt.savePassword(r, userID, newHash, newSalt, &oauthSalt)
+	err = rt.savePassword(r, userID, &newHash, &newSalt, &oauthSalt)
 	if errors.Is(err, errPasswordChanged) {
 		httpapi.WriteError(w, http.StatusBadRequest, "INVALID_CREDENTIALS", "Current password is incorrect")
 		return
@@ -381,12 +381,13 @@ func (rt *Routes) changePassword(w http.ResponseWriter, r *http.Request) {
 // checked.
 var errPasswordChanged = errors.New("the password was changed meanwhile")
 
-// savePassword stores an account's new password and ends what the old one
-// opened: its web sessions, except the one r was sent with, and its connected
-// apps, whose tokens depend on oauth_salt. checked is the oauth_salt the
-// current password was verified with, nil when none was needed: if the password
-// changed since, nothing is saved, so a change on its way cannot undo a reset.
-func (rt *Routes) savePassword(r *http.Request, actorID int, hash, salt string, checked *string) error {
+// savePassword stores an account's new password, or removes it when hash and
+// salt are nil, and ends what the old one opened: its web sessions, except the
+// one r was sent with, and its connected apps, whose tokens depend on
+// oauth_salt. checked is the oauth_salt the current password was verified with,
+// nil when none was needed: if the password changed since, nothing is saved, so
+// a change on its way cannot undo a reset.
+func (rt *Routes) savePassword(r *http.Request, actorID int, hash, salt, checked *string) error {
 	ctx := r.Context()
 	// After the commit, so no request can put an ended session back in the
 	// cache. It also closes the live feed of an ended session.

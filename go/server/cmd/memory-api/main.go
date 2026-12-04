@@ -102,6 +102,9 @@ func run() error {
 	if err := services.Signups.Load(ctx, pool); err != nil {
 		services.Log.Errorf("signup limits: read the last day: %v", err)
 	}
+	if err := services.NameChecks.Load(ctx, pool); err != nil {
+		services.Log.Errorf("name check limits: read the last day: %v", err)
+	}
 	// At start and every hour, in the background: the addresses matter only
 	// once an account has many wrong guesses, and a failed read must not stop
 	// the server.

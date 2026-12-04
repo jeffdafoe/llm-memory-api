@@ -93,6 +93,9 @@ type Service struct {
 	// "<discussion>:<agent>" (Node's inFlightVA).
 	inFlightMu sync.Mutex
 	inFlight   map[string]*inFlight
+	// errorLineFor is the human message each agent's last [Error: ...] line
+	// in a discussion answered, by "<discussion>:<agent>".
+	errorLineFor map[string]int
 	// beforeRerunCheck runs after a discussion generation, before its rerun
 	// check; tests set it.
 	beforeRerunCheck func(key string)
