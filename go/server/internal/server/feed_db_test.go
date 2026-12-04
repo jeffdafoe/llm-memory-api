@@ -85,12 +85,14 @@ func TestLiveFeedShowsWhatTheAccountSeesDB(t *testing.T) {
 		{"a note of norma's", "note_updated", `{"namespace":"norma","slug":"notes/a"}`, "norma"},
 		{"a note norma shares", "note_updated", `{"namespace":"norma","slug":"public/a"}`, "norma carol"},
 		{"a note in a namespace carol reads", "note_updated", `{"namespace":"bob","slug":"notes/a"}`, "carol"},
-		{"an event with no rule", "something_new", `{"agent":"norma"}`, ""},
+		{"an event with no rule", "something_new", `{"agent":"norma","new":true}`, ""},
 	}
 	for _, e := range events {
 		fx.s.Events.Broadcast(e.event, json.RawMessage(e.data))
 	}
 	// The events come in order, so each client's own activity ends its list.
+	// Root also gets the others' end events, in the map's random order: no
+	// event above may have the same data as one of them.
 	for user, conn := range conns {
 		end := `{"agent":"` + user + `"}`
 		fx.s.Events.Broadcast("agent_activity", json.RawMessage(end))
