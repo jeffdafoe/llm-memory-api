@@ -273,10 +273,34 @@ func (s *Service) discussionSend(ctx context.Context, from string, d *discussion
 }
 
 // postError posts "[Error: <error>]" to the discussion as the agent, as an
-// error row; a failure to post is only logged.
-func (s *Service) postError(ctx context.Context, agentName string, d *discussionRow, text string) {
+// error row; a failure to post is only logged. humanID is the newest human
+// message the line answers: two triggers can read the same one after their
+// delay, and it gets one line. It is 0 when there is none, and for a vote,
+// which always gets its line.
+func (s *Service) postError(ctx context.Context, agentName string, d *discussionRow, humanID int, text string) {
+	key := fmt.Sprintf("%d:%s", d.ID, agentName)
+	if humanID != 0 {
+		s.inFlightMu.Lock()
+		told := s.errorLineFor[key] >= humanID
+		s.inFlightMu.Unlock()
+		if told {
+			s.logVA("post-error-skipped", logger.Fields{{Key: "discussionId", Value: d.ID}, {Key: "agent", Value: agentName}})
+			return
+		}
+	}
 	if err := s.discussionSend(ctx, agentName, d, "[Error: "+text+"]", true); err != nil {
 		s.logVA("post-error-failed", logger.Fields{{Key: "agent", Value: agentName}, {Key: "error", Value: err.Error()}})
+		return
+	}
+	if humanID != 0 {
+		// No other trigger posts between the check and this: the agent's
+		// in-flight slot is taken.
+		s.inFlightMu.Lock()
+		if s.errorLineFor == nil {
+			s.errorLineFor = map[string]int{}
+		}
+		s.errorLineFor[key] = humanID
+		s.inFlightMu.Unlock()
 	}
 }
 
@@ -572,12 +596,16 @@ func (s *Service) answerDiscussion(ctx context.Context, agent *Agent, d *discuss
 		// only for one newer than it, so another virtual agent posting in
 		// the meantime cannot hide a pending human message.
 		var watermark *int
+		humanID := 0
 		if m := lastNonVA(history, virtualNames); m != nil {
 			id := m.ID
 			watermark = &id
+			if coalesceable {
+				humanID = id
+			}
 		}
 
-		done, err := s.generateDiscussionReply(ctx, agent, d, participants, p, history, trigger, triggerType, voteQuestion)
+		done, err := s.generateDiscussionReply(ctx, agent, d, participants, p, history, trigger, triggerType, voteQuestion, humanID)
 		if err != nil {
 			return s.discussionFailed(ctx, agent, d, p, err)
 		}
@@ -646,20 +674,21 @@ func (s *Service) mayAnswer(ctx context.Context, agent *Agent, p *vaPayload) (bo
 
 // generateDiscussionReply is one pass of Node's rerun loop up to the rerun
 // check. done is a stop that skips the rerun: mayAnswer said no, before the
-// call or after it, or an [Error: ...] was posted in place of the call (no key,
-// no provider or model, rate limited, over budget).
+// call or after it. An [Error: ...] posted in place of the call (no key, no
+// provider or model, rate limited, over budget) does not skip it: a human
+// message whose trigger came meanwhile has no other trigger.
 func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *discussionRow, participants []participant, p *vaPayload,
-	history []historyMessage, trigger string, triggerType any, voteQuestion *string) (done bool, err error) {
+	history []historyMessage, trigger string, triggerType any, voteQuestion *string, humanID int) (done bool, err error) {
 	if may, err := s.mayAnswer(ctx, agent, p); err != nil || !may {
 		return true, err
 	}
 	if str(agent.APIKey) == "" {
-		s.postError(ctx, agent.Name, d, "No API key configured")
-		return true, nil
+		s.postError(ctx, agent.Name, d, humanID, "No API key configured")
+		return false, nil
 	}
 	if str(agent.Provider) == "" || str(agent.Model) == "" {
-		s.postError(ctx, agent.Name, d, "No provider/model configured")
-		return true, nil
+		s.postError(ctx, agent.Name, d, humanID, "No provider/model configured")
+		return false, nil
 	}
 	provider, model := *agent.Provider, *agent.Model
 	apiKey, err := s.Providers.DecryptAPIKey(*agent.APIKey)
@@ -692,16 +721,16 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 		return false, err
 	}
 	if limited {
-		s.postError(ctx, agent.Name, d, "Rate limited — too many API calls. Cooling down.")
-		return true, nil
+		s.postError(ctx, agent.Name, d, humanID, "Rate limited — too many API calls. Cooling down.")
+		return false, nil
 	}
 	reason, err := s.isOverCostLimit(ctx, agent)
 	if err != nil {
 		return false, err
 	}
 	if reason != "" {
-		s.postError(ctx, agent.Name, d, reason)
-		return true, nil
+		s.postError(ctx, agent.Name, d, humanID, reason)
+		return false, nil
 	}
 
 	// One attempt, no retry: a failing agent leaves the discussion rather
@@ -892,8 +921,10 @@ func (s *Service) discussionFailed(ctx context.Context, agent *Agent, d *discuss
 		Agent: agent.Name, Context: "discussion", ContextID: p.discussionID.String(),
 		Message: cause.Error(), Detail: fmt.Sprintf("%+v", cause), StatusCode: 500,
 	})
-	if err := s.discussionSend(ctx, agent.Name, d,
-		"[Malfunction] "+agent.Name+" encountered an error and is leaving the discussion: "+cause.Error(), false); err != nil {
+	// No trigger: once the agent has left, its post passes for a human
+	// message, and the other agents would answer it.
+	notice := "[Malfunction] " + agent.Name + " encountered an error and is leaving the discussion: " + cause.Error()
+	if _, _, err := s.Chat.Send(ctx, chat.SendInput{FromAgent: agent.Name, DiscussionID: int64(d.ID), Message: &notice, NoTrigger: true}); err != nil {
 		return err
 	}
 	s.leaveDiscussion(ctx, agent, p)

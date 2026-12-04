@@ -257,6 +257,9 @@ type SendInput struct {
 
 	// IsError marks retry and error rows that history readers skip.
 	IsError bool
+	// NoTrigger stores a discussion message without asking the discussion's
+	// virtual agents to answer it. An error row never asks them.
+	NoTrigger bool
 	// Wait means the caller waits for the virtual agent's reply (Pending).
 	Wait bool
 	// AckOnInsert acks the delivery rows as they are written.
@@ -447,7 +450,10 @@ func (s *Service) Send(ctx context.Context, in SendInput) (sent *Sent, pending P
 		{Key: "tool_results_count", Value: len(results)}, {Key: "persist_only", Value: in.PersistOnly},
 	})
 
-	if in.DiscussionID != 0 && in.FromAgent != "system" && s.Notifier != nil {
+	// An error line gets no trigger. The virtual agents do not see error
+	// lines, so they would read the same human message as the newest one, and
+	// the agent that could not answer it would try again, without end.
+	if in.DiscussionID != 0 && in.FromAgent != "system" && !in.IsError && !in.NoTrigger && s.Notifier != nil {
 		payload := notifyPayload{Type: "virtual-agent", DiscussionID: in.DiscussionID, TriggerType: "message"}
 		// Node did not await notifySystem. Its inserts still ran before a
 		// virtual agent's next post in practice, because that post comes
