@@ -492,6 +492,9 @@ func (s *Service) HandleVirtualAgent(ctx context.Context, payload json.RawMessag
 	s.logVA("processing", logger.Fields{{Key: "discussionId", Value: p.discussionID}, {Key: "triggerType", Value: logJS(loggedTrigger)}, {Key: "virtualAgents", Value: agentNames(targets)}})
 
 	coalesceable := p.trigger == "message" || p.trigger == "discussion-active"
+	// failed collects the agents' failures before their generation.
+	// errors.Join skips nil errors, and is nil when it has only those.
+	var failed error
 	for i, agent := range targets {
 		key := p.discussionID.String() + ":" + agent.Name
 		if coalesceable {
@@ -509,26 +512,49 @@ func (s *Service) HandleVirtualAgent(ctx context.Context, payload json.RawMessag
 			s.inFlightMu.Unlock()
 		}
 
-		// Node waited and reloaded before its try block, so a failure here
-		// left the slot taken and ended the handler.
+		var err error
 		if staggerSec > 0 && i > 0 {
-			if err := s.setTimeout(ctx, float64(i)*staggerSec*1000); err != nil {
-				return err
-			}
+			err = s.setTimeout(ctx, float64(i)*staggerSec*1000)
 		}
 		// Fresh history: messages may have come in during the delay and the
 		// stagger, and answering an older view would make the rerun check
 		// answer them a second time.
-		fresh, err := s.loadChatHistory(ctx, p.discussionID)
+		var fresh []historyMessage
+		if err == nil {
+			fresh, err = s.loadChatHistory(ctx, p.discussionID)
+		}
+		// answerDiscussion frees the slot, but it does not run after a
+		// failure here. A trigger that marked a rerun meanwhile left its
+		// message to this slot, so the read is tried again for it.
+		for err != nil && coalesceable && s.takeRerunOrFree(key) {
+			fresh, err = s.loadChatHistory(ctx, p.discussionID)
+		}
 		if err != nil {
-			return err
+			// Nothing retries a trigger: the next agents still answer it.
+			failed = errors.Join(failed, err)
+			continue
 		}
 
 		if err := s.answerDiscussion(ctx, agent, d, participants, p, fresh, voteQuestion, key, coalesceable, virtualNames); err != nil {
-			return err
+			return errors.Join(failed, err)
 		}
 	}
-	return nil
+	return failed
+}
+
+// takeRerunOrFree takes the rerun marked on the slot, or frees the slot when
+// none is marked. It is one step under the lock: a trigger landing between
+// the two would mark a rerun on a slot about to go, and be lost.
+func (s *Service) takeRerunOrFree(key string) (rerun bool) {
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	entry := s.inFlight[key]
+	if entry != nil && entry.rerunPending {
+		entry.rerunPending = false
+		return true
+	}
+	delete(s.inFlight, key)
+	return false
 }
 
 // isHumanMessage is a message from neither system nor a virtual
@@ -616,20 +642,8 @@ func (s *Service) answerDiscussion(ctx context.Context, agent *Agent, d *discuss
 		if s.beforeRerunCheck != nil {
 			s.beforeRerunCheck(key)
 		}
-		// The rerun check and the slot's release are one step: in Node
-		// nothing ran between them, and here a trigger landing between the
-		// two would mark a rerun on a slot about to go, and be lost.
-		s.inFlightMu.Lock()
-		entry := s.inFlight[key]
-		rerun := entry != nil && entry.rerunPending
-		if rerun {
-			entry.rerunPending = false
-		} else {
-			delete(s.inFlight, key)
+		if !s.takeRerunOrFree(key) {
 			released = true
-		}
-		s.inFlightMu.Unlock()
-		if !rerun {
 			return nil
 		}
 		fresh, err := s.loadChatHistory(ctx, p.discussionID)

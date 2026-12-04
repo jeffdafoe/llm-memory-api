@@ -3,6 +3,7 @@ package virtualagent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -120,6 +121,122 @@ func TestDiscussionSlotFreedOnEveryExit(t *testing.T) {
 		if left != 0 || strings.Contains(strings.Join(actions, " "), "coalesce-trigger") {
 			t.Errorf("%s: %d slots left, logs %v", name, left, actions)
 		}
+	}
+}
+
+// failNextHistory makes the next n history reads fail.
+func failNextHistory(r *recorder, n int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	down := "history down"
+	nth := make([]*string, r.nth["discussion-history"]) // nil entries pass
+	for i := 0; i < n; i++ {
+		nth = append(nth, &down)
+	}
+	r.sc.FailNth = map[string][]*string{"discussion-history": nth}
+}
+
+// A failure between taking an agent's slot and its generation (the stagger
+// wait, the history read after it) frees the slot: the other agent still
+// answers, and the next trigger is served. A trigger that marked a rerun
+// meanwhile gets a read of its own.
+func TestDiscussionSlotFreedOnFailureBeforeGeneration(t *testing.T) {
+	var sc *discussionScenario
+	for _, c := range loadDiscussionGoldens(t).Scenarios {
+		if c.Name == "message broadcast" {
+			sc = &c
+			break
+		}
+	}
+	if sc == nil {
+		t.Fatal("scenario missing")
+	}
+	payload := json.RawMessage(sc.Payloads[0])
+	for _, c := range []struct {
+		name string
+		// trigger: a second trigger arrives during the second agent's wait.
+		failFirst, failWait, trigger bool
+		// failSecond is how many of the second agent's reads fail.
+		failSecond int
+		wantErr    string
+		// calls are the generations of the failing pass, of two agents.
+		calls int
+	}{
+		{name: "first agent's read fails", failFirst: true, wantErr: "history down", calls: 1},
+		{name: "second agent's read fails", failSecond: 1, wantErr: "history down", calls: 1},
+		{name: "second agent's wait fails", failWait: true, wantErr: "wait failed", calls: 1},
+		// The first agent answers both triggers; the second agent answers
+		// with the read its marked rerun gave it.
+		{name: "read fails with a rerun marked", trigger: true, failSecond: 1, calls: 3},
+		{name: "both reads fail with a rerun marked", trigger: true, failSecond: 2, wantErr: "history down", calls: 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			run := *sc
+			s, r := newDiscussionService(t, &run)
+			s.Config.(mapConfig)["virtual_agent_response_stagger_seconds"] = "1"
+			handle := func() error {
+				return s.HandleVirtualAgent(context.Background(), payload, system.Meta{})
+			}
+			// Only the stagger waits 1000 ms: the base delay is 0, and the
+			// activity spinner's timer waits longer.
+			staggered := false
+			timer := s.Sleep
+			s.Sleep = func(ctx context.Context, ms float64) error {
+				if ms != 1000 {
+					return timer(ctx, ms)
+				}
+				if staggered {
+					return nil
+				}
+				staggered = true
+				if c.trigger {
+					if err := handle(); err != nil {
+						t.Error(err)
+					}
+				}
+				failNextHistory(r, c.failSecond)
+				if c.failWait {
+					return errors.New("wait failed")
+				}
+				return nil
+			}
+			if c.failFirst {
+				// The handler's first read passes, the first agent's fails.
+				down := "history down"
+				r.sc.FailNth = map[string][]*string{"discussion-history": {nil, &down}}
+			}
+
+			got := ""
+			if err := handle(); err != nil {
+				got = err.Error()
+			}
+			if got != c.wantErr {
+				t.Errorf("error %q, want %q", got, c.wantErr)
+			}
+			r.mu.Lock()
+			calls := len(r.calls)
+			r.mu.Unlock()
+			if calls != c.calls {
+				t.Errorf("%d generations, want %d", calls, c.calls)
+			}
+			s.inFlightMu.Lock()
+			left := len(s.inFlight)
+			s.inFlightMu.Unlock()
+			if left != 0 {
+				t.Errorf("%d slots left taken", left)
+			}
+
+			// The next trigger is served by both agents.
+			if err := handle(); err != nil {
+				t.Error(err)
+			}
+			r.mu.Lock()
+			next := len(r.calls) - calls
+			r.mu.Unlock()
+			if next != 2 {
+				t.Errorf("next trigger: %d generations, want 2", next)
+			}
+		})
 	}
 }
 
