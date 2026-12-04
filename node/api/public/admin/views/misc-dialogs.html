@@ -222,4 +222,23 @@
         </div>
     </article>
 </dialog>
+
+<!-- Current password, when the server asks for it -->
+<dialog :open="passwordPrompt !== null" @close="cancelPasswordPrompt">
+    <article v-if="passwordPrompt" class="confirm-dialog">
+        <header>
+            <h3>Confirm</h3>
+            <button aria-label="Close" rel="prev" @click="cancelPasswordPrompt"></button>
+        </header>
+        <form class="dialog-body" @submit.prevent="submitPasswordPrompt">
+            <p>Enter your current password to confirm this.</p>
+            <input type="password" v-model="passwordPrompt.password" v-focus autocomplete="current-password">
+            <p v-if="passwordPrompt.error" class="error">{{ passwordPrompt.error }}</p>
+            <div class="dialog-actions">
+                <button type="button" class="btn btn-secondary" @click="cancelPasswordPrompt">Cancel</button>
+                <button type="submit" class="btn btn-primary" :disabled="!passwordPrompt.password">Confirm</button>
+            </div>
+        </form>
+    </article>
+</dialog>
 </div>

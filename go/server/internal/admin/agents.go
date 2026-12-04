@@ -377,6 +377,13 @@ func (rt *Routes) agentsResetPassphrase(w http.ResponseWriter, r *http.Request) 
 	if ok, err := rt.RequireOwnershipID(w, r, actor.ID); !ok {
 		return err
 	}
+	if actor.ID == httpapi.StateOf(r).ActorID {
+		if ok, err := rt.requirePassword(w, r, f); !ok {
+			return err
+		}
+	} else if ok, err := rt.requirePasswordFor(w, r, f, actor.ID); !ok {
+		return err
+	}
 
 	// The new hash and the session delete commit together, so a failure
 	// cannot leave the old sessions working after the reset.

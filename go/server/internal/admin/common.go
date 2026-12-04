@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/attempts"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
@@ -59,6 +60,8 @@ type Common struct {
 	Admin      *permissions.Admin
 	Actors     *actors.Cache
 	Visibility *visibility.Visibility
+	// Logins limits wrong password guesses.
+	Logins *attempts.LoginGuard
 }
 
 // Handle registers POST path (below /v1, "/admin/...") as

@@ -326,35 +326,12 @@ func (rt *Routes) changePassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	userID := User(r).ID
-	// A wrong current password counts as a wrong guess at the login.
-	address := httpapi.ClientAddress(r)
-	try, retryAfter := rt.Logins.Begin(r.Context(), attempts.Password, User(r).Username, address)
-	if try == nil {
-		rt.LogAdmin("change_password_limited", logger.Fields{{Key: "user_id", Value: userID}, {Key: "address", Value: address}})
-		httpapi.WriteRateLimited(w, retryAfter)
-		return
-	}
-	defer try.Release()
-	var hash, salt *string
-	var oauthSalt string
-	err = rt.DB.QueryRow(r.Context(), "SELECT password_hash, password_salt, COALESCE(oauth_salt, '') FROM actors WHERE id = $1", userID).Scan(&hash, &salt, &oauthSalt)
-	found := err == nil
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	oauthSalt, ok, err := rt.checkOwnPassword(w, r, current)
+	if err != nil {
 		rt.fail(w, "Admin change-password error", "Failed to change password", err)
 		return
 	}
-	valid := false
-	if found && hash != nil && *hash != "" {
-		if salt == nil {
-			rt.fail(w, "Admin change-password error", "Failed to change password", auth.ErrNullSalt)
-			return
-		}
-		valid = auth.VerifyPassword(current, *salt, *hash)
-	}
-	// 400, not 401: the dashboard logs the user out on any 401.
-	if !valid {
-		try.Failed()
-		httpapi.WriteError(w, http.StatusBadRequest, "INVALID_CREDENTIALS", "Current password is incorrect")
+	if !ok {
 		return
 	}
 

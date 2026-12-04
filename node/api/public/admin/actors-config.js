@@ -3,7 +3,7 @@ import { ref, computed, watch } from 'vue';
 import { useSortable } from './core.js';
 import { safeInt } from './util.js';
 
-function useActorsConfig({ api, showToast, showConfirm, agentsModule, user, permissions, canDo, isSuperadmin }) {
+function useActorsConfig({ api, apiWithPassword, showToast, showConfirm, agentsModule, user, permissions, canDo, isSuperadmin }) {
     const actorsConfigList = ref([]);
     const actorsConfigLoading = ref(false);
 
@@ -46,6 +46,7 @@ function useActorsConfig({ api, showToast, showConfirm, agentsModule, user, perm
     // Admin permissions state
     const actorAdminPerms = ref([]);
     const actorHasWildcardAdmin = ref(false);
+    let actorWasSuperadmin = false; // as loaded or last saved
 
     // Known admin resources and their possible actions
     const adminResources = [
@@ -195,6 +196,7 @@ function useActorsConfig({ api, showToast, showConfirm, agentsModule, user, perm
             if (adminPermData) {
                 const hasWild = adminPermData.permissions.some(p => p.resource === '*' && p.action === '*');
                 actorHasWildcardAdmin.value = hasWild;
+                actorWasSuperadmin = hasWild;
                 // Build a map of resource -> highest action granted
                 const permMap = {};
                 for (const p of adminPermData.permissions) {
@@ -211,6 +213,7 @@ function useActorsConfig({ api, showToast, showConfirm, agentsModule, user, perm
                 }));
             } else {
                 actorHasWildcardAdmin.value = false;
+                actorWasSuperadmin = false;
                 actorAdminPerms.value = [];
             }
 
@@ -350,15 +353,17 @@ function useActorsConfig({ api, showToast, showConfirm, agentsModule, user, perm
             // server. Sending them for anyone else 403s, and Promise.all then
             // reports the whole save as failed even though visibility landed.
             if (isSuperadmin()) {
-                savePromises.push(api('/admin/actors/permissions/save', {
+                savePromises.push(apiWithPassword('/admin/actors/permissions/save', {
                     actor_id: selectedActorConfig.value.id,
                     permissions: nsPerms
                 }));
             }
 
             // Admin permissions (only for UI users) go last: the self-edit
-            // refresh below reads the final result.
-            if (isSuperadmin() && selectedActorConfig.value.is_user) {
+            // refresh below reads the final result. An unchanged superadmin is left
+            // out, because the server asks for the password to save one.
+            const superadminUnchanged = actorHasWildcardAdmin.value && actorWasSuperadmin;
+            if (isSuperadmin() && selectedActorConfig.value.is_user && !superadminUnchanged) {
                 const adminPerms = [];
                 if (actorHasWildcardAdmin.value) {
                     adminPerms.push({ resource: '*', action: '*' });
@@ -369,13 +374,14 @@ function useActorsConfig({ api, showToast, showConfirm, agentsModule, user, perm
                         }
                     }
                 }
-                savePromises.push(api('/admin/actors/admin-permissions/save', {
+                savePromises.push(apiWithPassword('/admin/actors/admin-permissions/save', {
                     actor_id: selectedActorConfig.value.id,
                     permissions: adminPerms
                 }));
             }
 
             const results = await Promise.all(savePromises);
+            actorWasSuperadmin = actorHasWildcardAdmin.value;
 
             // If we edited our own admin permissions, refresh the client-side permission cache
             if (isSuperadmin() && selectedActorConfig.value.is_user && user && user.value && selectedActorConfig.value.id === user.value.id) {
@@ -544,7 +550,7 @@ function useActorsConfig({ api, showToast, showConfirm, agentsModule, user, perm
         if (!selectedActorConfig.value || !actorPasswordInput.value) return;
         actorPasswordSaving.value = true;
         try {
-            const data = await api('/admin/actors/password', {
+            const data = await apiWithPassword('/admin/actors/password', {
                 actor_id: selectedActorConfig.value.id,
                 password: actorPasswordInput.value
             });
@@ -566,7 +572,7 @@ function useActorsConfig({ api, showToast, showConfirm, agentsModule, user, perm
         if (!confirmed) return;
         actorPasswordSaving.value = true;
         try {
-            const data = await api('/admin/actors/password', {
+            const data = await apiWithPassword('/admin/actors/password', {
                 actor_id: selectedActorConfig.value.id,
                 password: null
             });

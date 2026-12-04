@@ -207,6 +207,13 @@ func ownAgent(mock pgxmock.PgxPoolIface, firstOwnershipCheck bool) {
 func TestAgentsResetPassphrase(t *testing.T) {
 	rt, mock, tokens := newRoutes(t, nil)
 	ownAgent(mock, true)
+	passwordSalt := auth.GenerateSalt()
+	passwordHash, err := auth.HashPassword("current", passwordSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT password_hash, password_salt")).WithArgs(2).
+		WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt", "oauth_salt"}).AddRow(&passwordHash, &passwordSalt, ""))
 	mock.ExpectBegin()
 	mock.ExpectQuery(regexp.QuoteMeta("UPDATE actors SET token_hash = $1, token_salt = $2, passphrase_rotated_at = NOW() WHERE id = $3 RETURNING id")).
 		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), 2).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(2))
@@ -215,7 +222,7 @@ func TestAgentsResetPassphrase(t *testing.T) {
 	mock.ExpectCommit()
 	mock.ExpectRollback()
 	rec := httptest.NewRecorder()
-	if err := rt.agentsResetPassphrase(rec, request(`{"agent":"Admin"}`)); err != nil {
+	if err := rt.agentsResetPassphrase(rec, request(`{"agent":"Admin","current_password":"current"}`)); err != nil {
 		t.Fatal(err)
 	}
 	var body map[string]string

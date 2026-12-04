@@ -4,6 +4,7 @@ import './style.css';
 
 import { createApp, ref, computed, watch, nextTick, onMounted, onUnmounted, provide } from 'vue';
 import { useCore } from './core.js';
+import { usePasswordPrompt } from './password-prompt.js';
 import { createEventsModule } from './events.js';
 import { useAgents } from './agents.js';
 import { useDiscussions } from './discussions.js';
@@ -149,8 +150,10 @@ createApp({
         // Real-time event stream via WebSocket
         const eventsModule = createEventsModule();
 
+        const passwordPromptModule = usePasswordPrompt({ api: core.api });
+
         // Feature composables — each gets the shared deps it needs
-        const deps = { api: core.api, showToast: core.showToast, showConfirm: core.showConfirm, authenticated: core.authenticated, onEvent: eventsModule.onEvent };
+        const deps = { api: core.api, apiWithPassword: passwordPromptModule.apiWithPassword, showToast: core.showToast, showConfirm: core.showConfirm, authenticated: core.authenticated, onEvent: eventsModule.onEvent };
 
         const agentsModule = useAgents({ ...deps, isSuperadmin: core.isSuperadmin });
         const discussionsModule = useDiscussions(deps);
@@ -250,6 +253,7 @@ createApp({
             mailModule.closeDialogs();
             actorsConfigModule.closeDialogs();
             core.cancelConfirm();
+            passwordPromptModule.cancelPasswordPrompt();
             core.closeProfile();
         }
 
@@ -329,6 +333,7 @@ createApp({
 
         // When session expires mid-use (401 or invalid 403), clean up background tasks
         core.setOnSessionExpired(() => {
+            passwordPromptModule.cancelPasswordPrompt();
             stopPolling();
             dashboardModule.stopLivePolling();
             apiLogModule.stopApiLogPolling();
@@ -405,6 +410,7 @@ createApp({
             ...core,
             login,
             logout,
+            ...passwordPromptModule,
             // Agents
             ...agentsModule,
             // Discussions
