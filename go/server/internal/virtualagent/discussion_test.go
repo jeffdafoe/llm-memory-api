@@ -124,13 +124,15 @@ func TestDiscussionSlotFreedOnEveryExit(t *testing.T) {
 	}
 }
 
-// failNextHistory makes the next history read fail.
-func failNextHistory(r *recorder) {
+// failNextHistory makes the next n history reads fail.
+func failNextHistory(r *recorder, n int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	down := "history down"
-	nth := make([]*string, r.nth["discussion-history"]+1) // nil entries pass
-	nth[len(nth)-1] = &down
+	nth := make([]*string, r.nth["discussion-history"]) // nil entries pass
+	for i := 0; i < n; i++ {
+		nth = append(nth, &down)
+	}
 	r.sc.FailNth = map[string][]*string{"discussion-history": nth}
 }
 
@@ -153,17 +155,20 @@ func TestDiscussionSlotFreedOnFailureBeforeGeneration(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		// trigger: a second trigger arrives during the second agent's wait.
-		failFirst, failWait, trigger, failSecond bool
-		wantErr                                  string
+		failFirst, failWait, trigger bool
+		// failSecond is how many of the second agent's reads fail.
+		failSecond int
+		wantErr    string
 		// calls are the generations of the failing pass, of two agents.
 		calls int
 	}{
 		{name: "first agent's read fails", failFirst: true, wantErr: "history down", calls: 1},
-		{name: "second agent's read fails", failSecond: true, wantErr: "history down", calls: 1},
+		{name: "second agent's read fails", failSecond: 1, wantErr: "history down", calls: 1},
 		{name: "second agent's wait fails", failWait: true, wantErr: "wait failed", calls: 1},
 		// The first agent answers both triggers; the second agent answers
 		// with the read its marked rerun gave it.
-		{name: "read fails with a rerun marked", trigger: true, failSecond: true, calls: 3},
+		{name: "read fails with a rerun marked", trigger: true, failSecond: 1, calls: 3},
+		{name: "both reads fail with a rerun marked", trigger: true, failSecond: 2, wantErr: "history down", calls: 2},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			run := *sc
@@ -189,9 +194,7 @@ func TestDiscussionSlotFreedOnFailureBeforeGeneration(t *testing.T) {
 						t.Error(err)
 					}
 				}
-				if c.failSecond {
-					failNextHistory(r)
-				}
+				failNextHistory(r, c.failSecond)
 				if c.failWait {
 					return errors.New("wait failed")
 				}
