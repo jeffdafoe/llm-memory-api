@@ -43,6 +43,10 @@ type Providers struct {
 	// Now is the clock for the catalog TTL; tests replace it.
 	Now func() time.Time
 
+	// slots holds one entry per model call in progress (see acquire).
+	slotsOnce sync.Once
+	slots     chan struct{}
+
 	catalogMu sync.Mutex
 	catalog   *Catalog
 	fetchedAt time.Time
@@ -53,6 +57,22 @@ func (p *Providers) client() *http.Client {
 		return p.Client
 	}
 	return http.DefaultClient
+}
+
+// maxCalls is how many model calls run at the same time; more wait.
+const maxCalls = 32
+
+// acquire waits for a free slot for a model call, or until ctx ends. The
+// channel's buffer is the limit: a send blocks while it is full. The caller
+// runs release when the call is done.
+func (p *Providers) acquire(ctx context.Context) (release func(), err error) {
+	p.slotsOnce.Do(func() { p.slots = make(chan struct{}, maxCalls) })
+	select {
+	case p.slots <- struct{}{}:
+		return func() { <-p.slots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (p *Providers) now() time.Time {
@@ -441,6 +461,13 @@ func (p *Providers) CreateProvider(provider, model, apiKey string, configuration
 			copied.TurnContext = ""
 			opts = &copied
 		}
+		// Before the timeout starts, so that a call does not lose time to
+		// the calls it waited for.
+		release, err := p.acquire(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 		return withTimeout(ctx, seconds, provider, model, func(ctx context.Context) (*Result, error) {
 			return callFn(ctx, system, userMessage, opts)
 		})

@@ -12,3 +12,7 @@ geo $limit_key {
 
 limit_req_zone $limit_key zone=auth_limit:10m rate=5r/s;
 limit_req_zone $limit_key zone=api_limit:10m rate=30r/s;
+limit_req_zone $limit_key zone=page_limit:10m rate=50r/s;
+
+# Connections with a request in progress, per address
+limit_conn_zone $limit_key zone=addr_conn:10m;

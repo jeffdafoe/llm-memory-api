@@ -27,6 +27,16 @@ type DB interface {
 // server ran with.
 const maxConns = 10
 
+// sessionLimits are Postgres settings on every pooled connection. They are for
+// a query or a transaction that has gone wrong: no normal statement takes more
+// than a few seconds, and no transaction waits for anything outside the
+// database. They do not apply to psql, migrations, pg_dump or the command-line
+// subcommands, which open their own connections.
+var sessionLimits = map[string]string{
+	"statement_timeout":                   "5min",
+	"idle_in_transaction_session_timeout": "2min",
+}
+
 // backgroundTimeout bounds fire-and-forget writes (request_log, error_log,
 // last_seen) so a stuck database cannot pile up goroutines without limit.
 const backgroundTimeout = 30 * time.Second
@@ -39,6 +49,12 @@ func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
 		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
 	}
 	cfg.MaxConns = maxConns
+	// A value in DATABASE_URL wins, so a server can change one without a build.
+	for name, value := range sessionLimits {
+		if _, set := cfg.ConnConfig.RuntimeParams[name]; !set {
+			cfg.ConnConfig.RuntimeParams[name] = value
+		}
+	}
 	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
 		return pgxvec.RegisterTypes(ctx, conn)
 	}

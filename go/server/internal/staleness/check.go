@@ -18,11 +18,15 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apibase"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 )
 
 // lookupTimeout bounds one endoflife.date request.
 const lookupTimeout = 15 * time.Second
+
+// maxEOLAnswer bounds its answer, which is under 1 kB.
+const maxEOLAnswer = 1024 * 1024
 
 // Checker gathers one run's facts, as scripts/staleness-check.js did, and
 // mails the report. Its fields are the outside world, so tests can replace
@@ -280,7 +284,7 @@ func (c *Checker) lookupEOL(ctx context.Context, rt runtimeInfo, today time.Time
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(resp.Body)
+	data, err := apibase.ReadAnswer(resp.Body, maxEOLAnswer)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, errors.New("The operation was aborted due to timeout")

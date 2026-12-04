@@ -93,6 +93,15 @@ server {
     # Allow large request bodies (conversation log uploads can be several MB)
     client_max_body_size 10m;
 
+    # For every location without a limit_req of its own: the admin UI, the
+    # pages, the downloads and the live feed. One admin page loads many files.
+    limit_req zone=page_limit burst=200 nodelay;
+    limit_req_status 429;
+    # Several people can share one address (an office, the claude.ai
+    # connectors), and an open live feed or /mcp stream counts all the time.
+    limit_conn addr_conn 100;
+    limit_conn_status 429;
+
     # Security headers
     {{ security_headers() | indent(4) }}
 

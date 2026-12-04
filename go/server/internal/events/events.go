@@ -30,9 +30,10 @@ func (Nop) Broadcast(string, any) {}
 // that has not answered the previous ping is dropped, and the rest are pinged.
 const PingInterval = 30 * time.Second
 
-// maxPayload is ws's default maxPayload (100 MiB): a larger message from a
-// client closes the connection with 1009.
-const maxPayload = 100 * 1024 * 1024
+// maxPayload bounds one message from a client; a larger one closes the
+// connection with 1009. The dashboard sends none, and the server drops what it
+// gets (see serve), so the bound is small.
+const maxPayload = 64 * 1024
 
 // sendQueue bounds the messages waiting for one client. Node's ws buffered
 // without limit; a client this far behind is dropped instead (Known

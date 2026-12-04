@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"os"
@@ -70,7 +69,7 @@ func (o *OpenAI) Embed(ctx context.Context, texts []string) ([][]float64, error)
 		return nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := apibase.ReadAnswer(resp.Body, maxEmbedAnswer)
 	if err != nil {
 		return nil, err
 	}
@@ -100,6 +99,10 @@ func (o *OpenAI) Embed(ctx context.Context, texts []string) ([][]float64, error)
 	}
 	return out, nil
 }
+
+// maxEmbedAnswer bounds one embeddings answer. A full batch (embedBatchInputs
+// vectors of EmbeddingDimensions numbers as JSON text) is about 25 MB.
+const maxEmbedAnswer = 64 * 1024 * 1024
 
 // EmbeddingDimensions is the size of an EmbeddingModel vector, the size of
 // the memory_chunks.embedding column (vector(1536)).

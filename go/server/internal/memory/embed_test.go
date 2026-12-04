@@ -66,3 +66,15 @@ func TestEmbedErrorDetailKeepsNoBodyText(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbedAnswerSize(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write(make([]byte, maxEmbedAnswer+1))
+	}))
+	defer server.Close()
+	t.Setenv("OPENAI_API_BASE", server.URL)
+	_, err := (&OpenAI{}).Embed(context.Background(), []string{"heron"})
+	if err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Errorf("got %v, want a size error", err)
+	}
+}
