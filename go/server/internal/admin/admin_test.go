@@ -597,12 +597,13 @@ func TestConfig(t *testing.T) {
 	rt, mock, _ := newRoutes(t, map[string]string{"a": "old"})
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT key, value, description FROM config ORDER BY key")).
 		WillReturnRows(pgxmock.NewRows([]string{"key", "value", "description"}).
-			AddRow("a", strp("1"), nil).AddRow("mcp_oauth_bearer_secret", strp("s"), strp("secret")))
+			AddRow("a", strp("1"), nil).AddRow("mcp_oauth_bearer_secret", strp("s"), strp("secret")).
+			AddRow("virtual_agent_encryption_key", strp("k"), nil))
 	rec := httptest.NewRecorder()
 	if err := rt.configList(rec, request(`{}`)); err != nil {
 		t.Fatal(err)
 	}
-	check(t, "list", rec, 200, `{"config":[{"key":"a","value":"1","description":null},{"key":"mcp_oauth_bearer_secret","value":"••••••••","description":"secret"}]}`)
+	check(t, "list", rec, 200, `{"config":[{"key":"a","value":"1","description":null},{"key":"mcp_oauth_bearer_secret","value":"••••••••","description":"secret","secret":true},{"key":"virtual_agent_encryption_key","value":"••••••••","description":null,"secret":true}]}`)
 
 	rec = httptest.NewRecorder()
 	rt.configUpdate(rec, request(`{"value":"x"}`))

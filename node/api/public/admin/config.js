@@ -22,7 +22,12 @@ function useConfig({ api, apiConfirmed, showToast }) {
 
     function startEditConfig(entry) {
         configEditKey.value = entry.key;
-        configEditValue.value = entry.value;
+        // The server sends dots in place of a secret, and they must not be saved.
+        if (entry.secret) {
+            configEditValue.value = '';
+        } else {
+            configEditValue.value = entry.value;
+        }
     }
 
     function cancelEditConfig() {
@@ -37,7 +42,7 @@ function useConfig({ api, apiConfirmed, showToast }) {
                 value: configEditValue.value
             });
             const entry = configEntries.value.find(e => e.key === configEditKey.value);
-            if (entry) entry.value = configEditValue.value;
+            if (entry && !entry.secret) entry.value = configEditValue.value;
             configEditKey.value = null;
             showToast('Config updated', 'success');
         } catch (err) {
