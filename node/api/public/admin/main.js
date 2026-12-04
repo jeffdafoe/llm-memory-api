@@ -353,7 +353,7 @@ createApp({
                 loadCurrentView();
                 startPolling();
                 if (core.isSuperadmin()) notesModule.pollReindexStatus();
-                eventsModule.connect(core.sessionToken.value);
+                eventsModule.connect();
             }
         });
 
@@ -381,7 +381,7 @@ createApp({
                 loadCurrentView();
                 startPolling();
                 if (core.isSuperadmin()) notesModule.pollReindexStatus();
-                eventsModule.connect(core.sessionToken.value);
+                eventsModule.connect();
             });
         }
 

@@ -158,6 +158,13 @@ func (a *SessionAuth) Middleware(prefix string, next http.Handler) http.Handler 
 
 		header := r.Header.Get("Authorization")
 		if header == "" {
+			if cookie := httpapi.SessionCookie(r); cookie != "" {
+				// Routes read the token from the header too (logout, for one).
+				header = "Bearer " + cookie
+				r.Header.Set("Authorization", header)
+			}
+		}
+		if header == "" {
 			httpapi.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing Authorization header")
 			return
 		}

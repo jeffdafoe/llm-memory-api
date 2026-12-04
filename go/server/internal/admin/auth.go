@@ -47,14 +47,15 @@ func usernameField(f httpapi.Fields) (username string, given, isString bool) {
 }
 
 type loginResponse struct {
-	SessionToken string                    `json:"session_token"`
+	SessionToken string                    `json:"session_token,omitempty"`
 	ExpiresAt    string                    `json:"expires_at"`
 	User         httpapi.User              `json:"user"`
 	Permissions  permissions.PermissionMap `json:"permissions"`
 }
 
 // login is POST /admin/login: a dashboard password login that creates a
-// web session.
+// web session. A page asks for the session in a cookie ("cookie": true); any
+// other caller gets the token in the answer and sends it as a Bearer token.
 func (rt *Routes) login(w http.ResponseWriter, r *http.Request) {
 	f, ok := httpapi.BodyFields(r)
 	if !ok {
@@ -141,8 +142,13 @@ func (rt *Routes) login(w http.ResponseWriter, r *http.Request) {
 		rt.fail(w, "Admin login error", "Login failed", err)
 		return
 	}
+	answered := token
+	if f.Truthy("cookie") {
+		httpapi.SetSessionCookie(w, token)
+		answered = ""
+	}
 	if err := httpapi.WriteJSON(w, http.StatusOK, loginResponse{
-		SessionToken: token,
+		SessionToken: answered,
 		ExpiresAt:    jsutil.DateISO(expiresAt),
 		User:         httpapi.User{ID: account.ID, Username: account.Name},
 		Permissions:  perms,
@@ -166,6 +172,7 @@ func (rt *Routes) logout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	httpapi.SetSessionCookie(w, "")
 	rt.LogAdmin("logout", logger.Fields{{Key: "user_id", Value: user.ID}})
 	httpapi.WriteJSON(w, http.StatusOK, map[string]string{"message": "Logged out"})
 }

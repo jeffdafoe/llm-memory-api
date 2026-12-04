@@ -12,6 +12,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsonutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 )
@@ -90,7 +91,11 @@ func (h *Hub) ServeUpgrade(w http.ResponseWriter, r *http.Request) {
 
 	var viewer Viewer
 	ok := false
-	if token := bearerToken(r); token != "" && h.Validate != nil {
+	token := bearerToken(r)
+	if token == "" {
+		token = httpapi.SessionCookie(r)
+	}
+	if token != "" && h.Validate != nil {
 		viewer, ok = h.Validate(r.Context(), token)
 	}
 	if !ok {
@@ -119,7 +124,8 @@ func (h *Hub) ServeUpgrade(w http.ResponseWriter, r *http.Request) {
 		Subprotocols: subprotocols,
 		// ws has no origin check (no verifyClient), and the token is the
 		// credential. A page on another site cannot send it: the browser
-		// only sends the subprotocols the page itself passes to WebSocket().
+		// only sends the subprotocols the page itself passes to WebSocket(),
+		// and SessionCookie refuses another site's Origin.
 		InsecureSkipVerify: true,
 		// Any pong marks the client alive, solicited or not, as in ws. The
 		// callback runs on the reader goroutine (serve), which starts after

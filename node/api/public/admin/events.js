@@ -1,11 +1,10 @@
 // events.js — WebSocket client for real-time admin events.
-// Connects to /admin/ws with Bearer token via Sec-WebSocket-Protocol.
+// Connects to /admin/ws. The browser sends the login cookie with the request.
 // Auto-reconnects with exponential backoff on disconnect.
 
 function createEventsModule() {
     let ws = null;
-    let token = null;
-    let intentionalClose = false;
+    let intentionalClose = true; // until connect()
     let reconnectDelay = 1000;
     let reconnectTimer = null;
     const MAX_RECONNECT_DELAY = 30000;
@@ -19,8 +18,7 @@ function createEventsModule() {
         return protocol + '//' + location.host + '/admin/ws';
     }
 
-    function connect(sessionToken) {
-        token = sessionToken;
+    function connect() {
         intentionalClose = false;
         openConnection();
     }
@@ -40,11 +38,7 @@ function createEventsModule() {
             ws = null;
         }
 
-        if (!token) return;
-
-        // Pass the admin token via the Sec-WebSocket-Protocol header.
-        // The server expects ['bearer', '<token>'] as subprotocols.
-        ws = new WebSocket(getWsUrl(), ['bearer', token]);
+        ws = new WebSocket(getWsUrl());
 
         ws.onopen = () => {
             // Reset backoff on successful connection
@@ -114,7 +108,7 @@ function createEventsModule() {
             clearReconnectTimer();
         } else {
             // Tab visible — if we're disconnected and should be connected, reconnect now
-            if (!ws && token && !intentionalClose) {
+            if (!ws && !intentionalClose) {
                 reconnectDelay = 1000; // Reset backoff on visibility restore
                 openConnection();
             }
