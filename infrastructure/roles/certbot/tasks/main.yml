@@ -1,10 +1,27 @@
 ---
+# Certificates are obtained and renewed through nginx (certbot's nginx
+# authenticator): for each challenge certbot adds a temporary location to the
+# running nginx and reloads it, so nginx keeps port 80 the whole time. certbot
+# renews with the authenticator it recorded when the certificate was obtained.
+# A certificate obtained with --standalone would renew with standalone, which
+# must bind port 80 itself, and nginx holds that port: the renewal fails and
+# the certificate expires.
 - name: Install certbot
   apt:
     name:
       - certbot
       - python3-certbot-nginx
+      # The nginx role writes the site, and the site needs these
+      # certificates. So on a first install nginx comes from here, with the
+      # package's default site, which is enough for the challenges.
+      - nginx
     state: present
+
+- name: Ensure nginx is running for the challenges
+  service:
+    name: nginx
+    state: started
+    enabled: yes
 
 - name: Check if SSL certificates exist
   stat:
@@ -12,18 +29,12 @@
   register: ssl_certs
   loop: "{{ server_name_list }}"
 
-- name: Stop nginx for initial cert generation
-  service:
-    name: nginx
-    state: stopped
-  when: ssl_certs.results | selectattr('stat.exists', 'equalto', false) | list | length > 0
-  ignore_errors: yes
-
 - name: Generate SSL certificates
   command: >
-    certbot certonly --standalone
+    certbot certonly --nginx
     --non-interactive --agree-tos
     --email {{ certbot_email }}
+    --cert-name {{ item.item }}
     -d {{ item.item }} -d www.{{ item.item }}
   when: not item.stat.exists
   loop: "{{ ssl_certs.results }}"
@@ -42,10 +53,5 @@
   args:
     creates: /etc/letsencrypt/ssl-dhparams.pem
 
-- name: Configure certbot auto-renewal timer
-  cron:
-    name: "certbot renewal"
-    minute: "0"
-    hour: "4"
-    day: "*/7"
-    job: "certbot renew --quiet --deploy-hook 'systemctl reload nginx'"
+- name: Set up certificate renewal
+  include_tasks: renewal.yml

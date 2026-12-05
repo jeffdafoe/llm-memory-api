@@ -25,6 +25,13 @@
     - name: Set the journal retention period
       include_tasks: ../roles/common/tasks/journald-retention.yml
 
+    # The rest of the certbot role runs only from setup.yml, as above. This
+    # part moves a certificate that an earlier install obtained with
+    # --standalone (which cannot renew while nginx runs) to nginx.
+    - name: Set up certificate renewal
+      include_tasks: ../roles/certbot/tasks/renewal.yml
+      when: deploy_environment == 'production'
+
   # memory-api-go downloads the CI build (Go server and admin UI) before the
   # Node deploy, so a missing or corrupt build stops the deploy before
   # anything of Node's changes and before migrations, not halfway through.
