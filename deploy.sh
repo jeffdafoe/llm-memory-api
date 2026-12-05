@@ -18,6 +18,17 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
+# One deploy, install or reinstall at a time: two runs of the playbooks race
+# on the same files (two deploys at once once left the admin UI empty). The
+# lock is released when the last copy of fd 9 closes: when this script exits,
+# unless a process it started still runs. Services start through systemd and
+# do not inherit it. install.sh and reinstall.sh take the same lock.
+exec 9>/run/llm-memory-api-deploy.lock
+if ! flock -n 9; then
+    echo "Another llm-memory-api deploy, install or reinstall is running"
+    exit 1
+fi
+
 # Ensure PostgreSQL is running (fix missing conf.d, stale PID, etc.)
 if ! pg_lsclusters -h | grep -q 'online'; then
     echo -e "\033[1;33mPostgreSQL is not running — attempting recovery...\033[0m"
@@ -39,7 +50,9 @@ if ! pg_lsclusters -h | grep -q 'online'; then
     # Start PostgreSQL
     PG_VER=$(pg_lsclusters -h | awk '{print $1}')
     PG_NAME=$(pg_lsclusters -h | awk '{print $2}')
-    pg_ctlcluster "$PG_VER" "$PG_NAME" start
+    # 9>&-: a database server started from here must not inherit, and so
+    # hold, the deploy lock.
+    pg_ctlcluster "$PG_VER" "$PG_NAME" start 9>&-
     sleep 2
     if pg_lsclusters -h | grep -q 'online'; then
         echo -e "\033[1;32m  PostgreSQL recovered.\033[0m"
