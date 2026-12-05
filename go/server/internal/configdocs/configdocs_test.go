@@ -99,6 +99,7 @@ func TestParseSeedRefusesWhatItDoesNotUnderstand(t *testing.T) {
 		"second insert spelled differently": head + "('a', '1', 'x');\n" +
 			"insert  into public.\"config\"(key, value, description) values ('b', '1', 'x');",
 		"only a differently spelled insert": "INSERT INTO public.config (key, value, description) VALUES ('a', '1', 'x');",
+		"second insert with ONLY":           head + "('a', '1', 'x');\nINSERT INTO ONLY config (key, value, description) VALUES ('b', '1', 'x');",
 	}
 	for name, sql := range cases {
 		if _, err := ParseSeed(sql); err == nil {
@@ -112,6 +113,7 @@ func TestParseSeedRefusesWhatItDoesNotUnderstand(t *testing.T) {
 func TestParseSeedSeesOnlyRealSQL(t *testing.T) {
 	sql := "-- INSERT INTO config (key, value, description) VALUES ('old', '1', 'x');\n" +
 		"/* INSERT INTO config (key, value, description) VALUES ('older', '1', 'x'); */\n" +
+		"/* outer /* nested */ INSERT INTO config (key, value, description) VALUES ('nested', '1', 'x'); */\n" +
 		"INSERT INTO templates VALUES (E'it\\'s INSERT INTO config (key, value, description) VALUES', 'INSERT INTO config');\n" +
 		"INSERT INTO config (key, value, description) VALUES\n" +
 		"    -- a comment between rows\n" +
@@ -173,6 +175,7 @@ func TestDescriptionsRenderAsWrittenText(t *testing.T) {
 		"{{backup_retention_days}} and first_* and ~~not struck~~ and a|b",
 		"[not a link](x) and ![not an image](y) and `not code`",
 		`back\slash and trailing backslash\`,
+		`escaped-looking \! and \* and \\ stay as typed`,
 		"    indented text",
 	} {
 		var out bytes.Buffer

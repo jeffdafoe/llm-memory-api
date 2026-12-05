@@ -40,12 +40,22 @@ var dynamicReads = map[string]string{
 }
 
 // sqlReads are the functions allowed to read the config table with SQL
-// instead of through the store, as "package.Function". Each may hold one
-// such query.
+// instead of through the store, as "package.Function", each with the one
+// query it may hold, exactly as the server sends it. A changed query fails
+// the test, so whoever changes it checks which keys it now reads.
 var sqlReads = map[string]string{
-	"config.Load":       "loads every row into the store",
-	"admin.configList":  "lists every row for the dashboard",
-	"agent.agentConfig": "reads the keys in agentConfigKeys, which this test checks",
+	// Loads every row into the store.
+	"config.Load": "SELECT key, value FROM config",
+	// Lists every row for the dashboard.
+	"admin.configList": "SELECT key, value, description FROM config ORDER BY key",
+	// Reads the keys in agentConfigKeys ($1), which this test checks.
+	"agent.agentConfig": "SELECT key, value FROM config WHERE key = ANY($1)",
+}
+
+// sqlRef is one constant string that holds SQL on the config table.
+type sqlRef struct {
+	pos  token.Position
+	text string
 }
 
 // fromConfig finds SQL that reads the config table, in any spelling of the
@@ -81,18 +91,7 @@ func TestEveryReadKeyHasASeedRow(t *testing.T) {
 		}
 		problems = append(problems, e.String())
 	}
-	for fn, positions := range s.sqlFns {
-		if _, ok := sqlReads[fn]; !ok {
-			problems = append(problems, fmt.Sprintf("%s: %s reads the config table with SQL; read keys through config.Store, or add the function to sqlReads in this test", positions[0], fn))
-		} else if len(positions) > 1 {
-			problems = append(problems, fmt.Sprintf("%s: %s has %d queries on the config table; sqlReads allows one", positions[1], fn, len(positions)))
-		}
-	}
-	for fn := range sqlReads {
-		if _, ok := s.sqlFns[fn]; !ok {
-			problems = append(problems, fmt.Sprintf("sqlReads names %s, which no longer reads the config table; remove it", fn))
-		}
-	}
+	problems = append(problems, checkSQL(s.sqlFns, sqlReads)...)
 	for fn := range dynamicReads {
 		if !usedDynamic[fn] {
 			problems = append(problems, fmt.Sprintf("dynamicReads names %s, which has no config read the test cannot work out; remove it", fn))
@@ -118,6 +117,29 @@ func TestEveryReadKeyHasASeedRow(t *testing.T) {
 		t.Error(p)
 	}
 	t.Logf("checked %d config keys read in Go code", len(keys))
+}
+
+// checkSQL compares the SQL on the config table found in each function with
+// the allowed query per function.
+func checkSQL(found map[string][]sqlRef, allowed map[string]string) []string {
+	var problems []string
+	for fn, queries := range found {
+		want, ok := allowed[fn]
+		switch {
+		case !ok:
+			problems = append(problems, fmt.Sprintf("%s: %s reads the config table with SQL; read keys through config.Store, or add the function and its query to sqlReads in this test", queries[0].pos, fn))
+		case len(queries) > 1:
+			problems = append(problems, fmt.Sprintf("%s: %s has %d queries on the config table; sqlReads allows one", queries[1].pos, fn, len(queries)))
+		case queries[0].text != want:
+			problems = append(problems, fmt.Sprintf("%s: %s's query on the config table changed to %q; check the keys it reads, then update sqlReads in this test", queries[0].pos, fn, queries[0].text))
+		}
+	}
+	for fn := range allowed {
+		if _, ok := found[fn]; !ok {
+			problems = append(problems, fmt.Sprintf("sqlReads names %s, which no longer reads the config table; remove it", fn))
+		}
+	}
+	return problems
 }
 
 // exprRef is an expression with the package and the function it is in.
@@ -167,9 +189,9 @@ type scanner struct {
 
 	params      map[*types.Var]paramRef
 	calls       map[types.Object][]callRef
-	uses        map[types.Object]int // every use of a function or variable
-	callUses    map[types.Object]int // the uses that are the callee of a call
-	rangeValues map[*types.Var]exprRef
+	uses        map[types.Object]int     // every use of a function or variable
+	callUses    map[types.Object]int     // the uses that are the callee of a call
+	rangeValues map[*types.Var][]exprRef // every range a variable takes values from
 	// assigns holds every expression assigned to a variable. A nil expr
 	// means an assignment the test cannot follow (a multi-value call or an
 	// operator such as +=).
@@ -178,10 +200,10 @@ type scanner struct {
 	// or whose address is taken.
 	mutated map[*types.Var]token.Position
 
-	reads    []exprRef                   // the key argument of each config read
-	readSels map[*ast.SelectorExpr]bool  // read-method selections that are reads
-	errs     []evalError                 // read methods used in a way the test cannot follow
-	sqlFns   map[string][]token.Position // functions with SQL on the config table
+	reads    []exprRef                  // the key argument of each config read
+	readSels map[*ast.SelectorExpr]bool // read-method selections that are reads
+	errs     []evalError                // read methods used in a way the test cannot follow
+	sqlFns   map[string][]sqlRef        // functions with SQL on the config table
 	visiting map[*types.Var]bool
 }
 
@@ -207,11 +229,11 @@ func loadScanner(t *testing.T, dir, configPath string) *scanner {
 		calls:       map[types.Object][]callRef{},
 		uses:        map[types.Object]int{},
 		callUses:    map[types.Object]int{},
-		rangeValues: map[*types.Var]exprRef{},
+		rangeValues: map[*types.Var][]exprRef{},
 		assigns:     map[*types.Var][]exprRef{},
 		mutated:     map[*types.Var]token.Position{},
 		readSels:    map[*ast.SelectorExpr]bool{},
-		sqlFns:      map[string][]token.Position{},
+		sqlFns:      map[string][]sqlRef{},
 		visiting:    map[*types.Var]bool{},
 	}
 	for _, pkg := range pkgs {
@@ -306,6 +328,14 @@ func rootVar(pkg *packages.Package, e ast.Expr) *types.Var {
 	}
 }
 
+// sliceBase is x for x[a:b], so that a re-slice counts as sharing x.
+func sliceBase(e ast.Expr) ast.Expr {
+	if s, ok := e.(*ast.SliceExpr); ok {
+		return s.X
+	}
+	return e
+}
+
 // callee strips parentheses and generic instantiation from a call's
 // function: (f)(x), f[T](x), x.m[T](x).
 func callee(e ast.Expr) ast.Expr {
@@ -329,8 +359,8 @@ func (s *scanner) index(pkg *packages.Package, fn string, root ast.Node) {
 	ast.Inspect(root, func(n ast.Node) bool {
 		if e, ok := n.(ast.Expr); ok {
 			if tv, ok := pkg.TypesInfo.Types[e]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
-				if fromConfig.MatchString(constant.StringVal(tv.Value)) {
-					s.sqlFns[fn] = append(s.sqlFns[fn], pkg.Fset.Position(e.Pos()))
+				if text := constant.StringVal(tv.Value); fromConfig.MatchString(text) {
+					s.sqlFns[fn] = append(s.sqlFns[fn], sqlRef{pos: pkg.Fset.Position(e.Pos()), text: text})
 				}
 				// A constant's parts are constants too; count it once.
 				return false
@@ -348,7 +378,7 @@ func (s *scanner) index(pkg *packages.Package, fn string, root ast.Node) {
 		case *ast.RangeStmt:
 			if id, ok := n.Value.(*ast.Ident); ok {
 				if v := varOf(pkg, id); v != nil {
-					s.rangeValues[v] = exprRef{expr: n.X, pkg: pkg, fn: fn}
+					s.rangeValues[v] = append(s.rangeValues[v], exprRef{expr: n.X, pkg: pkg, fn: fn})
 				}
 			}
 		case *ast.AssignStmt:
@@ -443,6 +473,20 @@ func (s *scanner) isReadMethod(pkg *packages.Package, e *ast.SelectorExpr, sel *
 }
 
 func (s *scanner) indexAssign(pkg *packages.Package, fn string, lhs, rhs []ast.Expr, plain bool) {
+	// alias := keys shares keys' backing array (or map, or pointee): a
+	// write through alias changes keys, so keys counts as changed.
+	for _, r := range rhs {
+		t := pkg.TypesInfo.TypeOf(r)
+		if t == nil {
+			continue
+		}
+		switch t.Underlying().(type) {
+		case *types.Slice, *types.Map, *types.Pointer:
+			if v := rootVar(pkg, sliceBase(r)); v != nil {
+				s.mutated[v] = pkg.Fset.Position(r.Pos())
+			}
+		}
+	}
 	for i, l := range lhs {
 		id, ok := l.(*ast.Ident)
 		if !ok {
@@ -524,7 +568,7 @@ func (s *scanner) evalVar(v *types.Var, ref exprRef, depth int) ([]found, []eval
 		return failAt(ref, "%s depends on itself", v.Name())
 	}
 	if pos, ok := s.mutated[v]; ok {
-		return failAt(ref, "%s is changed through an index, field or pointer at %s", v.Name(), pos)
+		return failAt(ref, "%s is changed or shared at %s", v.Name(), pos)
 	}
 	s.visiting[v] = true
 	defer delete(s.visiting, v)
@@ -536,9 +580,9 @@ func (s *scanner) evalVar(v *types.Var, ref exprRef, depth int) ([]found, []eval
 		errs = append(errs, e...)
 	}
 	p, isParam := s.params[v]
-	r, isRange := s.rangeValues[v]
+	ranges := s.rangeValues[v]
 	assigned := s.assigns[v]
-	if !isParam && !isRange && len(assigned) == 0 {
+	if !isParam && len(ranges) == 0 && len(assigned) == 0 {
 		return failAt(ref, "%s has no value the test can see", v.Name())
 	}
 	if isParam {
@@ -560,7 +604,8 @@ func (s *scanner) evalVar(v *types.Var, ref exprRef, depth int) ([]found, []eval
 			collect(s.eval(exprRef{expr: c.call.Args[index], pkg: c.pkg, fn: c.fn}, depth+1))
 		}
 	}
-	if isRange {
+	// for _, k = range ... can give one variable several ranges.
+	for _, r := range ranges {
 		elements, why := s.elements(r)
 		if why != "" {
 			collect(failAt(ref, "%s ranges over %s", v.Name(), why))
@@ -593,10 +638,10 @@ func (s *scanner) evalField(e *ast.SelectorExpr, ref exprRef, depth int) ([]foun
 	if !ok {
 		return failAt(ref, "%s.%s is not a field of a variable", id.Name, e.Sel.Name)
 	}
-	r, ok := s.rangeValues[v]
-	if !ok || len(s.assigns[v]) > 0 {
-		return failAt(ref, "%s is not only a range value", id.Name)
+	if len(s.rangeValues[v]) != 1 || len(s.assigns[v]) > 0 {
+		return failAt(ref, "%s is not only the value of one range", id.Name)
 	}
+	r := s.rangeValues[v][0]
 	if pos, changed := s.mutated[v]; changed {
 		return failAt(ref, "%s is changed at %s", id.Name, pos)
 	}

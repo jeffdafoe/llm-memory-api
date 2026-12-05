@@ -66,6 +66,12 @@ func Use(s *config.Store, g Getter, w wrapper, mode string) {
 		key = "k_local_b"
 	}
 	s.Get(key)
+	var k string
+	for _, k = range []string{"k_range_first"} {
+		s.Get(k)
+	}
+	for _, k = range []string{"k_range_second"} {
+	}
 }
 `,
 	"bad/bad.go": `package bad
@@ -101,6 +107,15 @@ var mutKeys = []string{"k_ok"}
 func Mutated(s *config.Store) {
 	mutKeys[0] = "k_missing"
 	for _, k := range mutKeys {
+		s.Get(k)
+	}
+}
+
+func Aliased(s *config.Store) {
+	keys := []string{"k_ok"}
+	alias := keys
+	alias[0] = "k_missing"
+	for _, k := range keys {
 		s.Get(k)
 	}
 }
@@ -159,7 +174,8 @@ func TestScannerOnFixture(t *testing.T) {
 	want := []string{
 		"k_closure", "k_const", "k_embedded", "k_generic", "k_helper",
 		"k_iface", "k_kind_a", "k_kind_b", "k_literal", "k_local_a", "k_local_b",
-		"k_method_expr", "k_ok", "k_pair_p1", "k_pair_p2", "k_whole",
+		"k_method_expr", "k_ok", "k_pair_p1", "k_pair_p2", "k_range_first",
+		"k_range_second", "k_whole",
 	}
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("keys:\n got  %v\n want %v", got, want)
@@ -171,6 +187,7 @@ func TestScannerOnFixture(t *testing.T) {
 		"bad.aliasHelper", // called directly and through an alias
 		"bad.reassigned",  // key changed before the read
 		"bad.Mutated",     // keys[0] = ...
+		"bad.Aliased",     // alias := keys; alias[0] = ...
 		"bad.Sparse",      // [2]string with one element
 		"bad.NeverCalled", // a parameter with no caller
 		"bad.FromCall",    // a key computed by a call
@@ -184,5 +201,29 @@ func TestScannerOnFixture(t *testing.T) {
 		if len(s.sqlFns[fn]) != 1 {
 			t.Errorf("SQL on the config table in %s: found %d, want 1", fn, len(s.sqlFns[fn]))
 		}
+	}
+}
+
+// TestCheckSQL: an allowed function whose query is replaced, or joined by a
+// second one, fails; so does an unknown function and a stale entry.
+func TestCheckSQL(t *testing.T) {
+	allowed := map[string]string{"a.f": "SELECT key, value FROM config WHERE key = ANY($1)", "a.gone": "SELECT 1 FROM config"}
+	found := map[string][]sqlRef{
+		"a.f":     {{text: "SELECT value FROM config WHERE key = 'k_missing'"}},
+		"a.other": {{text: "SELECT value FROM config"}},
+	}
+	problems := strings.Join(checkSQL(found, allowed), "\n")
+	for _, want := range []string{"a.f's query on the config table changed", "a.other reads the config table", "sqlReads names a.gone"} {
+		if !strings.Contains(problems, want) {
+			t.Errorf("no problem %q in:\n%s", want, problems)
+		}
+	}
+	found["a.f"] = []sqlRef{{text: allowed["a.f"]}, {text: allowed["a.f"]}}
+	if !strings.Contains(strings.Join(checkSQL(found, allowed), "\n"), "has 2 queries") {
+		t.Error("a second query in an allowed function was not reported")
+	}
+	found = map[string][]sqlRef{"a.f": {{text: allowed["a.f"]}}, "a.gone": {{text: allowed["a.gone"]}}}
+	if p := checkSQL(found, allowed); len(p) != 0 {
+		t.Errorf("unexpected problems: %v", p)
 	}
 }

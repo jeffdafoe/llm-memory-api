@@ -201,7 +201,7 @@ func writeFenced(b *strings.Builder, s string) {
 // Markdown (CommonMark plus GitHub's extensions) reads plain text, with its
 // backslash escape.
 var markdownPunctuation = strings.NewReplacer(
-	`\`, `\`,
+	`\`, `\\`,
 	"*", `\*`,
 	"_", `\_`,
 	"<", `\<`,

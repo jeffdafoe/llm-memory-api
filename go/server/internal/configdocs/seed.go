@@ -29,7 +29,7 @@ var configHeader = regexp.MustCompile(`(?i)^insert\s+into\s+config\s*\(\s*key\s*
 // anyConfigInsert finds any INSERT into the config table, however it is
 // spelled, so that a second or differently written one is refused rather than
 // left out of the page.
-var anyConfigInsert = regexp.MustCompile(`(?i)\binsert\s+into\s+(?:"?public"?\s*\.\s*)?"?config"?(?:\s|\(|$)`)
+var anyConfigInsert = regexp.MustCompile(`(?i)\binsert\s+into\s+(?:only\s+)?(?:"?public"?\s*\.\s*)?"?config"?(?:\s|\(|$)`)
 
 // ParseSeed returns the config rows of seed.sql in the order they are
 // written. It reads only the INSERT INTO config statement, and it fails on
@@ -118,12 +118,27 @@ func maskSQL(sql string) (string, error) {
 			blank(i, i+end)
 			i += end
 		case strings.HasPrefix(sql[i:], "/*"):
-			end := strings.Index(sql[i+2:], "*/")
-			if end < 0 {
+			// PostgreSQL block comments nest.
+			depth, j := 0, i
+			for j < len(sql) {
+				if strings.HasPrefix(sql[j:], "/*") {
+					depth++
+					j += 2
+				} else if strings.HasPrefix(sql[j:], "*/") {
+					depth--
+					j += 2
+					if depth == 0 {
+						break
+					}
+				} else {
+					j++
+				}
+			}
+			if depth != 0 {
 				return "", fmt.Errorf("seed.sql has an unterminated /* comment")
 			}
-			blank(i, i+2+end+2)
-			i += 2 + end + 2
+			blank(i, j)
+			i = j
 		case sql[i] == '$' && i+1 < len(sql) && (sql[i+1] == '$' || isIdentStart(sql[i+1])):
 			return "", fmt.Errorf("seed.sql uses a dollar-quoted string, which the docs generator does not read")
 		case sql[i] == '\'':
