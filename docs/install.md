@@ -122,13 +122,15 @@ The server also has its own cleanup job (`cleanup_cron_schedule`, default 05:00 
 
 The install gets a Let's Encrypt certificate for each host name and its `www.` name. certbot gets it through nginx, so nginx continues to run. The certbot package's timer (`certbot.timer`) runs two times a day and renews each certificate some weeks before it expires. nginx reloads after each renewal.
 
-To make sure that renewal works, run:
+To make sure that a renewal can pass the Let's Encrypt check, run:
 
 ```bash
 sudo certbot renew --dry-run
 ```
 
-The dry run must end with no failures.
+The dry run must end with no failures. It does not save a certificate or reload nginx.
+
+An older version of the install got the first certificate with certbot's standalone method, which cannot renew while nginx runs. If your server was installed that way, the next `deploy.sh` gets the certificate again through nginx.
 
 To add a host name, run `reinstall.sh` and add the name to the list.
 

@@ -12,8 +12,8 @@
       - certbot
       - python3-certbot-nginx
       # The nginx role writes the site, and the site needs these
-      # certificates. So on a first install nginx comes from here, with
-      # Debian's default site, which is enough for the challenges.
+      # certificates. So on a first install nginx comes from here, with the
+      # package's default site, which is enough for the challenges.
       - nginx
     state: present
 
@@ -41,30 +41,6 @@
   loop_control:
     label: "{{ item.item }}"
 
-# Earlier installs obtained the first certificate with --standalone.
-- name: Find certificates that renew through the standalone authenticator
-  command: grep -qx 'authenticator = standalone' /etc/letsencrypt/renewal/{{ item }}.conf
-  register: standalone_renewals
-  loop: "{{ server_name_list }}"
-  changed_when: false
-  failed_when: standalone_renewals.rc > 1
-
-# Obtaining the certificate again is how certbot before 2.3 (no "certbot
-# reconfigure") changes a renewal's authenticator. nginx keeps serving the old
-# certificate until it reloads, and the old one expires before the new one is
-# due for renewal, so the deploy hook reloads nginx now.
-- name: Move those certificates to the nginx authenticator
-  command: >
-    certbot certonly --nginx
-    --non-interactive --force-renewal
-    --cert-name {{ item.item }}
-    -d {{ item.item }} -d www.{{ item.item }}
-    --deploy-hook 'systemctl reload nginx'
-  when: item.rc == 0
-  loop: "{{ standalone_renewals.results }}"
-  loop_control:
-    label: "{{ item.item }}"
-
 - name: Ensure Let's Encrypt SSL options file exists
   command: >
     curl -sSL https://raw.githubusercontent.com/certbot/certbot/master/certbot-nginx/certbot_nginx/_internal/tls_configs/options-ssl-nginx.conf
@@ -77,30 +53,5 @@
   args:
     creates: /etc/letsencrypt/ssl-dhparams.pem
 
-# nginx reads certificate files only when it starts or reloads. A certificate
-# obtained with --nginx also records nginx as its installer, which reloads
-# nginx after a renewal; this hook does not depend on that. certbot runs every
-# script in this directory after it renews any certificate, whatever started
-# the renewal.
-- name: Reload nginx after each renewal
-  copy:
-    dest: /etc/letsencrypt/renewal-hooks/deploy/reload-nginx
-    mode: '0755'
-    content: |
-      #!/bin/sh
-      # Managed by Ansible (roles/certbot/tasks/main.yml).
-      systemctl reload nginx
-
-# The certbot package's timer runs "certbot renew" twice a day, and certbot
-# renews a certificate 30 days before it expires. The weekly cron job that
-# this role used to add only repeated that.
-- name: Remove the old weekly renewal cron job
-  cron:
-    name: "certbot renewal"
-    state: absent
-
-- name: Ensure the certbot renewal timer is on
-  systemd:
-    name: certbot.timer
-    state: started
-    enabled: yes
+- name: Set up certificate renewal
+  include_tasks: renewal.yml

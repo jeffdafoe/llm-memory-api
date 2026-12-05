@@ -1,0 +1,75 @@
+---
+# Renewal setup for the certificates in server_name_list. main.yml runs this
+# after it obtains them, and deploy.yml runs it on every deploy, so a server
+# set up by an earlier version of this role is fixed by its next deploy.
+
+# A server set up before also has the nginx plugin (the role installed it
+# then); this keeps the file independent of that.
+- name: Install the certbot nginx plugin
+  apt:
+    name: python3-certbot-nginx
+    state: present
+
+# Earlier versions of this role obtained the first certificate with
+# --standalone. certbot writes "authenticator = standalone"; its config parser
+# also accepts other spacing. A missing renewal config fails the play: the
+# certificate cannot renew without it.
+- name: Find certificates that renew through the standalone authenticator
+  command: >
+    grep -Eq '^[[:space:]]*authenticator[[:space:]]*=[[:space:]]*standalone[[:space:]]*$'
+    /etc/letsencrypt/renewal/{{ item }}.conf
+  register: standalone_renewals
+  loop: "{{ server_name_list }}"
+  changed_when: false
+  failed_when: standalone_renewals.rc > 1
+
+# Obtaining the certificate again is how certbot before 2.3 (no "certbot
+# reconfigure") changes a renewal's authenticator.
+- name: Move those certificates to the nginx authenticator
+  command: >
+    certbot certonly --nginx
+    --non-interactive --force-renewal
+    --cert-name {{ item.item }}
+    -d {{ item.item }} -d www.{{ item.item }}
+  when: item.rc == 0
+  loop: "{{ standalone_renewals.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  register: moved_renewals
+
+# nginx keeps serving the old certificate until it reloads, and the old one
+# expires before the new one is due for renewal. If this reload fails, the
+# play stops here: fix nginx and reload it by hand, because the next run finds
+# nothing left to move and does not reload.
+- name: Reload nginx so it serves the new certificates
+  service:
+    name: nginx
+    state: reloaded
+  when: moved_renewals is changed
+
+# nginx reads certificate files only when it starts or reloads. A certificate
+# obtained with --nginx also records nginx as its installer, which reloads
+# nginx after a renewal; this hook does not depend on that. certbot runs every
+# script in this directory after "certbot renew" renews any certificate.
+- name: Reload nginx after each renewal
+  copy:
+    dest: /etc/letsencrypt/renewal-hooks/deploy/reload-nginx
+    mode: '0755'
+    content: |
+      #!/bin/sh
+      # Managed by Ansible (roles/certbot/tasks/renewal.yml).
+      systemctl reload nginx
+
+# The certbot package's timer runs "certbot renew" twice a day, and certbot
+# renews each certificate when it comes near its expiry. The weekly cron job
+# that this role used to add only repeated that.
+- name: Remove the old weekly renewal cron job
+  cron:
+    name: "certbot renewal"
+    state: absent
+
+- name: Ensure the certbot renewal timer is on
+  systemd:
+    name: certbot.timer
+    state: started
+    enabled: yes
