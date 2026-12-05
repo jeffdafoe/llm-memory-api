@@ -72,6 +72,11 @@ var groups = []group{
 		title:    "Virtual agents",
 		prefixes: []string{"virtual_agent_"},
 	},
+	{
+		title:    "OpenRouter host ranking",
+		intro:    "For virtual agents on OpenRouter whose configuration sets `\"auto_rank\": true` in its `provider` object: the server orders the hosts for each call by health and price.",
+		prefixes: []string{"provider_rank_"},
+	},
 }
 
 const otherTitle = "Other settings"
