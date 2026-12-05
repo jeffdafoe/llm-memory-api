@@ -298,8 +298,23 @@ func openrouterCreateCall(p *Providers, model, apiKey string, configuration any)
 		// Provider routing (configuration.provider, OpenRouter's own field)
 		// pins the upstream host so prompt-prefix caching stays warm. Only a
 		// plain object is sent.
+		//
+		// With "auto_rank": true the configured order is the agent's allowed
+		// hosts, and the ranker (openrouter_rank.go) picks the order for this
+		// call. auto_rank is ours, so it is never sent to OpenRouter.
+		var rankedPreference, rankedOrder []string
 		if routing, ok := member(conf, "provider").(*object); ok {
-			body.Set("provider", routing)
+			sent := routing
+			if routing.Has("auto_rank") {
+				sent = routing.Clone()
+				sent.Delete("auto_rank")
+				if preference, ok := rankPreference(routing); ok && p.rankSettings().enabled {
+					rankedPreference = preference
+					rankedOrder = p.rankOrder(model, preference)
+					sent.Set("order", stringsToValues(rankedOrder, len(rankedOrder)))
+				}
+			}
+			body.Set("provider", sent)
 		}
 
 		p.logProvider("api-call", logger.Fields{{Key: "provider", Value: "openrouter"}, {Key: "model", Value: model}, {Key: "tools", Value: useTools}})
@@ -382,6 +397,10 @@ func openrouterCreateCall(p *Providers, model, apiKey string, configuration any)
 				usage.ServedBy = &t
 				servedBy = t
 			}
+		}
+		if rankedOrder != nil {
+			served, _ := servedBy.(string)
+			p.rankObserve(model, rankedPreference, rankedOrder, served, usage, costSource == "billed" && cost != nil)
 		}
 
 		toolCalls, err := chatToolCalls(p, "openrouter", model, "((choice.message && choice.message.tool_calls) || []).filter", message, true, opts)

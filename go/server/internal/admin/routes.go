@@ -124,6 +124,7 @@ func (rt *Routes) Register(mux *httpapi.RawMux) {
 	rt.Handle(mux, "/admin/agents/update", "agents", "write", "agents-update", rt.agentsUpdate)
 	rt.Handle(mux, "/admin/agents/usage", "agents", "read", "agents-usage", rt.agentsUsage)
 	rt.Handle(mux, "/admin/agents/call-detail", "agents", "read", "agents-call-detail", rt.agentsCallDetail)
+	rt.Handle(mux, "/admin/agents/provider-rank", "agents", "read", "agents-provider-rank", rt.agentsProviderRank)
 
 	rt.Handle(mux, "/admin/templates/list", "templates", "read", "templates-list", rt.templatesList)
 	rt.Handle(mux, "/admin/templates/read", "templates", "read", "templates-read", rt.templatesRead)
