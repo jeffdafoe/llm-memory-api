@@ -408,6 +408,38 @@ func TestRankLateTrialFallbackStillFailsTheTrial(t *testing.T) {
 	}
 }
 
+// A trial's samples count only when it finishes: while a warm-up slot is
+// still out, another ladder of the same model must not promote the host, and
+// a late fallback must leave no samples behind.
+func TestRankUnfinishedTrialDoesNotLeakToOtherLadders(t *testing.T) {
+	f := newRankFixture(t, nil)
+	measureDeepInfra(t, f)
+	other := []string{"deepinfra", "sail-research", "ambient"}
+	f.call(other, "DeepInfra", 1000, 0.001)
+	var orders [][]string
+	var tickets []rankTicket
+	for i := 0; i < 20; i++ {
+		o, tk := f.dispatch(deepinfraFirst)
+		orders, tickets = append(orders, o), append(tickets, tk)
+	}
+	// Every slot but warm-up slot 0 answers, cheap.
+	for i := 1; i < 20; i++ {
+		f.answer(deepinfraFirst, orders[i], tickets[i], "Sail Research", 1000, 0.0003)
+	}
+	if h := f.host(t, other, "sail-research"); h.Samples != 0 {
+		t.Fatalf("trial samples published early: %+v", h)
+	}
+	f.call(other, "DeepInfra", 1000, 0.001)
+	if st := f.ladder(t, other); st.Head != "deepinfra" {
+		t.Fatalf("other ladder promoted the trial host: %+v", st)
+	}
+	// The warm-up slot falls back late: the trial fails, nothing is kept.
+	f.answer(deepinfraFirst, orders[0], tickets[0], "DeepInfra", 1000, 0.001)
+	if h := f.host(t, deepinfraFirst, "sail-research"); !h.MovedDown || h.Samples != 0 {
+		t.Fatalf("after the late fallback: %+v", h)
+	}
+}
+
 // A trial call that errors reports with no host: the slot is resolved and
 // the trial can still finish.
 func TestRankTrialSlotResolvedOnError(t *testing.T) {

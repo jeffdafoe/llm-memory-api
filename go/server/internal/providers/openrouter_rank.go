@@ -213,6 +213,11 @@ type rankTrial struct {
 	host       string
 	dispatched int // slots handed out
 	resolved   int // slots whose outcome came back
+	// pending holds the trial's cost samples until every slot has answered
+	// without a fallback. The stats are shared by all ladders of the model,
+	// so publishing earlier could let another ladder promote the host on a
+	// trial that then fails.
+	pending []RankSample
 }
 
 // rankTicket goes with one ranked call and comes back with its outcome.
@@ -759,13 +764,15 @@ func (p *Providers) rankObserve(model string, preference, sent []string, ticket 
 	if servedBy != "" {
 		served = m.slugOf(servedBy)
 	}
-	sample := func() {
-		if billed && usage.Cost != nil && served != "" {
-			m.addSamples(served, []RankSample{{
-				At: now, ServedBy: servedBy, Input: num0(usage.InputTokens),
-				CacheRead: num0(usage.CacheReadInputTokens), Output: num0(usage.OutputTokens), Cost: *usage.Cost,
-			}}, s.sampleWindow, now)
+	// billedSample is this call as a cost sample, if it was billed.
+	billedSample := func() (RankSample, bool) {
+		if !billed || usage.Cost == nil || served == "" {
+			return RankSample{}, false
 		}
+		return RankSample{
+			At: now, ServedBy: servedBy, Input: num0(usage.InputTokens),
+			CacheRead: num0(usage.CacheReadInputTokens), Output: num0(usage.OutputTokens), Cost: *usage.Cost,
+		}, true
 	}
 
 	if ticket.trialID != 0 {
@@ -780,18 +787,23 @@ func (p *Providers) rankObserve(model string, preference, sent []string, ticket 
 			case served == t.host && ticket.slot >= s.trialWarmup:
 				// The first slots warm the host's cache; their cost would
 				// make it look dearer than it is.
-				sample()
+				if smp, ok := billedSample(); ok {
+					t.pending = append(t.pending, smp)
+				}
 			}
 			// The trial ends once every slot has answered, never earlier, so
-			// a late fallback still counts.
+			// a late fallback still counts. Only then do its samples count.
 			if l.trial == t && t.resolved >= s.trialCalls {
+				m.addSamples(t.host, t.pending, s.sampleWindow, now)
 				l.trial = nil
 				l.lastTrial[t.host] = now
 				l.trialDone = true
 			}
 		}
 	} else if served != "" {
-		sample()
+		if smp, ok := billedSample(); ok {
+			m.addSamples(served, []RankSample{smp}, s.sampleWindow, now)
+		}
 		outcomes := append(l.firstOutcomes[first], served == first)
 		if len(outcomes) > s.failWindow {
 			outcomes = outcomes[len(outcomes)-s.failWindow:]
