@@ -20,8 +20,9 @@ fi
 
 # One deploy, install or reinstall at a time: two runs of the playbooks race
 # on the same files (two deploys at once once left the admin UI empty). The
-# kernel releases the lock when this script exits. install.sh and
-# reinstall.sh take the same lock.
+# lock is released when the last copy of fd 9 closes: when this script exits,
+# unless a process it started still runs. Services start through systemd and
+# do not inherit it. install.sh and reinstall.sh take the same lock.
 exec 9>/run/llm-memory-api-deploy.lock
 if ! flock -n 9; then
     echo "Another llm-memory-api deploy, install or reinstall is running"
