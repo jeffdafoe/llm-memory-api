@@ -50,6 +50,17 @@ type Providers struct {
 	catalogMu sync.Mutex
 	catalog   *Catalog
 	fetchedAt time.Time
+
+	// OpenRouter host ranking (openrouter_rank.go). RankAlert is told when
+	// the head host is moved down for failing; RankSeed reads back the last
+	// day's billed calls of a model. Both are optional; the server sets them.
+	// fetchEndpointsFunc replaces the endpoint-list read in tests.
+	RankAlert          func(RankAlert)
+	RankSeed           func(ctx context.Context, model string, before time.Time) ([]RankSample, error)
+	fetchEndpointsFunc func(ctx context.Context, model string) (map[string]*endpointHost, error)
+
+	rankOnce sync.Once
+	rank     *hostRanker
 }
 
 func (p *Providers) client() *http.Client {
@@ -258,6 +269,10 @@ type Usage struct {
 	CacheReadInputTokens     any
 	Cost                     *float64
 	ServedBy                 *string
+	// CostSource says where Cost came from: "billed" (the provider's own
+	// figure) or "catalog-estimate". Only OpenRouter sets it; it is stored
+	// with the call (virtual_agent_calls.cost_source) and not sent anywhere.
+	CostSource *string
 }
 
 func (u Usage) MarshalJSON() ([]byte, error) {

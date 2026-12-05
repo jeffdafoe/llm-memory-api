@@ -807,6 +807,17 @@ func (rt *Routes) agentsUsage(w http.ResponseWriter, r *http.Request) error {
 	return httpapi.WriteJSON(w, http.StatusOK, map[string][]pgjson.Row{"usage": rows})
 }
 
+// agentsProviderRank is POST /admin/agents/provider-rank: the live OpenRouter
+// host ladders (LLM-1229) — for each model and configured order, the order
+// calls use now, the head and why it last changed, and each host's state.
+// The ladders span every agent, so only a superadmin may read them.
+func (rt *Routes) agentsProviderRank(w http.ResponseWriter, r *http.Request) error {
+	if ok, err := rt.requireSuperadmin(w, r, "The host ranking requires superadmin"); !ok {
+		return err
+	}
+	return httpapi.WriteJSON(w, http.StatusOK, map[string]any{"ladders": rt.Providers.RankState()})
+}
+
 // agentsCallDetail is POST /admin/agents/call-detail: one recorded provider
 // call, of an agent the caller may see (a hidden agent's call is the same
 // 404 as a missing one).
