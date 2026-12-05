@@ -215,7 +215,7 @@ curl -sSL https://raw.githubusercontent.com/jeffdafoe/llm-memory-api/main/instal
 sudo bash /tmp/install.sh server-v1.2.0
 ```
 
-You'll need your own OpenAI API key for embeddings.
+You'll need your own OpenAI API key for embeddings. The [install guide](docs/install.md) covers what you need before you start, upgrades, backups and certificates, and the [configuration reference](docs/configuration.md) lists every setting.
 
 ### Releases and updates
 - **Two release lines.** `server-vX.Y.Z` releases carry the server and its admin UI. `vX.Y.Z` releases carry the client tools (`memory-sync`, `discuss`, `mail-send`). The client releases are the repository's "latest" release, which the tools' self-update reads. Each line has its own version numbers.
