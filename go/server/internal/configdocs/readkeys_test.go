@@ -16,21 +16,21 @@ import (
 
 // This file checks that every config key the server reads has a row in
 // seed.sql with a description. It loads the server's Go code with type
-// information, finds every call that reads a key from the config store, and
-// works out which keys each call can read. A call whose key it cannot work
-// out fails the test, naming the file and line, unless the function is in
-// dynamicReads with a reason.
+// information, finds every use of the config store's read methods, and works
+// out which keys each read can use. A read whose key it cannot work out fails
+// the test with its file and line, unless the function is in dynamicReads
+// with a reason. A failure is always the safe outcome: the scan follows only
+// the shapes it understands, and anything else is an error.
 //
-// It does not check the other way. Some seed keys are read only by the
-// nightly shell scripts or the admin UI, not by Go.
+// Known limits, by design: a slice of keys handed to another function is
+// taken to be unchanged by it, and SQL built at run time from non-constant
+// strings is not seen. It does not check the other way either: some seed
+// keys are read only by the nightly shell scripts or the admin UI.
 
-const (
-	modulePath    = "github.com/jeffdafoe/llm-memory-api/go/server"
-	configPkgPath = modulePath + "/internal/config"
-)
+const modulePath = "github.com/jeffdafoe/llm-memory-api/go/server"
 
-// readMethods are the config.Store methods that read a key. The key is
-// always the first argument.
+// readMethods are the config.Store methods that read a key. The key is the
+// first argument of a method call.
 var readMethods = map[string]bool{"Get": true, "Lookup": true, "WholeNumber": true}
 
 // dynamicReads are functions, as "package.Function", that read a config key
@@ -40,15 +40,85 @@ var dynamicReads = map[string]string{
 }
 
 // sqlReads are the functions allowed to read the config table with SQL
-// instead of through the store, as "package.Function".
+// instead of through the store, as "package.Function". Each may hold one
+// such query.
 var sqlReads = map[string]string{
 	"config.Load":       "loads every row into the store",
 	"admin.configList":  "lists every row for the dashboard",
 	"agent.agentConfig": "reads the keys in agentConfigKeys, which this test checks",
 }
 
-// fromConfig finds SQL that reads the config table.
-var fromConfig = regexp.MustCompile(`(?i)\bfrom\s+config\b`)
+// fromConfig finds SQL that reads the config table, in any spelling of the
+// table name. It is matched against constant string values, so text split
+// over lines or built from constants with + is seen as the server sends it.
+var fromConfig = regexp.MustCompile(`(?is)\b(?:from|join)\s+(?:"?public"?\s*\.\s*)?"?config"?(?:[^a-z0-9_]|$)`)
+
+func TestEveryReadKeyHasASeedRow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("loads and type-checks the whole server")
+	}
+	rows := map[string]Row{}
+	for _, row := range readSeedRows(t) {
+		rows[row.Key] = row
+	}
+
+	s := loadScanner(t, "../..", modulePath+"/internal/config") // go/server, the module root
+	keys, errs := s.scan()
+	agentKeys, agentErrs := s.agentConfigKeys(modulePath + "/internal/agent")
+	for _, f := range agentKeys {
+		if _, seen := keys[f.key]; !seen {
+			keys[f.key] = f.pos
+		}
+	}
+	errs = append(errs, agentErrs...)
+
+	var problems []string
+	usedDynamic := map[string]bool{}
+	for _, e := range errs {
+		if _, ok := dynamicReads[e.fn]; ok {
+			usedDynamic[e.fn] = true
+			continue
+		}
+		problems = append(problems, e.String())
+	}
+	for fn, positions := range s.sqlFns {
+		if _, ok := sqlReads[fn]; !ok {
+			problems = append(problems, fmt.Sprintf("%s: %s reads the config table with SQL; read keys through config.Store, or add the function to sqlReads in this test", positions[0], fn))
+		} else if len(positions) > 1 {
+			problems = append(problems, fmt.Sprintf("%s: %s has %d queries on the config table; sqlReads allows one", positions[1], fn, len(positions)))
+		}
+	}
+	for fn := range sqlReads {
+		if _, ok := s.sqlFns[fn]; !ok {
+			problems = append(problems, fmt.Sprintf("sqlReads names %s, which no longer reads the config table; remove it", fn))
+		}
+	}
+	for fn := range dynamicReads {
+		if !usedDynamic[fn] {
+			problems = append(problems, fmt.Sprintf("dynamicReads names %s, which has no config read the test cannot work out; remove it", fn))
+		}
+	}
+	for key, pos := range keys {
+		row, ok := rows[key]
+		switch {
+		case !ok:
+			problems = append(problems, fmt.Sprintf("%s: config key %q has no row in migrations/seed.sql. Add the row there and a migration that inserts it.", pos, key))
+		case strings.TrimSpace(row.Description) == "":
+			problems = append(problems, fmt.Sprintf("%s: config key %q has no description in migrations/seed.sql", pos, key))
+		}
+	}
+	// A count far below the number of seed rows would mean the scan stopped
+	// finding reads, which would make the test pass for the wrong reason.
+	if len(keys) < len(rows)/2 {
+		problems = append(problems, fmt.Sprintf("found only %d config keys read in Go code, against %d seed rows; the scan has stopped finding reads", len(keys), len(rows)))
+	}
+
+	sort.Strings(problems)
+	for _, p := range problems {
+		t.Error(p)
+	}
+	t.Logf("checked %d config keys read in Go code", len(keys))
+}
 
 // exprRef is an expression with the package and the function it is in.
 type exprRef struct {
@@ -70,148 +140,100 @@ type found struct {
 	pos token.Position
 }
 
-// evalError is a key expression the test could not work out.
+// evalError is a config read, or part of one, the test cannot follow.
 type evalError struct {
 	pos token.Position
 	fn  string
 	msg string
 }
 
+func (e evalError) String() string {
+	return fmt.Sprintf("%s: cannot work out the config key (%s), in %s", e.pos, e.msg, e.fn)
+}
+
+// callRef is one call of a function. offset is 1 for a method expression
+// call (T.Method(receiver, args...)), where the receiver comes first.
+type callRef struct {
+	call   *ast.CallExpr
+	pkg    *packages.Package
+	fn     string
+	offset int
+}
+
 type scanner struct {
-	store types.Type // *config.Store
+	pkgs       []*packages.Package
+	configPath string
+	store      types.Type // *config.Store
 
 	params      map[*types.Var]paramRef
-	calls       map[types.Object][]*callRef
+	calls       map[types.Object][]callRef
+	uses        map[types.Object]int // every use of a function or variable
+	callUses    map[types.Object]int // the uses that are the callee of a call
 	rangeValues map[*types.Var]exprRef
 	// assigns holds every expression assigned to a variable. A nil expr
 	// means an assignment the test cannot follow (a multi-value call or an
 	// operator such as +=).
-	assigns  map[*types.Var][]exprRef
-	reads    []exprRef // the key argument of each config read
-	sqlFns   map[string]token.Position
+	assigns map[*types.Var][]exprRef
+	// mutated are variables changed through an index, a field or a pointer,
+	// or whose address is taken.
+	mutated map[*types.Var]token.Position
+
+	reads    []exprRef                   // the key argument of each config read
+	readSels map[*ast.SelectorExpr]bool  // read-method selections that are reads
+	errs     []evalError                 // read methods used in a way the test cannot follow
+	sqlFns   map[string][]token.Position // functions with SQL on the config table
 	visiting map[*types.Var]bool
 }
 
-type callRef struct {
-	call *ast.CallExpr
-	pkg  *packages.Package
-	fn   string
-}
-
-func TestEveryReadKeyHasASeedRow(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loads and type-checks the whole server")
-	}
-	rows := map[string]Row{}
-	for _, row := range readSeedRows(t) {
-		rows[row.Key] = row
-	}
-
+// loadScanner loads every package under dir and indexes it. configPath is
+// the import path of the package that declares Store.
+func loadScanner(t *testing.T, dir, configPath string) *scanner {
+	t.Helper()
 	pkgs, err := packages.Load(&packages.Config{
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax |
 			packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports,
-		Dir: "../..", // go/server, the module root
+		Dir: dir,
 	}, "./...")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if packages.PrintErrors(pkgs) > 0 {
-		t.Fatal("the server's packages did not load")
+		t.Fatal("the packages did not load")
 	}
-
-	s := newScanner(t, pkgs)
-	var problems []string
-	keys := map[string]token.Position{}
-	usedDynamic := map[string]bool{}
-
-	addResults := func(results []found, errs []evalError) {
-		for _, f := range results {
-			if _, seen := keys[f.key]; !seen {
-				keys[f.key] = f.pos
-			}
-		}
-		for _, e := range errs {
-			if _, ok := dynamicReads[e.fn]; ok {
-				usedDynamic[e.fn] = true
-				continue
-			}
-			problems = append(problems, fmt.Sprintf("%s: cannot work out the config key (%s), in %s", e.pos, e.msg, e.fn))
-		}
-	}
-	for _, read := range s.reads {
-		addResults(s.eval(read, 0))
-	}
-	addResults(s.agentConfigKeys(pkgs))
-
-	for fn, pos := range s.sqlFns {
-		if _, ok := sqlReads[fn]; !ok {
-			problems = append(problems, fmt.Sprintf("%s: %s reads the config table with SQL; read keys through config.Store, or add the function to sqlReads in this test", pos, fn))
-		}
-	}
-	for fn := range sqlReads {
-		if _, ok := s.sqlFns[fn]; !ok {
-			problems = append(problems, fmt.Sprintf("sqlReads names %s, which no longer reads the config table; remove it", fn))
-		}
-	}
-	for fn := range dynamicReads {
-		if !usedDynamic[fn] {
-			problems = append(problems, fmt.Sprintf("dynamicReads names %s, which has no config read the test cannot work out; remove it", fn))
-		}
-	}
-
-	for key, pos := range keys {
-		row, ok := rows[key]
-		switch {
-		case !ok:
-			problems = append(problems, fmt.Sprintf("%s: config key %q has no row in migrations/seed.sql. Add the row there and a migration that inserts it.", pos, key))
-		case strings.TrimSpace(row.Description) == "":
-			problems = append(problems, fmt.Sprintf("%s: config key %q has no description in migrations/seed.sql", pos, key))
-		}
-	}
-
-	// A count far below the number of seed rows would mean the scan stopped
-	// finding reads, which would make the test pass for the wrong reason.
-	if len(keys) < len(rows)/2 {
-		problems = append(problems, fmt.Sprintf("found only %d config keys read in Go code, against %d seed rows; the scan has stopped finding reads", len(keys), len(rows)))
-	}
-
-	sort.Strings(problems)
-	for _, p := range problems {
-		t.Error(p)
-	}
-	t.Logf("checked %d config keys read in Go code", len(keys))
-}
-
-func newScanner(t *testing.T, pkgs []*packages.Package) *scanner {
 	s := &scanner{
+		pkgs:        pkgs,
+		configPath:  configPath,
 		params:      map[*types.Var]paramRef{},
-		calls:       map[types.Object][]*callRef{},
+		calls:       map[types.Object][]callRef{},
+		uses:        map[types.Object]int{},
+		callUses:    map[types.Object]int{},
 		rangeValues: map[*types.Var]exprRef{},
 		assigns:     map[*types.Var][]exprRef{},
-		sqlFns:      map[string]token.Position{},
+		mutated:     map[*types.Var]token.Position{},
+		readSels:    map[*ast.SelectorExpr]bool{},
+		sqlFns:      map[string][]token.Position{},
 		visiting:    map[*types.Var]bool{},
 	}
 	for _, pkg := range pkgs {
-		if pkg.PkgPath == configPkgPath {
+		if pkg.PkgPath == configPath {
 			if obj, ok := pkg.Types.Scope().Lookup("Store").(*types.TypeName); ok {
 				s.store = types.NewPointer(obj.Type())
 			}
 		}
 	}
 	if s.store == nil {
-		t.Fatal("config.Store not found")
+		t.Fatalf("Store not found in %s", configPath)
 	}
 	for _, pkg := range pkgs {
 		for _, file := range pkg.Syntax {
 			for _, decl := range file.Decls {
 				switch d := decl.(type) {
 				case *ast.FuncDecl:
-					fn := pkg.Name + "." + d.Name.Name
 					if obj := pkg.TypesInfo.Defs[d.Name]; obj != nil {
 						s.addParams(pkg, obj, d.Type)
 					}
 					if d.Body != nil {
-						s.index(pkg, fn, d.Body)
+						s.index(pkg, pkg.Name+"."+d.Name.Name, d.Body)
 					}
 				case *ast.GenDecl:
 					s.index(pkg, pkg.Name+".<package>", d)
@@ -220,6 +242,23 @@ func newScanner(t *testing.T, pkgs []*packages.Package) *scanner {
 		}
 	}
 	return s
+}
+
+// scan returns every key the config reads can use, and the reads it cannot
+// follow.
+func (s *scanner) scan() (map[string]token.Position, []evalError) {
+	keys := map[string]token.Position{}
+	errs := append([]evalError{}, s.errs...)
+	for _, read := range s.reads {
+		found, e := s.eval(read, 0)
+		for _, f := range found {
+			if _, seen := keys[f.key]; !seen {
+				keys[f.key] = f.pos
+			}
+		}
+		errs = append(errs, e...)
+	}
+	return keys, errs
 }
 
 // addParams records the parameters of a function as its own.
@@ -247,14 +286,65 @@ func varOf(pkg *packages.Package, id *ast.Ident) *types.Var {
 	return v
 }
 
+// rootVar is the variable at the root of x, x[i], x.f, *x and (x).
+func rootVar(pkg *packages.Package, e ast.Expr) *types.Var {
+	for {
+		switch x := e.(type) {
+		case *ast.Ident:
+			return varOf(pkg, x)
+		case *ast.IndexExpr:
+			e = x.X
+		case *ast.SelectorExpr:
+			e = x.X
+		case *ast.StarExpr:
+			e = x.X
+		case *ast.ParenExpr:
+			e = x.X
+		default:
+			return nil
+		}
+	}
+}
+
+// callee strips parentheses and generic instantiation from a call's
+// function: (f)(x), f[T](x), x.m[T](x).
+func callee(e ast.Expr) ast.Expr {
+	for {
+		switch x := e.(type) {
+		case *ast.ParenExpr:
+			e = x.X
+		case *ast.IndexExpr:
+			e = x.X
+		case *ast.IndexListExpr:
+			e = x.X
+		default:
+			return e
+		}
+	}
+}
+
 // index walks one function body (or package-level declaration) and records
-// what the evaluation needs: calls, parameters of named function literals,
-// range variables, assignments, config reads and SQL that reads config.
+// what the evaluation needs.
 func (s *scanner) index(pkg *packages.Package, fn string, root ast.Node) {
 	ast.Inspect(root, func(n ast.Node) bool {
+		if e, ok := n.(ast.Expr); ok {
+			if tv, ok := pkg.TypesInfo.Types[e]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
+				if fromConfig.MatchString(constant.StringVal(tv.Value)) {
+					s.sqlFns[fn] = append(s.sqlFns[fn], pkg.Fset.Position(e.Pos()))
+				}
+				// A constant's parts are constants too; count it once.
+				return false
+			}
+		}
 		switch n := n.(type) {
 		case *ast.CallExpr:
 			s.indexCall(pkg, fn, n)
+		case *ast.SelectorExpr:
+			s.indexSelector(pkg, fn, n)
+		case *ast.Ident:
+			if obj := pkg.TypesInfo.Uses[n]; obj != nil {
+				s.uses[obj]++
+			}
 		case *ast.RangeStmt:
 			if id, ok := n.Value.(*ast.Ident); ok {
 				if v := varOf(pkg, id); v != nil {
@@ -263,6 +353,14 @@ func (s *scanner) index(pkg *packages.Package, fn string, root ast.Node) {
 			}
 		case *ast.AssignStmt:
 			s.indexAssign(pkg, fn, n.Lhs, n.Rhs, n.Tok == token.ASSIGN || n.Tok == token.DEFINE)
+		case *ast.IncDecStmt:
+			s.indexAssign(pkg, fn, []ast.Expr{n.X}, nil, false)
+		case *ast.UnaryExpr:
+			if n.Op == token.AND {
+				if v := rootVar(pkg, n.X); v != nil {
+					s.mutated[v] = pkg.Fset.Position(n.Pos())
+				}
+			}
 		case *ast.ValueSpec:
 			lhs := make([]ast.Expr, len(n.Names))
 			for i, name := range n.Names {
@@ -271,42 +369,76 @@ func (s *scanner) index(pkg *packages.Package, fn string, root ast.Node) {
 			if len(n.Values) > 0 {
 				s.indexAssign(pkg, fn, lhs, n.Values, true)
 			}
-		case *ast.BasicLit:
-			if n.Kind == token.STRING && fromConfig.MatchString(n.Value) {
-				if _, seen := s.sqlFns[fn]; !seen {
-					s.sqlFns[fn] = pkg.Fset.Position(n.Pos())
-				}
-			}
 		}
 		return true
 	})
 }
 
 func (s *scanner) indexCall(pkg *packages.Package, fn string, call *ast.CallExpr) {
-	var callee types.Object
-	switch f := call.Fun.(type) {
+	var target types.Object
+	offset := 0
+	switch f := callee(call.Fun).(type) {
 	case *ast.Ident:
-		callee = pkg.TypesInfo.Uses[f]
+		target = pkg.TypesInfo.Uses[f]
 	case *ast.SelectorExpr:
-		callee = pkg.TypesInfo.Uses[f.Sel]
-		if readMethods[f.Sel.Name] && pkg.PkgPath != configPkgPath && len(call.Args) > 0 {
-			if sel := pkg.TypesInfo.Selections[f]; sel != nil && sel.Kind() == types.MethodVal && s.isStore(sel.Recv()) {
-				s.reads = append(s.reads, exprRef{expr: call.Args[0], pkg: pkg, fn: fn})
+		target = pkg.TypesInfo.Uses[f.Sel]
+		sel := pkg.TypesInfo.Selections[f]
+		if sel != nil && sel.Kind() == types.MethodExpr {
+			offset = 1
+		}
+		if sel != nil && s.isReadMethod(pkg, f, sel) {
+			s.readSels[f] = true
+			if len(call.Args) > offset {
+				s.reads = append(s.reads, exprRef{expr: call.Args[offset], pkg: pkg, fn: fn})
 			}
 		}
 	}
-	if callee != nil {
-		s.calls[callee] = append(s.calls[callee], &callRef{call: call, pkg: pkg, fn: fn})
+	if target != nil {
+		s.callUses[target]++
+		s.calls[target] = append(s.calls[target], callRef{call: call, pkg: pkg, fn: fn, offset: offset})
 	}
 }
 
-// isStore reports whether a method receiver is the config store: the
-// *config.Store itself, or an interface it satisfies (such as dream.Config).
-func (s *scanner) isStore(recv types.Type) bool {
-	if types.Identical(recv, s.store) {
+// indexSelector catches a read method used other than as the function of a
+// call: a method value (get := store.Get) or a method expression passed
+// along. The test cannot follow those.
+func (s *scanner) indexSelector(pkg *packages.Package, fn string, e *ast.SelectorExpr) {
+	if s.readSels[e] {
+		return
+	}
+	sel := pkg.TypesInfo.Selections[e]
+	if sel != nil && s.isReadMethod(pkg, e, sel) {
+		s.errs = append(s.errs, evalError{pos: pkg.Fset.Position(e.Pos()), fn: fn, msg: "the store's " + e.Sel.Name + " is used as a value; call it directly"})
+	}
+}
+
+// isReadMethod reports whether a selection is one of the store's read
+// methods: declared on config.Store (also when promoted through an embedded
+// field), or an interface method the store satisfies (such as dream.Config).
+func (s *scanner) isReadMethod(pkg *packages.Package, e *ast.SelectorExpr, sel *types.Selection) bool {
+	if !readMethods[e.Sel.Name] || pkg.PkgPath == s.configPath {
+		return false
+	}
+	if sel.Kind() != types.MethodVal && sel.Kind() != types.MethodExpr {
+		return false
+	}
+	method, ok := sel.Obj().(*types.Func)
+	if !ok {
+		return false
+	}
+	recv := method.Type().(*types.Signature).Recv()
+	if recv == nil {
+		return false
+	}
+	recvType := recv.Type()
+	if ptr, ok := recvType.(*types.Pointer); ok {
+		recvType = ptr.Elem()
+	}
+	if named, ok := recvType.(*types.Named); ok && named.Obj().Pkg() != nil &&
+		named.Obj().Pkg().Path() == s.configPath && named.Obj().Name() == "Store" {
 		return true
 	}
-	iface, ok := recv.Underlying().(*types.Interface)
+	iface, ok := recvType.Underlying().(*types.Interface)
 	return ok && iface.NumMethods() > 0 && types.Implements(s.store, iface)
 }
 
@@ -314,6 +446,11 @@ func (s *scanner) indexAssign(pkg *packages.Package, fn string, lhs, rhs []ast.E
 	for i, l := range lhs {
 		id, ok := l.(*ast.Ident)
 		if !ok {
+			// keys[0] = ..., x.key = ..., *p = ...: the root variable's
+			// value is no longer what it was set to.
+			if v := rootVar(pkg, l); v != nil {
+				s.mutated[v] = pkg.Fset.Position(l.Pos())
+			}
 			continue
 		}
 		v := varOf(pkg, id)
@@ -336,59 +473,58 @@ func (s *scanner) indexAssign(pkg *packages.Package, fn string, lhs, rhs []ast.E
 // maxDepth bounds how many functions a key may pass through.
 const maxDepth = 12
 
+func failAt(ref exprRef, format string, args ...any) ([]found, []evalError) {
+	return nil, []evalError{{pos: ref.pkg.Fset.Position(ref.expr.Pos()), fn: ref.fn, msg: fmt.Sprintf(format, args...)}}
+}
+
 // eval returns every key ref can stand for, and the parts it cannot work out.
 func (s *scanner) eval(ref exprRef, depth int) ([]found, []evalError) {
-	pos := ref.pkg.Fset.Position(ref.expr.Pos())
-	fail := func(format string, args ...any) ([]found, []evalError) {
-		return nil, []evalError{{pos: pos, fn: ref.fn, msg: fmt.Sprintf(format, args...)}}
-	}
 	if depth > maxDepth {
-		return fail("the key passes through more than %d functions", maxDepth)
+		return failAt(ref, "the key passes through more than %d functions", maxDepth)
 	}
 	if tv, ok := ref.pkg.TypesInfo.Types[ref.expr]; ok && tv.Value != nil {
 		if tv.Value.Kind() != constant.String {
-			return fail("the key is a constant that is not a string")
+			return failAt(ref, "the key is a constant that is not a string")
 		}
-		return []found{{key: constant.StringVal(tv.Value), pos: pos}}, nil
+		return []found{{key: constant.StringVal(tv.Value), pos: ref.pkg.Fset.Position(ref.expr.Pos())}}, nil
 	}
 	switch e := ref.expr.(type) {
 	case *ast.ParenExpr:
 		return s.eval(exprRef{expr: e.X, pkg: ref.pkg, fn: ref.fn}, depth)
 	case *ast.BinaryExpr:
 		if e.Op != token.ADD {
-			return fail("operator %s", e.Op)
+			return failAt(ref, "operator %s", e.Op)
 		}
 		left, leftErrs := s.eval(exprRef{expr: e.X, pkg: ref.pkg, fn: ref.fn}, depth)
 		right, rightErrs := s.eval(exprRef{expr: e.Y, pkg: ref.pkg, fn: ref.fn}, depth)
 		var out []found
 		for _, l := range left {
 			for _, r := range right {
-				out = append(out, found{key: l.key + r.key, pos: pos})
+				out = append(out, found{key: l.key + r.key, pos: ref.pkg.Fset.Position(ref.expr.Pos())})
 			}
 		}
 		return out, append(leftErrs, rightErrs...)
 	case *ast.Ident:
 		v, ok := ref.pkg.TypesInfo.Uses[e].(*types.Var)
 		if !ok {
-			return fail("%s is not a variable", e.Name)
+			return failAt(ref, "%s is not a variable", e.Name)
 		}
 		return s.evalVar(v, ref, depth)
 	case *ast.SelectorExpr:
 		return s.evalField(e, ref, depth)
 	}
-	return fail("unsupported expression %T", ref.expr)
+	return failAt(ref, "unsupported expression %T", ref.expr)
 }
 
 // evalVar returns every value a variable can hold: the arguments its
 // function is called with when it is a parameter, the elements when it is a
-// range value, or what is assigned to it.
+// range value, and everything assigned to it.
 func (s *scanner) evalVar(v *types.Var, ref exprRef, depth int) ([]found, []evalError) {
-	pos := ref.pkg.Fset.Position(ref.expr.Pos())
-	fail := func(format string, args ...any) ([]found, []evalError) {
-		return nil, []evalError{{pos: pos, fn: ref.fn, msg: fmt.Sprintf(format, args...)}}
-	}
 	if s.visiting[v] {
-		return fail("%s depends on itself", v.Name())
+		return failAt(ref, "%s depends on itself", v.Name())
+	}
+	if pos, ok := s.mutated[v]; ok {
+		return failAt(ref, "%s is changed through an index, field or pointer at %s", v.Name(), pos)
 	}
 	s.visiting[v] = true
 	defer delete(s.visiting, v)
@@ -399,65 +535,74 @@ func (s *scanner) evalVar(v *types.Var, ref exprRef, depth int) ([]found, []eval
 		out = append(out, f...)
 		errs = append(errs, e...)
 	}
-	if p, ok := s.params[v]; ok {
+	p, isParam := s.params[v]
+	r, isRange := s.rangeValues[v]
+	assigned := s.assigns[v]
+	if !isParam && !isRange && len(assigned) == 0 {
+		return failAt(ref, "%s has no value the test can see", v.Name())
+	}
+	if isParam {
 		calls := s.calls[p.fn]
-		if len(calls) == 0 {
-			return fail("%s is a parameter of %s, which is never called", v.Name(), p.fn.Name())
+		switch {
+		case len(calls) == 0:
+			collect(failAt(ref, "%s is a parameter of %s, which is never called", v.Name(), p.fn.Name()))
+		case s.uses[p.fn] != s.callUses[p.fn]:
+			// f used as a value (alias := f; passed as a callback) is a
+			// call the test cannot see.
+			collect(failAt(ref, "%s is a parameter of %s, which is used other than in a direct call", v.Name(), p.fn.Name()))
 		}
 		for _, c := range calls {
-			if p.index >= len(c.call.Args) {
+			index := p.index + c.offset
+			if index >= len(c.call.Args) {
 				collect(nil, []evalError{{pos: c.pkg.Fset.Position(c.call.Pos()), fn: c.fn, msg: "call has too few arguments"}})
 				continue
 			}
-			collect(s.eval(exprRef{expr: c.call.Args[p.index], pkg: c.pkg, fn: c.fn}, depth+1))
+			collect(s.eval(exprRef{expr: c.call.Args[index], pkg: c.pkg, fn: c.fn}, depth+1))
 		}
-		return out, errs
 	}
-	if r, ok := s.rangeValues[v]; ok {
-		elements, err := s.elements(r)
-		if err != "" {
-			return fail("%s ranges over %s", v.Name(), err)
+	if isRange {
+		elements, why := s.elements(r)
+		if why != "" {
+			collect(failAt(ref, "%s ranges over %s", v.Name(), why))
 		}
 		for _, el := range elements {
 			collect(s.eval(el, depth))
 		}
-		return out, errs
 	}
-	if as, ok := s.assigns[v]; ok {
-		for _, a := range as {
-			if a.expr == nil {
-				collect(nil, []evalError{{pos: pos, fn: ref.fn, msg: v.Name() + " is set in a way the test cannot follow"}})
-				continue
-			}
-			collect(s.eval(a, depth))
+	for _, a := range assigned {
+		if a.expr == nil {
+			collect(failAt(ref, "%s is set in a way the test cannot follow", v.Name()))
+			continue
 		}
-		return out, errs
+		if _, isFunc := a.expr.(*ast.FuncLit); isFunc {
+			continue
+		}
+		collect(s.eval(a, depth))
 	}
-	return fail("%s has no value the test can see", v.Name())
+	return out, errs
 }
 
 // evalField handles x.field where x ranges over a composite literal of
 // structs: the field's value in each element.
 func (s *scanner) evalField(e *ast.SelectorExpr, ref exprRef, depth int) ([]found, []evalError) {
-	pos := ref.pkg.Fset.Position(e.Pos())
-	fail := func(format string, args ...any) ([]found, []evalError) {
-		return nil, []evalError{{pos: pos, fn: ref.fn, msg: fmt.Sprintf(format, args...)}}
-	}
 	id, ok := e.X.(*ast.Ident)
 	if !ok {
-		return fail("field of an expression")
+		return failAt(ref, "field of an expression")
 	}
 	v, ok := ref.pkg.TypesInfo.Uses[id].(*types.Var)
 	if !ok {
-		return fail("%s.%s is not a field of a variable", id.Name, e.Sel.Name)
+		return failAt(ref, "%s.%s is not a field of a variable", id.Name, e.Sel.Name)
 	}
 	r, ok := s.rangeValues[v]
-	if !ok {
-		return fail("%s is not a range value", id.Name)
+	if !ok || len(s.assigns[v]) > 0 {
+		return failAt(ref, "%s is not only a range value", id.Name)
 	}
-	elements, err := s.elements(r)
-	if err != "" {
-		return fail("%s ranges over %s", id.Name, err)
+	if pos, changed := s.mutated[v]; changed {
+		return failAt(ref, "%s is changed at %s", id.Name, pos)
+	}
+	elements, why := s.elements(r)
+	if why != "" {
+		return failAt(ref, "%s ranges over %s", id.Name, why)
 	}
 	var out []found
 	var errs []evalError
@@ -469,7 +614,7 @@ func (s *scanner) evalField(e *ast.SelectorExpr, ref exprRef, depth int) ([]foun
 		}
 		value := fieldValue(el.pkg, lit, e.Sel.Name)
 		if value == nil {
-			errs = append(errs, evalError{pos: el.pkg.Fset.Position(lit.Pos()), fn: el.fn, msg: "element has no field " + e.Sel.Name})
+			errs = append(errs, evalError{pos: el.pkg.Fset.Position(lit.Pos()), fn: el.fn, msg: "element does not set field " + e.Sel.Name})
 			continue
 		}
 		f, fe := s.eval(exprRef{expr: value, pkg: el.pkg, fn: el.fn}, depth)
@@ -501,8 +646,8 @@ func fieldValue(pkg *packages.Package, lit *ast.CompositeLit, name string) ast.E
 }
 
 // elements are the elements of the slice or array a range ranges over: a
-// composite literal, or a variable assigned exactly one composite literal.
-// The string is why it cannot tell, or "".
+// composite literal, or a variable set exactly once, from a composite
+// literal, and never changed after. The string is why it cannot tell, or "".
 func (s *scanner) elements(r exprRef) ([]exprRef, string) {
 	lit, ok := r.expr.(*ast.CompositeLit)
 	if !ok {
@@ -511,41 +656,69 @@ func (s *scanner) elements(r exprRef) ([]exprRef, string) {
 			return nil, "an expression that is not a literal"
 		}
 		v, isVar := r.pkg.TypesInfo.Uses[id].(*types.Var)
-		if !isVar || len(s.assigns[v]) != 1 || s.assigns[v][0].expr == nil {
-			return nil, id.Name + ", which is not set once from a literal"
+		if !isVar {
+			return nil, id.Name + ", which is not a variable"
 		}
-		r = s.assigns[v][0]
-		lit, ok = r.expr.(*ast.CompositeLit)
-		if !ok {
-			return nil, id.Name + ", which is not set from a literal"
+		var why string
+		r, why = s.literalOf(v)
+		if why != "" {
+			return nil, why
 		}
+		lit = r.expr.(*ast.CompositeLit)
 	}
-	if _, isMap := r.pkg.TypesInfo.TypeOf(lit).Underlying().(*types.Map); isMap {
+	switch t := r.pkg.TypesInfo.TypeOf(lit).Underlying().(type) {
+	case *types.Map:
 		return nil, "a map"
+	case *types.Array:
+		// [3]string{"a"} also holds two empty strings.
+		if t.Len() != int64(len(lit.Elts)) {
+			return nil, "an array with elements left unset"
+		}
 	}
 	out := make([]exprRef, 0, len(lit.Elts))
 	for _, el := range lit.Elts {
-		if kv, ok := el.(*ast.KeyValueExpr); ok {
-			el = kv.Value
+		if _, keyed := el.(*ast.KeyValueExpr); keyed {
+			return nil, "a literal with indexed elements"
 		}
 		out = append(out, exprRef{expr: el, pkg: r.pkg, fn: r.fn})
 	}
 	return out, ""
 }
 
-// agentConfigKeys are the keys agent.agentConfig reads with SQL.
-func (s *scanner) agentConfigKeys(pkgs []*packages.Package) ([]found, []evalError) {
-	for _, pkg := range pkgs {
-		if pkg.PkgPath != modulePath+"/internal/agent" {
+// literalOf is the composite literal a variable is set to, when it is set
+// exactly once, from a literal, and never changed after.
+func (s *scanner) literalOf(v *types.Var) (exprRef, string) {
+	if len(s.assigns[v]) != 1 || s.assigns[v][0].expr == nil {
+		return exprRef{}, v.Name() + ", which is not set once from a literal"
+	}
+	if pos, changed := s.mutated[v]; changed {
+		return exprRef{}, fmt.Sprintf("%s, which is changed at %s", v.Name(), pos)
+	}
+	r := s.assigns[v][0]
+	if _, ok := r.expr.(*ast.CompositeLit); !ok {
+		return exprRef{}, v.Name() + ", which is not set from a literal"
+	}
+	return r, ""
+}
+
+// agentConfigKeys are the keys agent.agentConfig reads with SQL: the
+// package-level agentConfigKeys literal in pkgPath.
+func (s *scanner) agentConfigKeys(pkgPath string) ([]found, []evalError) {
+	for _, pkg := range s.pkgs {
+		if pkg.PkgPath != pkgPath {
 			continue
 		}
 		v, ok := pkg.Types.Scope().Lookup("agentConfigKeys").(*types.Var)
-		if !ok || len(s.assigns[v]) != 1 || s.assigns[v][0].expr == nil {
+		if !ok {
 			break
 		}
-		elements, err := s.elements(s.assigns[v][0])
-		if err != "" {
-			return nil, []evalError{{fn: "agent.<package>", msg: "agentConfigKeys: " + err}}
+		lit, why := s.literalOf(v)
+		var elements []exprRef
+		if why == "" {
+			elements, why = s.elements(lit)
+		}
+		if why != "" {
+			return nil, []evalError{{fn: "agent.<package>", msg: "agentConfigKeys: " + why}}
 		}
 		var out []found
 		var errs []evalError

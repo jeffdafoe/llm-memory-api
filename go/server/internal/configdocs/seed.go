@@ -8,6 +8,7 @@ package configdocs
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -22,22 +23,35 @@ type Row struct {
 	Description         string
 }
 
-// configInsert starts the one multi-row INSERT that holds every config key.
-const configInsert = "INSERT INTO config (key, value, description) VALUES"
+// configHeader is the one supported way to write the config INSERT.
+var configHeader = regexp.MustCompile(`(?i)^insert\s+into\s+config\s*\(\s*key\s*,\s*value\s*,\s*description\s*\)\s*values`)
+
+// anyConfigInsert finds any INSERT into the config table, however it is
+// spelled, so that a second or differently written one is refused rather than
+// left out of the page.
+var anyConfigInsert = regexp.MustCompile(`(?i)\binsert\s+into\s+(?:"?public"?\s*\.\s*)?"?config"?(?:\s|\(|$)`)
 
 // ParseSeed returns the config rows of seed.sql in the order they are
 // written. It reads only the INSERT INTO config statement, and it fails on
 // anything in that statement it does not understand rather than guess.
 func ParseSeed(sql string) ([]Row, error) {
 	sql = strings.ReplaceAll(sql, "\r\n", "\n")
-	start := strings.Index(sql, configInsert)
-	if start < 0 {
-		return nil, fmt.Errorf("seed.sql has no %q statement", configInsert)
+	masked, err := maskSQL(sql)
+	if err != nil {
+		return nil, err
 	}
-	if strings.Contains(sql[start+len(configInsert):], configInsert) {
-		return nil, fmt.Errorf("seed.sql has more than one %q statement", configInsert)
+	matches := anyConfigInsert.FindAllStringIndex(masked, -1)
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("seed.sql has no INSERT INTO config statement")
 	}
-	p := &parser{text: sql, pos: start + len(configInsert)}
+	if len(matches) > 1 {
+		return nil, fmt.Errorf("seed.sql has %d INSERT INTO config statements; keep every config row in one", len(matches))
+	}
+	header := configHeader.FindString(masked[matches[0][0]:])
+	if header == "" {
+		return nil, fmt.Errorf("the config INSERT in seed.sql must be written as INSERT INTO config (key, value, description) VALUES")
+	}
+	p := &parser{text: sql, pos: matches[0][0] + len(header)}
 
 	var rows []Row
 	for {
@@ -79,6 +93,87 @@ func ParseSeed(sql string) ([]Row, error) {
 	}
 }
 
+// maskSQL returns sql with the text of comments and string literals blanked
+// out (line breaks kept, so offsets and line numbers still match). Searching
+// the result finds only real SQL: an INSERT in a comment or inside a
+// template's text does not count. E'...' strings are read with their backslash
+// escapes. Dollar-quoted strings are refused, because seed.sql has none and
+// reading them half right could hide an INSERT.
+func maskSQL(sql string) (string, error) {
+	out := []byte(sql)
+	blank := func(from, to int) {
+		for i := from; i < to; i++ {
+			if out[i] != '\n' {
+				out[i] = ' '
+			}
+		}
+	}
+	for i := 0; i < len(sql); {
+		switch {
+		case strings.HasPrefix(sql[i:], "--"):
+			end := strings.IndexByte(sql[i:], '\n')
+			if end < 0 {
+				end = len(sql) - i
+			}
+			blank(i, i+end)
+			i += end
+		case strings.HasPrefix(sql[i:], "/*"):
+			end := strings.Index(sql[i+2:], "*/")
+			if end < 0 {
+				return "", fmt.Errorf("seed.sql has an unterminated /* comment")
+			}
+			blank(i, i+2+end+2)
+			i += 2 + end + 2
+		case sql[i] == '$' && i+1 < len(sql) && (sql[i+1] == '$' || isIdentStart(sql[i+1])):
+			return "", fmt.Errorf("seed.sql uses a dollar-quoted string, which the docs generator does not read")
+		case sql[i] == '\'':
+			end, err := stringEnd(sql, i, isEString(sql, i))
+			if err != nil {
+				return "", err
+			}
+			blank(i+1, end)
+			i = end + 1
+		default:
+			i++
+		}
+	}
+	return string(out), nil
+}
+
+// isEString reports whether the quote at i opens an E'...' string: it follows a
+// lone E, not the end of a longer word.
+func isEString(sql string, i int) bool {
+	return i > 0 && (sql[i-1] == 'E' || sql[i-1] == 'e') && (i < 2 || !isIdentChar(sql[i-2]))
+}
+
+// stringEnd returns the index of the quote that closes the string literal
+// opening at start. A doubled quote is a quote; in an E'...' string a backslash
+// escapes the next character.
+func stringEnd(sql string, start int, backslashEscapes bool) (int, error) {
+	for j := start + 1; j < len(sql); j++ {
+		if backslashEscapes && sql[j] == '\\' {
+			j++
+			continue
+		}
+		if sql[j] == '\'' {
+			if j+1 < len(sql) && sql[j+1] == '\'' {
+				j++
+				continue
+			}
+			return j, nil
+		}
+	}
+	return 0, fmt.Errorf("seed.sql has an unterminated string literal")
+}
+
+func isIdentStart(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isIdentChar(c byte) bool {
+	return isIdentStart(c) || (c >= '0' && c <= '9')
+}
+
 // field is one value in a row: a string literal (its text unquoted), or any
 // other SQL expression (its source text as written).
 type field struct {
@@ -96,9 +191,22 @@ func (p *parser) errorf(format string, args ...any) error {
 	return fmt.Errorf("seed.sql line %d: %s", line, fmt.Sprintf(format, args...))
 }
 
+// skipSpace steps over white space and -- comments between fields and rows.
 func (p *parser) skipSpace() {
-	for p.pos < len(p.text) && strings.ContainsRune(" \t\n", rune(p.text[p.pos])) {
-		p.pos++
+	for p.pos < len(p.text) {
+		switch {
+		case strings.ContainsRune(" \t\n", rune(p.text[p.pos])):
+			p.pos++
+		case strings.HasPrefix(p.text[p.pos:], "--"):
+			end := strings.IndexByte(p.text[p.pos:], '\n')
+			if end < 0 {
+				p.pos = len(p.text)
+				return
+			}
+			p.pos += end
+		default:
+			return
+		}
 	}
 }
 
@@ -116,44 +224,34 @@ func (p *parser) field() (field, error) {
 		s, err := p.stringLiteral()
 		return field{text: s}, err
 	}
-	// E'...' strings use backslash escapes; none of the config rows needs
-	// one, so refuse them instead of decoding them half right.
-	if strings.HasPrefix(p.text[p.pos:], "E'") || strings.HasPrefix(p.text[p.pos:], "e'") {
-		return field{}, p.errorf("E'' strings are not supported in config rows; use a plain '' string")
-	}
 	return p.expression()
 }
 
 // stringLiteral reads a standard SQL string: single quotes, with a doubled
 // quote standing for one quote.
 func (p *parser) stringLiteral() (string, error) {
-	p.pos++ // opening quote
-	var b strings.Builder
-	for p.pos < len(p.text) {
-		c := p.text[p.pos]
-		p.pos++
-		if c != '\'' {
-			b.WriteByte(c)
-			continue
-		}
-		if p.pos < len(p.text) && p.text[p.pos] == '\'' {
-			b.WriteByte('\'')
-			p.pos++
-			continue
-		}
-		return b.String(), nil
+	end, err := stringEnd(p.text, p.pos, false)
+	if err != nil {
+		return "", p.errorf("unterminated string literal")
 	}
-	return "", p.errorf("unterminated string literal")
+	s := strings.ReplaceAll(p.text[p.pos+1:end], "''", "'")
+	p.pos = end + 1
+	return s, nil
 }
 
 // expression reads SQL source up to the ',' or ')' that ends the field,
-// stepping over nested parentheses and string literals.
+// stepping over nested parentheses and string literals. E'...' strings use
+// backslash escapes; no config row needs one, so they are refused anywhere in
+// a row rather than decoded half right.
 func (p *parser) expression() (field, error) {
 	start := p.pos
 	depth := 0
 	for p.pos < len(p.text) {
 		switch p.text[p.pos] {
 		case '\'':
+			if isEString(p.text, p.pos) {
+				return field{}, p.errorf("E'' strings are not supported in config rows; use a plain '' string")
+			}
 			if _, err := p.stringLiteral(); err != nil {
 				return field{}, err
 			}

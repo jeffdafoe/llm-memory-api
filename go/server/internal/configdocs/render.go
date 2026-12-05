@@ -2,6 +2,7 @@ package configdocs
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -170,13 +171,17 @@ func writeRow(b *strings.Builder, row Row) {
 }
 
 // inlineCode wraps s in enough backticks that a backtick inside it does not
-// end the span.
+// end the span. CommonMark strips one space from each end of a code span
+// that starts and ends with a space, so a value that starts or ends with a
+// backtick or a space gets one space of padding on each side, which the
+// renderer then removes.
 func inlineCode(s string) string {
 	fence := "`"
 	for strings.Contains(s, fence) {
 		fence += "`"
 	}
-	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") {
+	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") ||
+		strings.HasPrefix(s, " ") || strings.HasSuffix(s, " ") {
 		return fence + " " + s + " " + fence
 	}
 	return fence + s + fence
@@ -192,19 +197,37 @@ func writeFenced(b *strings.Builder, s string) {
 	fmt.Fprintf(b, "%stext\n%s\n%s\n\n", fence, strings.TrimRight(s, "\n"), fence)
 }
 
-// escapeMarkdown keeps a description's plain text from being read as
-// Markdown: a "*" in a cron example, or a "<" that would start HTML.
+// markdownPunctuation is every inline character that can change how
+// Markdown (CommonMark plus GitHub's extensions) reads plain text, with its
+// backslash escape.
+var markdownPunctuation = strings.NewReplacer(
+	`\`, `\`,
+	"*", `\*`,
+	"_", `\_`,
+	"<", `\<`,
+	">", `\>`,
+	"[", `\[`,
+	"]", `\]`,
+	"`", "\\`",
+	"#", `\#`,
+	"&", `\&`,
+	"~", `\~`,
+	"|", `\|`,
+)
+
+// orderedListStart is a paragraph that would start an ordered list: digits
+// then "." or ")".
+var orderedListStart = regexp.MustCompile(`^([0-9]+)([.)])`)
+
+// escapeMarkdown turns plain text into one Markdown paragraph that renders as
+// the same text: a "*" in a cron example stays a star, a "<" does not start
+// HTML, "&copy;" is not an entity. Line breaks become spaces, so no line can
+// start a heading, a rule or a list; the paragraph's own start is escaped
+// for the same reason.
 func escapeMarkdown(s string) string {
-	replacer := strings.NewReplacer(
-		`\`, `\\`,
-		"*", `\*`,
-		"_", `\_`,
-		"<", `\<`,
-		">", `\>`,
-		"[", `\[`,
-		"]", `\]`,
-		"`", "\\`",
-		"#", `\#`,
-	)
-	return replacer.Replace(s)
+	s = markdownPunctuation.Replace(strings.Join(strings.Fields(s), " "))
+	if strings.HasPrefix(s, "-") || strings.HasPrefix(s, "+") || strings.HasPrefix(s, "=") {
+		s = `\` + s
+	}
+	return orderedListStart.ReplaceAllString(s, `$1\$2`)
 }

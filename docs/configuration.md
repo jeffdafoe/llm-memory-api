@@ -290,7 +290,7 @@ Score boost when a search query word matches the source filename.
 
 Default: `0`
 
-Minimum composite similarity for search results; hits scoring below are dropped instead of padding the top-k. 0 = off. Measured: noise \<= ~0.25, legit fuzzy recalls \>= ~0.37; 0.3 recommended.
+Minimum composite similarity for search results; hits scoring below are dropped instead of padding the top-k. 0 = off. Measured: noise \<= \~0.25, legit fuzzy recalls \>= \~0.37; 0.3 recommended.
 
 ### `search_pool_multiplier`
 
