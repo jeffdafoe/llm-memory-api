@@ -34,6 +34,13 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
+# The same lock as deploy.sh: one deploy, install or reinstall at a time.
+exec 9>/run/llm-memory-api-deploy.lock
+if ! flock -n 9; then
+    echo "Another llm-memory-api deploy, install or reinstall is running"
+    exit 1
+fi
+
 # Install dependencies
 echo -e "\033[1m[1/4] Installing system dependencies...\033[0m"
 apt update
