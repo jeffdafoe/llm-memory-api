@@ -222,6 +222,35 @@
                 <small v-if="agentUsageLoading" class="ts">Loading usage...</small>
             </div>
 
+            <!-- OpenRouter host ranking (LLM-1229), superadmins only: the live order
+                 the ranker sends for this agent's model when "auto_rank" is on. -->
+            <div v-if="selectedAgent.virtual && selectedAgent.provider === 'openrouter' && isSuperadmin()" class="agent-card">
+                <div class="agent-card-header">
+                    <span class="agent-card-title"><i class="icon-list"></i>Host ranking</span>
+                    <button class="btn btn-ghost btn-compact" @click="loadProviderRank" title="Load the live host order"><i class="icon-refresh-cw"></i></button>
+                </div>
+                <small v-if="providerRankLoading" class="ts">Loading...</small>
+                <small v-else-if="providerRank === null" class="ts">Click refresh to show the live host order for {{ selectedAgent.model }}.</small>
+                <small v-else-if="providerRank.length === 0" class="ts">No ranked calls for this model since the server started. Ranking applies when configuration.provider has "auto_rank": true.</small>
+                <div v-for="l in (providerRank || [])" :key="l.preference.join(',')" style="font-size: 12px; margin-bottom: 10px;">
+                    <div>Order now: <strong>{{ l.order.join(' → ') }}</strong></div>
+                    <div class="ts">Configured: {{ l.preference.join(', ') }}<template v-if="l.trial"> · trial of {{ l.trial }} ({{ l.trial_calls }} calls)</template></div>
+                    <div v-if="l.last_change" class="ts">Head {{ l.last_change.from }} → {{ l.last_change.to }} at {{ formatShortDate(l.last_change.at) }}: {{ l.last_change.reason }}</div>
+                    <table style="width: 100%; font-size: 11px; margin-top: 4px;">
+                        <thead><tr><th>Host</th><th>OpenRouter</th><th class="num">Samples</th><th class="num">$/M tokens</th><th>State</th></tr></thead>
+                        <tbody>
+                            <tr v-for="h in l.hosts" :key="h.host">
+                                <td>{{ h.host }}<template v-if="h.host === l.head"> (head)</template></td>
+                                <td class="ts">{{ h.listed_up === null ? '-' : (h.listed_up ? 'up' : 'down') }}</td>
+                                <td class="num ts">{{ h.samples }}</td>
+                                <td class="num ts">{{ h.rate_per_m_tokens === null ? '-' : h.rate_per_m_tokens.toFixed(4) }}</td>
+                                <td class="ts" :title="h.down_reason || null">{{ h.moved_down ? 'moved down until ' + formatShortDate(h.down_until) : 'ok' }}</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
             <!-- Model-specific configuration card (virtual agents with provider+model set) -->
             <div v-if="selectedAgent.virtual && selectedAgent.provider && selectedAgent.model && Object.keys(capabilitiesFor(selectedAgent.provider, selectedAgent.model)).length > 0" class="agent-card">
                 <div class="agent-card-header">

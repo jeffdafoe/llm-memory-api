@@ -50,6 +50,10 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
 
     // Usage history
     const agentUsageHistory = ref([]);
+    // OpenRouter host ranking (LLM-1229): the live ladders for this agent's
+    // model. null = not loaded.
+    const providerRank = ref(null);
+    const providerRankLoading = ref(false);
     const agentUsageLoading = ref(false);
 
     // Call detail (modal showing full request/response for a usage row)
@@ -425,6 +429,22 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
         }
     }
 
+    // The ranking is kept per model and configured order across all agents;
+    // show the ladders of the selected agent's model.
+    async function loadProviderRank() {
+        if (!selectedAgent.value) return;
+        providerRankLoading.value = true;
+        try {
+            const data = await api('/admin/agents/provider-rank', {});
+            const model = selectedAgent.value.model;
+            providerRank.value = (data.ladders || []).filter(l => l.model === model);
+        } catch (err) {
+            showToast('Failed to load host ranking: ' + err.message, 'error');
+        } finally {
+            providerRankLoading.value = false;
+        }
+    }
+
     async function viewCallDetail(usageRow) {
         if (!usageRow.call_id) return;
         callDetailLoading.value = true;
@@ -503,6 +523,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
         costBudgetEditing.value = false;
         agentSettingsEditing.value = false;
         agentUsageHistory.value = [];
+        providerRank.value = null;
         callDetail.value = null;
         agentPassphraseConfirming.value = false;
         agentNewPassphrase.value = null;
@@ -742,6 +763,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
         startEditProfile, onProfileProviderChange, toggleProfileRealm, saveProfile,
         costBudgetEditing, costBudgetDailyValue, costBudgetMonthlyValue, startEditCostBudget, saveCostBudget,
         agentUsageHistory, agentUsageLoading, loadUsageHistory,
+        providerRank, providerRankLoading, loadProviderRank,
         callDetail, callDetailLoading, viewCallDetail,
         defaultStorageQuota,
         agentSettingsEditing, agentSettingsConfig, agentSettingsSaving,
