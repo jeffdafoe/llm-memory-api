@@ -56,7 +56,7 @@ type Providers struct {
 	// day's billed calls of a model. Both are optional; the server sets them.
 	// fetchEndpointsFunc replaces the endpoint-list read in tests.
 	RankAlert          func(RankAlert)
-	RankSeed           func(ctx context.Context, model string) ([]RankSample, error)
+	RankSeed           func(ctx context.Context, model string, before time.Time) ([]RankSample, error)
 	fetchEndpointsFunc func(ctx context.Context, model string) (map[string]*endpointHost, error)
 
 	rankOnce sync.Once

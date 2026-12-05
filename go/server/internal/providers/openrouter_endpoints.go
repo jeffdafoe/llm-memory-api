@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -60,7 +61,7 @@ func parseEndpoints(body []byte) (map[string]*endpointHost, error) {
 	}
 	price := func(s string) (float64, bool) {
 		f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-		if err != nil || f < 0 {
+		if err != nil || f < 0 || math.IsInf(f, 0) || math.IsNaN(f) {
 			return 0, false
 		}
 		return f, true
@@ -72,28 +73,23 @@ func parseEndpoints(body []byte) (map[string]*endpointHost, error) {
 		if slug == "" {
 			continue
 		}
-		up := e.Status != nil && *e.Status >= 0
-		in, okIn := price(e.Pricing.Prompt)
-		out, okOut := price(e.Pricing.Completion)
-		cr, okCR := price(e.Pricing.InputCacheRead)
 		h := hosts[slug]
 		if h == nil {
-			h = &endpointHost{Slug: slug, Name: e.ProviderName, Input: in, Output: out, CacheRead: cr, HasCacheRead: okCR}
+			h = &endpointHost{Slug: slug, Name: e.ProviderName}
 			hosts[slug] = h
-			h.Up = up
+		}
+		up := e.Status != nil && *e.Status >= 0
+		h.Up = h.Up || up
+		// Only an endpoint that is up and has both a prompt and a completion
+		// price can be priced; it keeps its prices together, so an estimate
+		// never mixes two endpoints.
+		in, okIn := price(e.Pricing.Prompt)
+		out, okOut := price(e.Pricing.Completion)
+		if !up || !okIn || !okOut {
 			continue
 		}
-		h.Up = h.Up || up
-		// The cheapest endpoint of a host sets its prices.
-		if okIn && in < h.Input {
-			h.Input = in
-		}
-		if okOut && out < h.Output {
-			h.Output = out
-		}
-		if okCR && (!h.HasCacheRead || cr < h.CacheRead) {
-			h.CacheRead, h.HasCacheRead = cr, true
-		}
+		cr, okCR := price(e.Pricing.InputCacheRead)
+		h.Prices = append(h.Prices, priceTuple{Input: in, Output: out, CacheRead: cr, HasCacheRead: okCR})
 	}
 	return hosts, nil
 }

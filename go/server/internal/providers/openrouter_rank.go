@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"sort"
 	"strconv"
@@ -57,13 +58,13 @@ type RankSample struct {
 	Cost      float64
 }
 
-// RankAlert is a host moved down because it failed. The server mails it to
-// the admins (at most once a day per model and host).
+// RankAlert is a head host moved down because it failed. The server mails it
+// to the admins (at most once a day per model and host).
 type RankAlert struct {
 	Model  string
 	Host   string
 	Reason string
-	Order  []string // the order calls use from now on
+	Order  []string // the order calls of the affected ladder use from now on
 	At     time.Time
 }
 
@@ -159,17 +160,23 @@ func (p *Providers) rankSettings() rankSettings {
 	return s
 }
 
-// endpointHost is one host of a model in OpenRouter's endpoint list. A host
-// can list several endpoints (quantizations, regions); it is up when any of
-// them is, and its prices are the lowest of them.
-type endpointHost struct {
-	Slug         string
-	Name         string
-	Up           bool
-	Input        float64 // per token
+// priceTuple is one endpoint's full price set, per token.
+type priceTuple struct {
+	Input        float64
 	Output       float64
 	CacheRead    float64
 	HasCacheRead bool
+}
+
+// endpointHost is one host of a model in OpenRouter's endpoint list. A host
+// can list several endpoints (quantizations, regions, tiers); it is up when
+// any of them is. Prices holds the complete price set of each endpoint that is
+// up, so an estimate always prices an endpoint that really exists.
+type endpointHost struct {
+	Slug   string
+	Name   string
+	Up     bool
+	Prices []priceTuple
 }
 
 // hostStats is a host's recent billed calls, oldest first.
@@ -180,12 +187,15 @@ type hostStats struct {
 // rankModel is what the ranker knows about one model: OpenRouter's endpoint
 // list and the cost samples per host (keyed by slug).
 type rankModel struct {
-	hosts       map[string]*endpointHost // by slug; nil until the first good fetch
-	slugByName  map[string]string
-	fetchedAt   time.Time // last attempt, good or not
-	fetching    bool
-	stats       map[string]*hostStats
-	seedStarted bool
+	hosts      map[string]*endpointHost // by slug; nil until the first good read
+	slugByName map[string]string
+	fetchedAt  time.Time // last attempt, good or not
+	fetching   bool
+	stats      map[string]*hostStats
+	// seedFrom is when the read-back of the last day's calls began (zero: not
+	// begun). Live samples are all newer, so the read-back stops there and no
+	// call is counted twice.
+	seedFrom time.Time
 }
 
 type demotion struct {
@@ -195,9 +205,21 @@ type demotion struct {
 	reason string
 }
 
+// rankTrial is a run of trialCalls calls sent first to one host. Each call is
+// given a slot when it is sent, so its outcome is matched to this trial and to
+// its place in the run, whatever order the answers come back in.
 type rankTrial struct {
-	host  string
-	calls int
+	id         int64
+	host       string
+	dispatched int // slots handed out
+	resolved   int // slots whose outcome came back
+}
+
+// rankTicket goes with one ranked call and comes back with its outcome.
+// trialID is 0 for a call that is not part of a trial.
+type rankTicket struct {
+	trialID int64
+	slot    int
 }
 
 // RankChange is the last change of a ladder's head, for the admin view.
@@ -213,11 +235,7 @@ type rankLadder struct {
 	model      string
 	preference []string
 	head       string
-	// headForHealth: the head holds its place only because a host before it
-	// was moved down. When that host recovers, it may take the head back at
-	// once (no price hold).
-	headForHealth bool
-	demoted       map[string]*demotion
+	demoted    map[string]*demotion
 	// lastLevel and lastRecovered set the next wait when a host fails again
 	// within a day of recovering.
 	lastLevel       map[string]int
@@ -233,10 +251,11 @@ type rankLadder struct {
 // hostRanker holds every ladder. One mutex guards all of it: the work under
 // it is small map and slice updates, and calls are a few a second at most.
 type hostRanker struct {
-	mu         sync.Mutex
-	models     map[string]*rankModel
-	ladders    map[string]*rankLadder
-	lastAlerts map[string]time.Time // model + "\x00" + host
+	mu          sync.Mutex
+	models      map[string]*rankModel
+	ladders     map[string]*rankLadder
+	lastAlerts  map[string]time.Time // model + "\x00" + host
+	nextTrialID int64
 }
 
 func (p *Providers) ranker() *hostRanker {
@@ -272,8 +291,11 @@ func (r *hostRanker) model(name string) *rankModel {
 	return m
 }
 
+// ladderKey is the model and the configured order as a JSON array, so no two
+// different configurations can share a ladder.
 func ladderKey(model string, preference []string) string {
-	return model + "|" + strings.Join(preference, ",")
+	b, _ := json.Marshal(append([]string{model}, preference...))
+	return string(b)
 }
 
 func (r *hostRanker) ladder(model string, preference []string) *rankLadder {
@@ -295,24 +317,29 @@ func (r *hostRanker) ladder(model string, preference []string) *rankLadder {
 	return l
 }
 
-// addSample keeps a host's last `window` samples, dropping old ones.
-func (m *rankModel) addSample(slug string, s RankSample, window int, now time.Time) {
+// keepNewest sorts samples by time and keeps the newest `window` that are
+// not older than sampleMaxAge.
+func keepNewest(samples []RankSample, window int, now time.Time) []RankSample {
+	sort.SliceStable(samples, func(i, j int) bool { return samples[i].At.Before(samples[j].At) })
+	cut := 0
+	for cut < len(samples) && now.Sub(samples[cut].At) > sampleMaxAge {
+		cut++
+	}
+	if extra := len(samples) - cut - window; extra > 0 {
+		cut += extra
+	}
+	return append([]RankSample(nil), samples[cut:]...)
+}
+
+// addSamples merges samples into a host's window by time, so an older batch
+// (the start-up read-back) never pushes out newer live ones.
+func (m *rankModel) addSamples(slug string, add []RankSample, window int, now time.Time) {
 	st := m.stats[slug]
 	if st == nil {
 		st = &hostStats{}
 		m.stats[slug] = st
 	}
-	st.samples = append(st.samples, s)
-	cut := 0
-	for cut < len(st.samples) && now.Sub(st.samples[cut].At) > sampleMaxAge {
-		cut++
-	}
-	if extra := len(st.samples) - cut - window; extra > 0 {
-		cut += extra
-	}
-	if cut > 0 {
-		st.samples = append([]RankSample(nil), st.samples[cut:]...)
-	}
+	st.samples = keepNewest(append(st.samples, add...), window, now)
 }
 
 // rate is a host's billed cost per million tokens (input + cache read +
@@ -341,13 +368,14 @@ func (m *rankModel) rate(slug string, minSamples int, now time.Time) (float64, b
 }
 
 // estimate is a host's cost per million tokens from its catalog prices, on
-// the token mix of the head's recent calls. It assumes the host caches as well
-// as the head does, so it is optimistic for a host that caches badly; a trial
+// the token mix of the head's recent calls: the cheapest of its endpoints that
+// are up, each priced as a whole. It assumes the host caches as well as the
+// head does, so it is optimistic for a host that caches badly; a trial
 // measures the truth before the host can lead.
 func (m *rankModel) estimate(slug, head string) (float64, bool) {
 	h := m.hosts[slug]
 	st := m.stats[head]
-	if h == nil || st == nil || len(st.samples) == 0 {
+	if h == nil || st == nil || len(st.samples) == 0 || len(h.Prices) == 0 {
 		return 0, false
 	}
 	var in, cr, out float64
@@ -360,12 +388,18 @@ func (m *rankModel) estimate(slug, head string) (float64, bool) {
 	if tokens <= 0 {
 		return 0, false
 	}
-	cacheRate := h.Input
-	if h.HasCacheRead {
-		cacheRate = h.CacheRead
+	best, found := 0.0, false
+	for _, pt := range h.Prices {
+		cacheRate := pt.Input
+		if pt.HasCacheRead {
+			cacheRate = pt.CacheRead
+		}
+		rate := (in*pt.Input + cr*cacheRate + out*pt.Output) / tokens * 1e6
+		if !found || rate < best {
+			best, found = rate, true
+		}
 	}
-	cost := in*h.Input + cr*cacheRate + out*h.Output
-	return cost / tokens * 1e6, true
+	return best, found
 }
 
 func (l *rankLadder) healthy() []string {
@@ -378,10 +412,15 @@ func (l *rankLadder) healthy() []string {
 	return out
 }
 
-// order is the order sent to OpenRouter: a trial host first while a trial
-// runs, then the head, the other healthy hosts in preference order, and the
-// moved-down hosts last (still allowed, as a last resort).
-func (l *rankLadder) order() []string {
+// order is the order sent to OpenRouter: the trial host first when this call
+// is a trial call, then the head, the other healthy hosts in preference order,
+// and the moved-down hosts last (still allowed, as a last resort). When every
+// host is moved down, it is the configured order as written: there is nothing
+// better to go on, and OpenRouter still tries them all.
+func (l *rankLadder) order(trialFirst bool) []string {
+	if len(l.healthy()) == 0 {
+		return append([]string(nil), l.preference...)
+	}
 	out := make([]string, 0, len(l.preference))
 	seen := map[string]bool{}
 	add := func(h string) {
@@ -390,7 +429,7 @@ func (l *rankLadder) order() []string {
 			out = append(out, h)
 		}
 	}
-	if l.trial != nil {
+	if trialFirst && l.trial != nil {
 		add(l.trial.host)
 	}
 	if l.demoted[l.head] == nil {
@@ -413,6 +452,18 @@ type rankEvent struct {
 	action string
 	fields logger.Fields
 	alert  *RankAlert
+	ladder *rankLadder
+}
+
+// finishEvents fills each alert with the order of its own ladder after every
+// change of this step. It runs under the lock, so the order is the one calls
+// use from now on.
+func finishEvents(events []rankEvent) {
+	for i := range events {
+		if events[i].alert != nil {
+			events[i].alert.Order = events[i].ladder.order(false)
+		}
+	}
 }
 
 func (l *rankLadder) setHead(to, reason string, now time.Time, events *[]rankEvent) {
@@ -424,12 +475,12 @@ func (l *rankLadder) setHead(to, reason string, now time.Time, events *[]rankEve
 	l.lastChange = &RankChange{At: now, From: from, To: to, Reason: reason}
 	*events = append(*events, rankEvent{action: "rank-head", fields: logger.Fields{
 		{Key: "model", Value: l.model}, {Key: "from", Value: from}, {Key: "to", Value: to},
-		{Key: "reason", Value: reason}, {Key: "order", Value: strings.Join(l.order(), ",")},
+		{Key: "reason", Value: reason}, {Key: "order", Value: strings.Join(l.order(false), ",")},
 	}})
 }
 
 // demote moves a host to the end of the ladder for a wait that doubles when it
-// fails again within a day of its last recovery.
+// fails again within a day of its last recovery. A trial of the host ends.
 func (r *hostRanker) demote(l *rankLadder, host, reason string, s rankSettings, now time.Time, events *[]rankEvent) {
 	if l.demoted[host] != nil {
 		return
@@ -452,7 +503,7 @@ func (r *hostRanker) demote(l *rankLadder, host, reason string, s rankSettings, 
 		l.trial = nil
 		l.lastTrial[host] = now
 	}
-	ev := rankEvent{action: "rank-demote", fields: logger.Fields{
+	ev := rankEvent{action: "rank-demote", ladder: l, fields: logger.Fields{
 		{Key: "model", Value: l.model}, {Key: "host", Value: host}, {Key: "reason", Value: reason},
 		{Key: "wait_minutes", Value: int(wait / time.Minute)},
 	}}
@@ -466,11 +517,28 @@ func (r *hostRanker) demote(l *rankLadder, host, reason string, s rankSettings, 
 	*events = append(*events, ev)
 }
 
-// step applies the rules that depend on time and state: recoveries, the head
-// choice, and starting a trial. It runs on every call and endpoint refresh.
+// step applies the rules that depend on time and state: the endpoint list,
+// recoveries, the head choice, and starting a trial. It runs on every call,
+// every outcome and every endpoint refresh, so a new ladder sees an outage
+// the cached endpoint list already shows.
 func (r *hostRanker) step(l *rankLadder, m *rankModel, s rankSettings, now time.Time, events *[]rankEvent) {
-	// Recoveries: the wait is over and OpenRouter lists the host as up (or we
-	// have no endpoint list to say otherwise).
+	// The endpoint list: a host it lists as down, or no longer lists, is moved
+	// down.
+	if m.hosts != nil {
+		for _, h := range l.preference {
+			switch eh := m.hosts[h]; {
+			case eh == nil:
+				r.demote(l, h, "OpenRouter no longer lists it for this model", s, now, events)
+			case !eh.Up:
+				r.demote(l, h, "OpenRouter lists it as down", s, now, events)
+			}
+		}
+	}
+
+	// Recoveries: the wait is over and OpenRouter lists the host as up. With
+	// no endpoint list read yet (the read may be failing), the wait alone
+	// decides; otherwise a host moved down for falling back could never return.
+	var recovered []string
 	for _, h := range l.preference {
 		d := l.demoted[h]
 		if d == nil || now.Before(d.until) {
@@ -483,6 +551,7 @@ func (r *hostRanker) step(l *rankLadder, m *rankModel, s rankSettings, now time.
 		}
 		delete(l.demoted, h)
 		l.lastRecovered[h] = now
+		recovered = append(recovered, h)
 		*events = append(*events, rankEvent{action: "rank-recover", fields: logger.Fields{
 			{Key: "model", Value: l.model}, {Key: "host", Value: h},
 		}})
@@ -490,8 +559,7 @@ func (r *hostRanker) step(l *rankLadder, m *rankModel, s rankSettings, now time.
 
 	healthy := l.healthy()
 	if len(healthy) == 0 {
-		// Every host is moved down: keep the order as it is; OpenRouter still
-		// tries them all.
+		// Every host is moved down; order() sends the configured order.
 		return
 	}
 
@@ -510,22 +578,18 @@ func (r *hostRanker) step(l *rankLadder, m *rankModel, s rankSettings, now time.
 		return pick
 	}
 
-	if l.demoted[l.head] != nil {
-		r.trialEnd(l, now)
-		l.setHead(best(), "health: "+l.head+" moved down ("+l.demoted[l.head].reason+")", now, events)
-		l.headForHealth = true
-		return
-	}
-	if l.headForHealth {
-		// A recovered host takes the head back at once if it should lead:
-		// cheaper by measured rate, or earlier in the configured order.
-		if b := best(); l.preferredOver(b, l.head, m, s, now) {
-			l.setHead(b, "recovered", now, events)
+	if d := l.demoted[l.head]; d != nil {
+		from := l.head
+		l.setHead(best(), "health: "+from+" moved down ("+d.reason+")", now, events)
+	} else {
+		// A host that recovered in this step takes the head back at once (no
+		// price hold) if it should lead: cheaper by measured rate, or earlier
+		// in the configured order when either is unmeasured.
+		for _, h := range recovered {
+			if l.preferredOver(h, l.head, m, s, now) {
+				l.setHead(h, "recovered", now, events)
+			}
 		}
-		if len(l.demoted) == 0 {
-			l.headForHealth = false
-		}
-		return
 	}
 
 	if l.trial != nil {
@@ -535,8 +599,8 @@ func (r *hostRanker) step(l *rankLadder, m *rankModel, s rankSettings, now time.
 	if !measured {
 		return
 	}
-	// Price: another measured host is cheaper by the gain, and the hold since
-	// the last price change has passed.
+	// Price: another measured healthy host is cheaper by the gain, and the
+	// hold since the last price change has passed (or a trial just ended).
 	trialDone := l.trialDone
 	l.trialDone = false
 	if trialDone || now.Sub(l.lastPriceSwitch) >= s.priceHold {
@@ -567,7 +631,8 @@ func (r *hostRanker) step(l *rankLadder, m *rankModel, s rankSettings, now time.
 		if !ok || est > headRate*(1-s.priceGain) {
 			continue
 		}
-		l.trial = &rankTrial{host: h}
+		r.nextTrialID++
+		l.trial = &rankTrial{id: r.nextTrialID, host: h}
 		l.lastTrial[h] = now
 		*events = append(*events, rankEvent{action: "rank-trial", fields: logger.Fields{
 			{Key: "model", Value: l.model}, {Key: "host", Value: h},
@@ -577,9 +642,9 @@ func (r *hostRanker) step(l *rankLadder, m *rankModel, s rankSettings, now time.
 	}
 }
 
-// preferredOver says whether a should lead instead of b after a recovery: the
-// cheaper by measured rate when both are measured, otherwise the earlier in
-// the configured order.
+// preferredOver says whether a should lead instead of b: the cheaper by
+// measured rate when both are measured, otherwise the earlier in the
+// configured order.
 func (l *rankLadder) preferredOver(a, b string, m *rankModel, s rankSettings, now time.Time) bool {
 	if a == b {
 		return false
@@ -590,13 +655,6 @@ func (l *rankLadder) preferredOver(a, b string, m *rankModel, s rankSettings, no
 		return ra < rb
 	}
 	return indexOf(l.preference, a) < indexOf(l.preference, b)
-}
-
-func (r *hostRanker) trialEnd(l *rankLadder, now time.Time) {
-	if l.trial != nil {
-		l.lastTrial[l.trial.host] = now
-		l.trial = nil
-	}
 }
 
 func indexOf(list []string, s string) int {
@@ -613,7 +671,9 @@ func formatRate(r float64) string {
 }
 
 // rankPreference reads the configured order when the agent opted in with
-// "auto_rank": true. ok is false when ranking does not apply.
+// "auto_rank": true. ok is false when ranking does not apply, including an
+// order with an entry that is not a non-empty string or that repeats: such a
+// list is sent as written rather than rewritten.
 func rankPreference(routing *object) ([]string, bool) {
 	if v, _ := routing.Get("auto_rank"); v != true {
 		return nil, false
@@ -623,23 +683,22 @@ func rankPreference(routing *object) ([]string, bool) {
 		return nil, false
 	}
 	seen := map[string]bool{}
-	var out []string
+	out := make([]string, 0, len(list))
 	for _, x := range list {
 		s, ok := x.(string)
-		s = strings.TrimSpace(s)
-		if !ok || s == "" || seen[s] {
-			continue
+		if !ok || s == "" || s != strings.TrimSpace(s) || seen[s] {
+			return nil, false
 		}
 		seen[s] = true
 		out = append(out, s)
 	}
-	return out, len(out) > 0
+	return out, true
 }
 
-// rankOrder returns the order to send for this call. It also starts a
-// background read of the endpoint list and of the last day's samples when
-// they are due.
-func (p *Providers) rankOrder(model string, preference []string) []string {
+// rankOrder returns the order to send for this call and its ticket. It also
+// starts a background read of the endpoint list and of the last day's samples
+// when they are due.
+func (p *Providers) rankOrder(model string, preference []string) ([]string, rankTicket) {
 	s := p.rankSettings()
 	r := p.ranker()
 	now := p.now()
@@ -649,15 +708,23 @@ func (p *Providers) rankOrder(model string, preference []string) []string {
 	m := r.model(model)
 	l := r.ladder(model, preference)
 	r.step(l, m, s, now, &events)
-	order := l.order()
+	var ticket rankTicket
+	trialCall := false
+	if l.trial != nil && l.trial.dispatched < s.trialCalls {
+		ticket = rankTicket{trialID: l.trial.id, slot: l.trial.dispatched}
+		l.trial.dispatched++
+		trialCall = true
+	}
+	order := l.order(trialCall)
 	fetch := !m.fetching && (m.fetchedAt.IsZero() || now.Sub(m.fetchedAt) >= s.refresh)
 	if fetch {
 		m.fetching = true
 	}
-	seed := !m.seedStarted && p.RankSeed != nil
+	seed := m.seedFrom.IsZero() && p.RankSeed != nil
 	if seed {
-		m.seedStarted = true
+		m.seedFrom = now
 	}
+	finishEvents(events)
 	r.mu.Unlock()
 
 	p.emitRank(events)
@@ -665,16 +732,18 @@ func (p *Providers) rankOrder(model string, preference []string) []string {
 		go p.refreshEndpoints(model)
 	}
 	if seed {
-		go p.seedRank(model)
+		go p.seedRank(model, now)
 	}
-	return order
+	return order, ticket
 }
 
-// rankObserve records the outcome of a call that was sent with a ranked
-// order. servedBy is the host that answered ("" when unknown); billed is
-// whether usage.Cost is OpenRouter's billed figure.
-func (p *Providers) rankObserve(model string, preference, sent []string, servedBy string, usage Usage, billed bool) {
-	if len(sent) == 0 || servedBy == "" {
+// rankObserve records the outcome of a call sent with a ranked order. Every
+// ranked call reports back exactly once, also when it failed (servedBy ""),
+// so a trial never waits for a slot that will not come back. servedBy is the
+// host that answered; billed says whether usage.Cost is OpenRouter's billed
+// figure.
+func (p *Providers) rankObserve(model string, preference, sent []string, ticket rankTicket, servedBy string, usage Usage, billed bool) {
+	if len(sent) == 0 {
 		return
 	}
 	s := p.rankSettings()
@@ -685,56 +754,61 @@ func (p *Providers) rankObserve(model string, preference, sent []string, servedB
 	r.mu.Lock()
 	m := r.model(model)
 	l := r.ladder(model, preference)
-	served := m.slugOf(servedBy)
 	first := sent[0]
-	ok := served == first
-
-	sample := billed && usage.Cost != nil
-	inTrial := l.trial != nil && l.trial.host == first
-	if inTrial {
-		l.trial.calls++
-		// The first calls of a trial warm the host's cache; their cost would
-		// make it look dearer than it is.
-		if l.trial.calls <= s.trialWarmup {
-			sample = false
-		}
-		if ok && l.trial.calls >= s.trialCalls {
-			r.trialEnd(l, now)
-			// A finished trial may take the head at once, without the hold.
-			l.trialDone = true
+	served := ""
+	if servedBy != "" {
+		served = m.slugOf(servedBy)
+	}
+	sample := func() {
+		if billed && usage.Cost != nil && served != "" {
+			m.addSamples(served, []RankSample{{
+				At: now, ServedBy: servedBy, Input: num0(usage.InputTokens),
+				CacheRead: num0(usage.CacheReadInputTokens), Output: num0(usage.OutputTokens), Cost: *usage.Cost,
+			}}, s.sampleWindow, now)
 		}
 	}
-	if sample {
-		m.addSample(served, RankSample{
-			At: now, ServedBy: servedBy, Input: num0(usage.InputTokens),
-			CacheRead: num0(usage.CacheReadInputTokens), Output: num0(usage.OutputTokens), Cost: *usage.Cost,
-		}, s.sampleWindow, now)
-	}
 
-	if !ok {
-		outcomes := append(l.firstOutcomes[first], false)
+	if ticket.trialID != 0 {
+		// A trial call. An answer from a trial that has since ended (moved
+		// down, or replaced) counts for nothing.
+		if t := l.trial; t != nil && t.id == ticket.trialID {
+			t.resolved++
+			switch {
+			case served != "" && served != t.host:
+				// One fallback ends the trial: the host is moved down.
+				r.demote(l, t.host, "trial call fell back to "+served, s, now, &events)
+			case served == t.host && ticket.slot >= s.trialWarmup:
+				// The first slots warm the host's cache; their cost would
+				// make it look dearer than it is.
+				sample()
+			}
+			// The trial ends once every slot has answered, never earlier, so
+			// a late fallback still counts.
+			if l.trial == t && t.resolved >= s.trialCalls {
+				l.trial = nil
+				l.lastTrial[t.host] = now
+				l.trialDone = true
+			}
+		}
+	} else if served != "" {
+		sample()
+		outcomes := append(l.firstOutcomes[first], served == first)
 		if len(outcomes) > s.failWindow {
 			outcomes = outcomes[len(outcomes)-s.failWindow:]
 		}
 		l.firstOutcomes[first] = outcomes
 		fails := 0
-		for _, o := range outcomes {
-			if !o {
+		for _, ok := range outcomes {
+			if !ok {
 				fails++
 			}
 		}
-		// A trial host gets no second chance: one fallback ends its trial.
-		if inTrial || fails >= s.failThreshold {
+		if fails >= s.failThreshold {
 			r.demote(l, first, "calls fell back to "+served, s, now, &events)
 		}
-	} else {
-		outcomes := append(l.firstOutcomes[first], true)
-		if len(outcomes) > s.failWindow {
-			outcomes = outcomes[len(outcomes)-s.failWindow:]
-		}
-		l.firstOutcomes[first] = outcomes
 	}
 	r.step(l, m, s, now, &events)
+	finishEvents(events)
 	r.mu.Unlock()
 
 	p.emitRank(events)
@@ -749,40 +823,20 @@ func num0(v any) float64 {
 	return f
 }
 
+// emitRank logs the events and starts the alerts. It runs after the lock is
+// released.
 func (p *Providers) emitRank(events []rankEvent) {
 	for _, e := range events {
 		p.logProvider(e.action, e.fields)
 		if e.alert != nil && p.RankAlert != nil {
-			alert := *e.alert
-			// The order after the change, read under the lock.
-			alert.Order = p.currentOrder(alert.Model, alert.Host)
 			// The alert mails, so it must not hold up the call.
-			go p.RankAlert(alert)
+			go p.RankAlert(*e.alert)
 		}
 	}
 }
 
-// currentOrder is the order of the first ladder of model that holds host.
-func (p *Providers) currentOrder(model, host string) []string {
-	r := p.ranker()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	keys := make([]string, 0, len(r.ladders))
-	for k := range r.ladders {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		l := r.ladders[k]
-		if l.model == model && indexOf(l.preference, host) < len(l.preference) {
-			return l.order()
-		}
-	}
-	return nil
-}
-
-// refreshEndpoints reads OpenRouter's endpoint list for model and applies it:
-// a host it lists as down, or no longer lists, is moved down.
+// refreshEndpoints reads OpenRouter's endpoint list for model and applies it
+// to every ladder of the model (step moves down the hosts it lists as down).
 func (p *Providers) refreshEndpoints(model string) {
 	ctx, cancel := context.WithTimeout(context.Background(), endpointFetchTimeout)
 	defer cancel()
@@ -811,30 +865,22 @@ func (p *Providers) refreshEndpoints(model string) {
 		m.slugByName[h.Name] = slug
 	}
 	for _, l := range r.ladders {
-		if l.model != model {
-			continue
+		if l.model == model {
+			r.step(l, m, s, now, &events)
 		}
-		for _, h := range l.preference {
-			eh := hosts[h]
-			switch {
-			case eh == nil:
-				r.demote(l, h, "OpenRouter no longer lists it for this model", s, now, &events)
-			case !eh.Up:
-				r.demote(l, h, "OpenRouter lists it as down", s, now, &events)
-			}
-		}
-		r.step(l, m, s, now, &events)
 	}
+	finishEvents(events)
 	r.mu.Unlock()
 	p.emitRank(events)
 }
 
-// seedRank reads back the last day's billed calls for model, so a restart
-// keeps the measured rates.
-func (p *Providers) seedRank(model string) {
+// seedRank reads back the billed calls of the last day for model, up to
+// before (when the ranker first used the model), so a restart keeps the
+// measured rates without counting a live call twice.
+func (p *Providers) seedRank(model string, before time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	samples, err := p.RankSeed(ctx, model)
+	samples, err := p.RankSeed(ctx, model, before)
 	if err != nil {
 		p.logProvider("rank-seed-error", logger.Fields{{Key: "model", Value: model}, {Key: "error", Value: err.Error()}})
 		return
@@ -844,13 +890,16 @@ func (p *Providers) seedRank(model string) {
 	now := p.now()
 	r.mu.Lock()
 	m := r.model(model)
-	// Oldest first, so each host keeps its newest samples.
-	sort.SliceStable(samples, func(i, j int) bool { return samples[i].At.Before(samples[j].At) })
+	bySlug := map[string][]RankSample{}
 	for _, smp := range samples {
-		if smp.ServedBy == "" {
+		if smp.ServedBy == "" || !smp.At.Before(before) {
 			continue
 		}
-		m.addSample(m.slugOf(smp.ServedBy), smp, s.sampleWindow, now)
+		slug := m.slugOf(smp.ServedBy)
+		bySlug[slug] = append(bySlug[slug], smp)
+	}
+	for slug, list := range bySlug {
+		m.addSamples(slug, list, s.sampleWindow, now)
 	}
 	r.mu.Unlock()
 	p.logProvider("rank-seeded", logger.Fields{{Key: "model", Value: model}, {Key: "samples", Value: len(samples)}})
@@ -870,16 +919,15 @@ type RankHostState struct {
 
 // RankLadderState is one ladder, for the admin view.
 type RankLadderState struct {
-	Model         string          `json:"model"`
-	Preference    []string        `json:"preference"`
-	Order         []string        `json:"order"`
-	Head          string          `json:"head"`
-	HeadForHealth bool            `json:"head_for_health"`
-	Trial         string          `json:"trial,omitempty"`
-	TrialCalls    int             `json:"trial_calls,omitempty"`
-	LastChange    *RankChange     `json:"last_change"`
-	EndpointsAt   *time.Time      `json:"endpoints_read_at"`
-	Hosts         []RankHostState `json:"hosts"`
+	Model       string          `json:"model"`
+	Preference  []string        `json:"preference"`
+	Order       []string        `json:"order"`
+	Head        string          `json:"head"`
+	Trial       string          `json:"trial,omitempty"`
+	TrialCalls  int             `json:"trial_calls,omitempty"`
+	LastChange  *RankChange     `json:"last_change"`
+	EndpointsAt *time.Time      `json:"endpoints_read_at"`
+	Hosts       []RankHostState `json:"hosts"`
 }
 
 // RankState is every ladder, sorted by model and configured order.
@@ -899,11 +947,11 @@ func (p *Providers) RankState() []RankLadderState {
 		l := r.ladders[k]
 		m := r.model(l.model)
 		st := RankLadderState{
-			Model: l.model, Preference: append([]string(nil), l.preference...), Order: l.order(),
-			Head: l.head, HeadForHealth: l.headForHealth, LastChange: l.lastChange,
+			Model: l.model, Preference: append([]string(nil), l.preference...), Order: l.order(false),
+			Head: l.head, LastChange: l.lastChange,
 		}
 		if l.trial != nil {
-			st.Trial, st.TrialCalls = l.trial.host, l.trial.calls
+			st.Trial, st.TrialCalls = l.trial.host, l.trial.resolved
 		}
 		if m.hosts != nil {
 			t := m.fetchedAt

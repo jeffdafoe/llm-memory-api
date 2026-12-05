@@ -70,18 +70,24 @@ func superadmins(ctx context.Context, conn db.DB) ([]string, error) {
 	return names, rows.Err()
 }
 
-// rankSeed reads back the billed OpenRouter calls of the last day for one
-// model, so the ranker keeps its measured cost per host across a restart.
-func rankSeed(conn db.DB) func(ctx context.Context, model string) ([]providers.RankSample, error) {
-	return func(ctx context.Context, model string) ([]providers.RankSample, error) {
+// rankSeed reads back the OpenRouter calls of the last day for one model, up
+// to before, so the ranker keeps its measured cost per host across a restart.
+//
+// The cost column does not record whether OpenRouter billed it or memory-api
+// estimated it from the catalog. A row with served_by comes from an
+// OpenRouter answer, and OpenRouter reports the billed cost on every answer
+// (usage.cost), so these rows are taken as billed; an estimate would only
+// make that host look a little dearer or cheaper until live calls replace it.
+func rankSeed(conn db.DB) func(ctx context.Context, model string, before time.Time) ([]providers.RankSample, error) {
+	return func(ctx context.Context, model string, before time.Time) ([]providers.RankSample, error) {
 		rows, err := conn.Query(ctx, `
             SELECT created_at, served_by, COALESCE(input_tokens, 0), COALESCE(cache_read_tokens, 0),
                    COALESCE(output_tokens, 0), cost
               FROM virtual_agent_calls
              WHERE provider = 'openrouter' AND model = $1
                AND status = 'success' AND served_by IS NOT NULL AND cost IS NOT NULL
-               AND created_at > NOW() - INTERVAL '1 day'
-             ORDER BY created_at`, model)
+               AND created_at > NOW() - INTERVAL '1 day' AND created_at < $2
+             ORDER BY created_at`, model, before)
 		if err != nil {
 			return nil, err
 		}

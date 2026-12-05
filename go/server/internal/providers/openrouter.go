@@ -303,6 +303,7 @@ func openrouterCreateCall(p *Providers, model, apiKey string, configuration any)
 		// hosts, and the ranker (openrouter_rank.go) picks the order for this
 		// call. auto_rank is ours, so it is never sent to OpenRouter.
 		var rankedPreference, rankedOrder []string
+		var ticket rankTicket
 		if routing, ok := member(conf, "provider").(*object); ok {
 			sent := routing
 			if routing.Has("auto_rank") {
@@ -310,11 +311,22 @@ func openrouterCreateCall(p *Providers, model, apiKey string, configuration any)
 				sent.Delete("auto_rank")
 				if preference, ok := rankPreference(routing); ok && p.rankSettings().enabled {
 					rankedPreference = preference
-					rankedOrder = p.rankOrder(model, preference)
+					rankedOrder, ticket = p.rankOrder(model, preference)
 					sent.Set("order", stringsToValues(rankedOrder, len(rankedOrder)))
 				}
 			}
 			body.Set("provider", sent)
+		}
+		// Every ranked call reports back once. A call that ends in an error
+		// (or before served_by is read) reports with no host, so a trial slot
+		// is never left waiting. The deferred func runs when this call returns.
+		rankReported := false
+		if rankedOrder != nil {
+			defer func() {
+				if !rankReported {
+					p.rankObserve(model, rankedPreference, rankedOrder, ticket, "", Usage{}, false)
+				}
+			}()
 		}
 
 		p.logProvider("api-call", logger.Fields{{Key: "provider", Value: "openrouter"}, {Key: "model", Value: model}, {Key: "tools", Value: useTools}})
@@ -400,7 +412,8 @@ func openrouterCreateCall(p *Providers, model, apiKey string, configuration any)
 		}
 		if rankedOrder != nil {
 			served, _ := servedBy.(string)
-			p.rankObserve(model, rankedPreference, rankedOrder, served, usage, costSource == "billed" && cost != nil)
+			rankReported = true
+			p.rankObserve(model, rankedPreference, rankedOrder, ticket, served, usage, costSource == "billed" && cost != nil)
 		}
 
 		toolCalls, err := chatToolCalls(p, "openrouter", model, "((choice.message && choice.message.tool_calls) || []).filter", message, true, opts)
