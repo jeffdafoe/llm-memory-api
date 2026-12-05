@@ -73,11 +73,9 @@ func superadmins(ctx context.Context, conn db.DB) ([]string, error) {
 // rankSeed reads back the OpenRouter calls of the last day for one model, up
 // to before, so the ranker keeps its measured cost per host across a restart.
 //
-// The cost column does not record whether OpenRouter billed it or memory-api
-// estimated it from the catalog. A row with served_by comes from an
-// OpenRouter answer, and OpenRouter reports the billed cost on every answer
-// (usage.cost), so these rows are taken as billed; an estimate would only
-// make that host look a little dearer or cheaper until live calls replace it.
+// Only rows whose cost OpenRouter billed (cost_source 'billed') are read, the
+// same rule the live path uses; an estimate from the catalog never counts.
+// Rows from before LLM-1229 have no cost_source and are skipped.
 func rankSeed(conn db.DB) func(ctx context.Context, model string, before time.Time) ([]providers.RankSample, error) {
 	return func(ctx context.Context, model string, before time.Time) ([]providers.RankSample, error) {
 		rows, err := conn.Query(ctx, `
@@ -86,6 +84,7 @@ func rankSeed(conn db.DB) func(ctx context.Context, model string, before time.Ti
               FROM virtual_agent_calls
              WHERE provider = 'openrouter' AND model = $1
                AND status = 'success' AND served_by IS NOT NULL AND cost IS NOT NULL
+               AND cost_source = 'billed'
                AND created_at > NOW() - INTERVAL '1 day' AND created_at < $2
              ORDER BY created_at`, model, before)
 		if err != nil {

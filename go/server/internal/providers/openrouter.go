@@ -399,6 +399,9 @@ func openrouterCreateCall(p *Providers, model, apiKey string, configuration any)
 			}
 		}
 		usage.Cost = cost
+		if cost != nil {
+			usage.CostSource = &costSource
+		}
 
 		// The upstream host that served the call, for spend queries. Trimmed
 		// and capped; blank is left unset so the column stays NULL.

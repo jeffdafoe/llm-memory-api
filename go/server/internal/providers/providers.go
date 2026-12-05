@@ -269,6 +269,10 @@ type Usage struct {
 	CacheReadInputTokens     any
 	Cost                     *float64
 	ServedBy                 *string
+	// CostSource says where Cost came from: "billed" (the provider's own
+	// figure) or "catalog-estimate". Only OpenRouter sets it; it is stored
+	// with the call (virtual_agent_calls.cost_source) and not sent anywhere.
+	CostSource *string
 }
 
 func (u Usage) MarshalJSON() ([]byte, error) {
