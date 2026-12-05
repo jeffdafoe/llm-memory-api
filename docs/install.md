@@ -120,15 +120,15 @@ The server also has its own cleanup job (`cleanup_cron_schedule`, default 05:00 
 
 ## Certificates
 
-The install gets the first certificate with `certbot --standalone`. Standalone needs port 80 free, so the install stops nginx for a short time. A renewal cannot do that while nginx runs, so after the first install, change the certificate to renew through nginx. Do this one time:
+The install gets a Let's Encrypt certificate for each host name and its `www.` name. certbot gets it through nginx, so nginx continues to run. The certbot package's timer (`certbot.timer`) runs two times a day and renews each certificate some weeks before it expires. nginx reloads after each renewal.
+
+To make sure that renewal works, run:
 
 ```bash
-sudo apt install python3-certbot-nginx
-sudo certbot reconfigure --cert-name <your host> --nginx
 sudo certbot renew --dry-run
 ```
 
-The dry run must end with no failures. After that, the renewal jobs (the weekly `certbot renew` cron job the install adds, and the certbot package's own timer) renew the certificate while nginx runs.
+The dry run must end with no failures.
 
 To add a host name, run `reinstall.sh` and add the name to the list.
 
