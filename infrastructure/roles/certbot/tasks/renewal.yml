@@ -21,7 +21,17 @@
   register: standalone_renewals
   loop: "{{ server_name_list }}"
   changed_when: false
-  failed_when: standalone_renewals.rc > 1
+  # A check-mode run skips the command and has no rc.
+  failed_when: (standalone_renewals.rc | default(0)) > 1
+
+# Written before certbot runs and removed only after nginx has reloaded, so a
+# failed reload, or a certificate that fails to move after another one has
+# moved, is retried on the next run.
+- name: Mark that nginx must reload
+  file:
+    path: /etc/letsencrypt/.reload-nginx-pending
+    state: touch
+  when: standalone_renewals.results | selectattr('rc', 'defined') | selectattr('rc', 'equalto', 0) | list | length > 0
 
 # Obtaining the certificate again is how certbot before 2.3 (no "certbot
 # reconfigure") changes a renewal's authenticator.
@@ -31,21 +41,36 @@
     --non-interactive --force-renewal
     --cert-name {{ item.item }}
     -d {{ item.item }} -d www.{{ item.item }}
-  when: item.rc == 0
+  when: (item.rc | default(1)) == 0
   loop: "{{ standalone_renewals.results }}"
   loop_control:
     label: "{{ item.item }}"
-  register: moved_renewals
 
 # nginx keeps serving the old certificate until it reloads, and the old one
-# expires before the new one is due for renewal. If this reload fails, the
-# play stops here: fix nginx and reload it by hand, because the next run finds
-# nothing left to move and does not reload.
+# expires before the new one is due for renewal.
+- name: Check for a pending nginx reload
+  stat:
+    path: /etc/letsencrypt/.reload-nginx-pending
+  register: reload_pending
+
+# "nginx -s reload" exits 0 once it has sent the signal, even when nginx then
+# rejects the configuration and keeps the old one, so test it first.
+- name: Test the nginx configuration before the reload
+  command: nginx -t
+  changed_when: false
+  when: reload_pending.stat.exists
+
 - name: Reload nginx so it serves the new certificates
   service:
     name: nginx
     state: reloaded
-  when: moved_renewals is changed
+  when: reload_pending.stat.exists
+
+- name: Clear the pending nginx reload
+  file:
+    path: /etc/letsencrypt/.reload-nginx-pending
+    state: absent
+  when: reload_pending.stat.exists
 
 # nginx reads certificate files only when it starts or reloads. A certificate
 # obtained with --nginx also records nginx as its installer, which reloads
