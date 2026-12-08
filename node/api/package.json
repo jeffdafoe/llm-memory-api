@@ -9,7 +9,7 @@
         "dompurify": "^3.5.0",
         "lucide-static": "^1.88.0",
         "marked": "^18.3.0",
-        "mermaid": "^12.4.0",
+        "mermaid": "^12.4.1",
         "svg-pan-zoom": "^3.6.2",
         "vue": "^3.5.46"
     },
