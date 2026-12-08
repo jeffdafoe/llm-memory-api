@@ -6,7 +6,7 @@
         "build:admin": "vite build"
     },
     "dependencies": {
-        "dompurify": "^3.5.0",
+        "dompurify": "^3.5.1",
         "lucide-static": "^1.88.0",
         "marked": "^18.3.0",
         "mermaid": "^12.4.1",
