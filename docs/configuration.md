@@ -518,12 +518,6 @@ Comma-separated backoff delays in seconds for deterministic 4xx client-error ret
 
 For virtual agents on OpenRouter whose configuration sets `"auto_rank": true` in its `provider` object: the server orders the hosts for each call by health and price.
 
-### `provider_rank_alert_mail`
-
-Default: `true`
-
-OpenRouter host ranking (LLM-1229): when an agent's head host is moved down for failing, mail every superadmin ('\*:\*' holder) from system. At most one mail a day per model and host. true or false.
-
 ### `provider_rank_auto`
 
 Default: `true`
