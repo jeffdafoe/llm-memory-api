@@ -58,8 +58,8 @@ type RankSample struct {
 	Cost      float64
 }
 
-// RankAlert is a head host moved down because it failed. The server writes it
-// to its log (at most once a day per model and host).
+// RankAlert is a head host moved down because it failed, at most once a day
+// per model and host, for the optional Providers.RankAlert handler.
 type RankAlert struct {
 	Model  string
 	Host   string
@@ -841,7 +841,7 @@ func (p *Providers) emitRank(events []rankEvent) {
 	for _, e := range events {
 		p.logProvider(e.action, e.fields)
 		if e.alert != nil && p.RankAlert != nil {
-			// The alert mails, so it must not hold up the call.
+			// A handler may be slow, so it must not hold up the call.
 			go p.RankAlert(*e.alert)
 		}
 	}

@@ -2,29 +2,11 @@ package server
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
-	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/providers"
 )
-
-// rankAlert writes a line to the server log when an OpenRouter head host was
-// moved down for failing (LLM-1229). Hosts move down several times a day in
-// normal use, so it is not an error_log row and not a mail (LLM-1271); the
-// live order is on the admin Agents page.
-// It runs on its own goroutine (providers starts it), so no call waits for it.
-func rankAlert(log *logger.Logger) func(providers.RankAlert) {
-	return func(a providers.RankAlert) {
-		log.Log("provider", "rank-demote", logger.Fields{
-			{Key: "model", Value: a.Model},
-			{Key: "host", Value: a.Host},
-			{Key: "reason", Value: a.Reason},
-			{Key: "order", Value: strings.Join(a.Order, ", ")},
-		})
-	}
-}
 
 // rankSeed reads back the OpenRouter calls of the last day for one model, up
 // to before, so the ranker keeps its measured cost per host across a restart.
