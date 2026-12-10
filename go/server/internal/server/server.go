@@ -159,9 +159,9 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 		},
 	}
 	s.Logins.OnBurst = loginAlert(conn, log, mailService)
-	// OpenRouter host ranking (LLM-1229): admins hear when a head host fails,
-	// and the measured cost per host survives a restart.
-	llm.RankAlert = rankAlert(conn, store, log, mailService)
+	// OpenRouter host ranking (LLM-1229): the server log notes when a head
+	// host fails, and the measured cost per host survives a restart.
+	llm.RankAlert = rankAlert(log)
 	llm.RankSeed = rankSeed(conn)
 	hub.Validate = adminTokenValidator(sessions, log.Errorf)
 	hub.LiveSessions = sessions.Live

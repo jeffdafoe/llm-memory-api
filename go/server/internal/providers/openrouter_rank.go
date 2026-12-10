@@ -58,8 +58,8 @@ type RankSample struct {
 	Cost      float64
 }
 
-// RankAlert is a head host moved down because it failed. The server mails it
-// to the admins (at most once a day per model and host).
+// RankAlert is a head host moved down because it failed. The server writes it
+// to its log (at most once a day per model and host).
 type RankAlert struct {
 	Model  string
 	Host   string
