@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/pashagolub/pgxmock/v6"
@@ -204,6 +205,16 @@ func ownAgent(mock pgxmock.PgxPoolIface, firstOwnershipCheck bool) {
 	}
 }
 
+// currentHashForm matches a hash in auth.HashPassword's form,
+// "<iterations>:<base64>", not auth.Hash's bare hex (LLM-1288).
+type currentHashForm struct{}
+
+func (currentHashForm) Match(v any) bool {
+	s, ok := v.(string)
+	count, _, found := strings.Cut(s, ":")
+	return ok && found && count != ""
+}
+
 func TestAgentsResetPassphrase(t *testing.T) {
 	rt, mock, tokens := newRoutes(t, nil)
 	ownAgent(mock, true)
@@ -216,7 +227,7 @@ func TestAgentsResetPassphrase(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt", "oauth_salt"}).AddRow(&passwordHash, &passwordSalt, ""))
 	mock.ExpectBegin()
 	mock.ExpectQuery(regexp.QuoteMeta("UPDATE actors SET token_hash = $1, token_salt = $2, passphrase_rotated_at = NOW() WHERE id = $3 RETURNING id")).
-		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), 2).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(2))
+		WithArgs(currentHashForm{}, pgxmock.AnyArg(), 2).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(2))
 	mock.ExpectExec(regexp.QuoteMeta("DELETE FROM sessions WHERE actor_id = $1 AND kind = $2")).
 		WithArgs(2, auth.SessionKindAPI).WillReturnResult(pgxmock.NewResult("DELETE", 3))
 	mock.ExpectCommit()

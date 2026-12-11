@@ -412,6 +412,12 @@ func (rt *Routes) actorsVisibilityRead(w http.ResponseWriter, r *http.Request) e
 	if ok, err := rt.actorVisible(w, r, actorID); !ok {
 		return err
 	}
+	// Sight of the actor is not sight of what it sees: a grant to an actor the
+	// caller cannot see is left out, or its name would show (LLM-1288).
+	callerVisible, err := rt.Visibility.VisibleActorIDs(r.Context(), httpapi.StateOf(r).ActorID)
+	if err != nil {
+		return err
+	}
 	rows, err := rt.DB.Query(r.Context(),
 		`SELECT avc.target_actor_id, a.name AS target_name,
                 (ac.actor_id IS NOT NULL) AS target_is_agent,
@@ -434,6 +440,9 @@ func (rt *Routes) actorsVisibilityRead(w http.ResponseWriter, r *http.Request) e
 		}
 		if g.TargetActorID == nil {
 			wildcard = true
+			continue
+		}
+		if !callerVisible.Has(*g.TargetActorID) {
 			continue
 		}
 		grants = append(grants, g)
@@ -467,7 +476,9 @@ func (rt *Routes) actorsVisibilitySave(w http.ResponseWriter, r *http.Request) e
 		return httpapi.BadRequest(w, "Required fields: wildcard (bool), grants (array of actor IDs)")
 	}
 	wildcard := wildcardRaw == "true"
-	if ok, err := rt.actorExists(w, r, actorID); !ok {
+	// actorVisible, not actorExists: a hidden actor answers the same 404 as a
+	// missing one, not the 403 below (LLM-1288).
+	if ok, err := rt.actorVisible(w, r, actorID); !ok {
 		return err
 	}
 	if ok, err := rt.RequireOwnershipID(w, r, actorID); !ok {
@@ -495,16 +506,6 @@ func (rt *Routes) actorsVisibilitySave(w http.ResponseWriter, r *http.Request) e
 		deduped = append(deduped, g)
 	}
 
-	if len(deduped) > 0 {
-		var count int
-		if err := rt.DB.QueryRow(r.Context(), "SELECT count(*) FROM actors WHERE id = ANY($1)", deduped).Scan(&count); err != nil {
-			return err
-		}
-		if count != len(deduped) {
-			return httpapi.BadRequest(w, "One or more target actors do not exist")
-		}
-	}
-
 	callerID := httpapi.StateOf(r).ActorID
 	callerVisible, err := rt.Visibility.VisibleActorIDs(r.Context(), callerID)
 	if err != nil {
@@ -524,13 +525,24 @@ func (rt *Routes) actorsVisibilitySave(w http.ResponseWriter, r *http.Request) e
 			if err != nil {
 				return err
 			}
-		} else {
-			for _, g := range deduped {
-				if !callerVisible.Has(g) {
-					httpapi.WriteError(w, http.StatusForbidden, "FORBIDDEN", "You can only grant visibility of actors you can see yourself")
-					return nil
-				}
+		}
+		// Before the existence check below, and in both modes, so that a
+		// hidden actor and a missing one get the same 403: the caller sees
+		// neither (LLM-1288).
+		for _, g := range deduped {
+			if !callerVisible.Has(g) {
+				httpapi.WriteError(w, http.StatusForbidden, "FORBIDDEN", "You can only grant visibility of actors you can see yourself")
+				return nil
 			}
+		}
+	}
+	if len(deduped) > 0 {
+		var count int
+		if err := rt.DB.QueryRow(r.Context(), "SELECT count(*) FROM actors WHERE id = ANY($1)", deduped).Scan(&count); err != nil {
+			return err
+		}
+		if count != len(deduped) {
+			return httpapi.BadRequest(w, "One or more target actors do not exist")
 		}
 	}
 
@@ -540,8 +552,27 @@ func (rt *Routes) actorsVisibilitySave(w http.ResponseWriter, r *http.Request) e
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, "DELETE FROM actor_visibility_configuration WHERE actor_id = $1", actorID); err != nil {
+	rows, err := tx.Query(ctx, "DELETE FROM actor_visibility_configuration WHERE actor_id = $1 RETURNING target_actor_id", actorID)
+	if err != nil {
 		return err
+	}
+	before, err := pgx.CollectRows(rows, pgx.RowTo[*int])
+	if err != nil {
+		return err
+	}
+	// visibility/read leaves out the grants to actors the caller cannot see,
+	// so the list the dashboard sends back lacks them. They are kept: a save
+	// replaces only what the caller can see.
+	var hidden []int
+	for _, target := range before {
+		if target != nil && !callerVisible.Has(*target) {
+			hidden = append(hidden, *target)
+		}
+	}
+	for _, target := range hidden {
+		if _, err := tx.Exec(ctx, "INSERT INTO actor_visibility_configuration (actor_id, target_actor_id) VALUES ($1, $2)", actorID, target); err != nil {
+			return err
+		}
 	}
 	if wildcard {
 		if _, err := tx.Exec(ctx, "INSERT INTO actor_visibility_configuration (actor_id, target_actor_id) VALUES ($1, NULL)", actorID); err != nil {
@@ -583,6 +614,14 @@ func (rt *Routes) actorsPassword(w http.ResponseWriter, r *http.Request) error {
 	actor, found, err := rt.Actors.ResolveByID(r.Context(), actorID)
 	if err != nil {
 		return err
+	}
+	// A hidden actor answers the same 404 as a missing one, not the 403
+	// below (LLM-1288).
+	if found {
+		found, err = rt.Visibility.CanSee(r.Context(), userID, actorID)
+		if err != nil {
+			return err
+		}
 	}
 	if !found {
 		httpapi.WriteError(w, http.StatusNotFound, "NOT_FOUND", "Actor not found")

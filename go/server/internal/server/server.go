@@ -167,7 +167,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 	hub.LiveSessions = sessions.Live
 	rule := &feedRule{
 		actors: actorCache, visibility: vis, namespaces: namespaces,
-		shares: &permissions.NoteShares{DB: conn}, errorf: log.Errorf,
+		shares: &permissions.NoteShares{DB: conn}, admin: admin, errorf: log.Errorf,
 	}
 	hub.Allow = rule.allow
 	// In the background, so a logout does not wait for the check.

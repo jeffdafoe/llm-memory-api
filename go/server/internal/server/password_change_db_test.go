@@ -194,8 +194,9 @@ func TestCreatedAgentPasswordDB(t *testing.T) {
 	fx.want("bob-web", "/admin/actors/password", `{"actor_id":2,"password":"set by its creator"}`, 200)
 	fx.want("", "/admin/login", `{"username":"norma","password":"set by its creator"}`, 200)
 
-	fx.want("bob-web", "/admin/actors/password", `{"actor_id":1,"password":"not his to choose"}`, 403)
-	fx.want("bob-web", "/admin/actors/password", `{"actor_id":1,"password":null}`, 403)
+	// bob cannot see root, so root reads as missing (LLM-1288).
+	fx.want("bob-web", "/admin/actors/password", `{"actor_id":1,"password":"not his to choose"}`, 404)
+	fx.want("bob-web", "/admin/actors/password", `{"actor_id":1,"password":null}`, 404)
 }
 
 // An admin who removes an account's password logs it out too. A body without a

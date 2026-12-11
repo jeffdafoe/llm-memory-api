@@ -14,12 +14,14 @@ import (
 
 // The live feed through the assembled handler and the real schema. To the
 // accounts of newAccountFixture it adds carol (4), who cannot see norma nor
-// norma her, and dave (5), an agent norma created and so can see.
+// norma her, and dave (5), an agent norma created and so can see. norma and
+// carol may read the agents list and the messages.
 func newFeedFixture(t *testing.T) *accountFixture {
 	t.Helper()
 	fx := newAccountFixture(t)
 	fx.exec(`INSERT INTO actors (id, name, created_by) VALUES (4, 'carol', NULL), (5, 'dave', 2)`)
 	fx.addSession(4, auth.SessionKindWeb, "carol-token")
+	fx.exec(`INSERT INTO admin_permissions (actor_id, resource, action) VALUES (2, 'agents', 'read'), (4, 'agents', 'read'), (4, 'comms', 'read')`)
 	// carol may read bob's namespace, and one folder of norma's.
 	fx.exec(`INSERT INTO namespace_permissions (actor_id, namespace, can_read) VALUES (4, 'bob', true)`)
 	fx.exec(`INSERT INTO note_permissions (owner_namespace, slug_pattern, grantee_actor_id, can_read, granted_by) VALUES ('norma', 'public/', 4, true, 2)`)
@@ -119,6 +121,44 @@ func TestLiveFeedShowsWhatTheAccountSeesDB(t *testing.T) {
 	}
 }
 
+// Without comms:read an account gets no messages, and without agents:read or
+// dashboard:read no activity, also of accounts it sees (LLM-1288).
+func TestLiveFeedNeedsTheReadPermissionDB(t *testing.T) {
+	for _, c := range []struct {
+		name, permissions string
+		want              []string
+	}{
+		{"none", "", nil},
+		{"dashboard:read", "('dashboard', 'read')", []string{`{"agent":"carol","active":true}`}},
+		{"comms:read", "('comms', 'read')", []string{`{"from_agent":"bob","to_agents":["carol"],"discussion_id":null}`}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fx := newFeedFixture(t)
+			fx.exec(`DELETE FROM admin_permissions WHERE actor_id = 4`)
+			if c.permissions != "" {
+				fx.exec(`INSERT INTO admin_permissions (actor_id, resource, action) SELECT 4, r, a FROM (VALUES ` + c.permissions + `) AS p(r, a)`)
+			}
+			carol := fx.connect("carol-token", "carol")
+			fx.s.Events.Broadcast("chat_message", json.RawMessage(`{"from_agent":"bob","to_agents":["carol"],"discussion_id":null}`))
+			fx.s.Events.Broadcast("agent_activity", json.RawMessage(`{"agent":"carol","active":true}`))
+			// carol reads bob's namespace, which needs none of the three.
+			end := `{"namespace":"bob","slug":"end"}`
+			fx.s.Events.Broadcast("note_updated", json.RawMessage(end))
+			var got []string
+			for {
+				data := fx.next(carol)
+				if data == end || data == "closed" {
+					break
+				}
+				got = append(got, data)
+			}
+			if strings.Join(got, " ") != strings.Join(c.want, " ") {
+				t.Errorf("got %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
 // A connection closes when its session ends: by a logout, by the account's
 // delete or by expiry. Another account's stays open.
 func TestLiveFeedClosesWithTheSessionDB(t *testing.T) {
@@ -157,7 +197,7 @@ func TestLiveFeedFollowsALostGrantDB(t *testing.T) {
 		t.Errorf("as superadmin: %s", got)
 	}
 	fx.want("root-token", "/admin/actors/admin-permissions/save",
-		`{"actor_id":4,"permissions":[{"resource":"notes","action":"read"}]}`, 200)
+		`{"actor_id":4,"permissions":[{"resource":"agents","action":"read"}]}`, 200)
 	fx.s.Events.Broadcast("agent_activity", json.RawMessage(`{"agent":"bob","active":false}`))
 	fx.s.Events.Broadcast("agent_activity", json.RawMessage(`{"agent":"carol"}`))
 	if got := fx.next(carol); got != `{"agent":"carol"}` {

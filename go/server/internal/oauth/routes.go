@@ -578,6 +578,10 @@ func (rt *Routes) issueToken(ctx context.Context, actorID int, agent string, log
 	if err != nil {
 		return tokenResponse{}, err
 	}
+	// A token made with no secret is one anyone can compute (LLM-1288).
+	if secret == "" {
+		return tokenResponse{}, ErrNoSigningSecret
+	}
 	holder, found, err := actors.OAuthHolderByID(ctx, rt.DB, actorID)
 	if err != nil {
 		return tokenResponse{}, err

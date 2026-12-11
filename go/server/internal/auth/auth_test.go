@@ -558,6 +558,21 @@ func TestMCPAuthForgedHMAC(t *testing.T) {
 	}
 }
 
+// With no signing secret, a token made with none is not valid (LLM-1288): the
+// account is not even looked up.
+func TestMCPAuthEmptySecretMatchesNothing(t *testing.T) {
+	mock := testutil.NewMock(t)
+	m, _ := newMCPAuth(t, mock, map[string]string{"mcp_oauth_bearer_secret": "", "signup_funnel_since": ""})
+	rec, _, reached := serveMCP(m, mcpRequest("Bearer "+HMACToken("", "work", "")))
+	want := `{"error":"invalid_token","error_description":"Invalid token or API key"}`
+	if reached || rec.Code != 401 || rec.Body.String() != want {
+		t.Fatalf("got %d %s", rec.Code, rec.Body.String())
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMCPAuthHMACForUnknownAgent(t *testing.T) {
 	mock := testutil.NewMock(t)
 	m, _ := newMCPAuth(t, mock, standardConfig)
