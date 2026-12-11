@@ -552,6 +552,9 @@ func (rt *Routes) actorsVisibilitySave(w http.ResponseWriter, r *http.Request) e
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if ok, err := lockActorRow(ctx, w, tx, actorID); !ok {
+		return err
+	}
 	rows, err := tx.Query(ctx, "DELETE FROM actor_visibility_configuration WHERE actor_id = $1 RETURNING target_actor_id", actorID)
 	if err != nil {
 		return err

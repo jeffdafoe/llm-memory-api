@@ -147,8 +147,11 @@ func TestLiveFeedNeedsTheReadPermissionDB(t *testing.T) {
 			var got []string
 			for {
 				data := fx.next(carol)
-				if data == end || data == "closed" {
+				if data == end {
 					break
+				}
+				if data == "closed" {
+					t.Fatalf("closed before the end marker, after %v", got)
 				}
 				got = append(got, data)
 			}

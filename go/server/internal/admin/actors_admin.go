@@ -204,6 +204,9 @@ func (rt *Routes) actorsAdminPermissionsSave(w http.ResponseWriter, r *http.Requ
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if ok, err := lockActorRow(ctx, w, tx, actorID); !ok {
+		return err
+	}
 	rows, err := tx.Query(ctx, "DELETE FROM admin_permissions WHERE actor_id = $1 RETURNING resource, action", actorID)
 	if err != nil {
 		return err
@@ -247,6 +250,24 @@ func (rt *Routes) actorsAdminPermissionsSave(w http.ResponseWriter, r *http.Requ
 		resp.UpdatedPermissions = &perms
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, resp)
+}
+
+// lockActorRow locks the actor's row for the rest of the transaction, so that
+// two saves that replace one actor's set of rows run one after the other.
+// Without it, a save whose DELETE waits on another save's delete skips the
+// rows that save inserts: in READ COMMITTED a waiting DELETE re-checks only
+// the rows it saw, and answers success with the other save's rows still there
+// (LLM-1288). The lock is its own statement, so the DELETE after it takes its
+// snapshot once the other save has committed. NO KEY UPDATE, not UPDATE: it
+// does not block rows that only reference the actor. An actor deleted since
+// the handler found it answers 404.
+func lockActorRow(ctx context.Context, w http.ResponseWriter, tx pgx.Tx, actorID int) (bool, error) {
+	err := tx.QueryRow(ctx, "SELECT id FROM actors WHERE id = $1 FOR NO KEY UPDATE", actorID).Scan(new(int))
+	if errors.Is(err, pgx.ErrNoRows) {
+		httpapi.WriteError(w, http.StatusNotFound, "NOT_FOUND", "Actor not found")
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // addsAdminPermission reports whether after holds a pair that before lacks.
