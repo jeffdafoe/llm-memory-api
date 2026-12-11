@@ -309,9 +309,6 @@ func TestLogoutWithoutAgent(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta("token_lookup_hash = $3")).
 		WithArgs(3, "api", auth.TokenLookupHash(token)).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "token_hash", "token_salt"}))
-	mock.ExpectQuery(regexp.QuoteMeta("token_lookup_hash IS NULL")).
-		WithArgs(3, "api").
-		WillReturnRows(pgxmock.NewRows([]string{"id", "token_hash", "token_salt"}))
 	r := request(`{}`, "", 3)
 	r.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
