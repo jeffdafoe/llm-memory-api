@@ -31,7 +31,24 @@ type SearchInput struct {
 	// SlugPrefix narrows the search to source files under the prefix. ""
 	// means no filter.
 	SlugPrefix string
+	// ExcludeSlugPrefixes leaves out source files under any of the
+	// prefixes, matched like SlugPrefix. A virtual agent's recall uses it to
+	// skip notes that mix what several correspondents wrote (LLM-1285).
+	ExcludeSlugPrefixes []string
+	// CounterpartSlugPrefixes keeps a source file under any of the prefixes
+	// only when its note's metadata names Counterpart (CounterpartKey).
+	// A raw ingest (no note) or a note with no counterpart is left out, and
+	// so is every such file when Counterpart is "". A virtual agent's recall
+	// uses it so a transcript or a learning reaches only replies to the
+	// correspondent it came from (LLM-1285).
+	CounterpartSlugPrefixes []string
+	Counterpart             string
 }
+
+// CounterpartKey is the note metadata key that names the correspondent a
+// virtual agent's transcript or learning came from: the sender's actor name,
+// or "discussion:<id>" (LLM-1285).
+const CounterpartKey = "counterpart"
 
 func (in SearchInput) wildcard() bool {
 	return in.Namespace == "" || in.Namespace == "*"
@@ -223,6 +240,25 @@ func buildScored(in SearchInput, cfg searchConfig, cleaned, vector string) (stri
 	if in.SlugPrefix != "" {
 		slugIdx := add(EscapeLikePattern(jsutil.ToLower(in.SlugPrefix)) + "%")
 		slugFilter = "AND LOWER(mc.source_file) LIKE " + slugIdx + ` ESCAPE '\'`
+	}
+	for _, prefix := range in.ExcludeSlugPrefixes {
+		excludeIdx := add(EscapeLikePattern(jsutil.ToLower(prefix)) + "%")
+		slugFilter += " AND LOWER(mc.source_file) NOT LIKE " + excludeIdx + ` ESCAPE '\'`
+	}
+	// d is the note the chunk belongs to (the LEFT JOIN in score below), so
+	// its metadata says whose words the chunk holds.
+	counterpartIdx := ""
+	for _, prefix := range in.CounterpartSlugPrefixes {
+		scopedIdx := add(EscapeLikePattern(jsutil.ToLower(prefix)) + "%")
+		if in.Counterpart == "" {
+			slugFilter += " AND LOWER(mc.source_file) NOT LIKE " + scopedIdx + ` ESCAPE '\'`
+			continue
+		}
+		if counterpartIdx == "" {
+			counterpartIdx = add(in.Counterpart)
+		}
+		slugFilter += " AND (LOWER(mc.source_file) NOT LIKE " + scopedIdx + ` ESCAPE '\'` +
+			" OR d.metadata->>'" + CounterpartKey + "' = " + counterpartIdx + ")"
 	}
 
 	// Decay: 0.5 ^ (age_days / half_life), where age runs from the latest of

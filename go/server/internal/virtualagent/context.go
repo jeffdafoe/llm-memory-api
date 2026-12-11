@@ -2,6 +2,8 @@ package virtualagent
 
 import (
 	"context"
+	"encoding/json"
+	"strconv"
 	"strings"
 
 	"golang.org/x/text/unicode/norm"
@@ -14,11 +16,63 @@ import (
 // ragMinSimilarity is the score a search hit needs to go into a prompt.
 const ragMinSimilarity = 0.3
 
+// Recall scope (LLM-1285). An agent answers many correspondents, and its
+// namespace holds what they wrote: a search on one sender's mail must not
+// put another sender's words into the reply.
+//
+// recallCounterpartPrefixes: each learning (learnings/) is drawn from one
+// exchange, and its metadata names that exchange's counterpart
+// (memory.CounterpartKey). Recall keeps a learning only for the counterpart
+// it names, so the agent still remembers each sender's own history.
+//
+// recallExcludedPrefixes are never searched: conversations/ (each
+// transcript saves the whole system prompt, so it holds the soul and
+// whatever was recalled for that reply, from anyone), dreams/ (the dream's
+// summaries across transcripts) and context/ (the soul and the impressions
+// of every person). The soul and the impressions of the current counterpart
+// still reach the prompt, read by name (loadSoul, loadPeopleContext). Sim
+// NPCs skip recall and replay their history instead.
+var (
+	recallCounterpartPrefixes = []string{"learnings/"}
+	recallExcludedPrefixes    = []string{"conversations/", "dreams/", "context/"}
+)
+
+// actorCounterpart is the counterpart of a mail or direct chat: the
+// sender's actor id, not its name, which a later actor could claim. "" (no
+// recall of learnings, none saved with one) when the id is unknown.
+func actorCounterpart(id int) string {
+	if id == 0 {
+		return ""
+	}
+	return "actor:" + strconv.Itoa(id)
+}
+
+// discussionCounterpart is the counterpart of a discussion's learnings: the
+// discussion, not one participant.
+func discussionCounterpart(id string) string {
+	return "discussion:" + id
+}
+
+// counterpartMetadata is a note's metadata naming its counterpart, or nil
+// when there is none (such a note is never recalled).
+func counterpartMetadata(counterpart string) json.RawMessage {
+	if counterpart == "" {
+		return nil
+	}
+	raw, _ := json.Marshal(map[string]string{memory.CounterpartKey: counterpart})
+	return raw
+}
+
 // loadRAGContext is loadRAGContext: the agent's own notes that match query,
-// as "[<source file>] <chunk>" blocks, or "" when none score above
-// ragMinSimilarity. A failed search is logged and gives "".
-func (s *Service) loadRAGContext(ctx context.Context, agentName, query string) string {
-	res, err := s.Memory.Search(ctx, memory.SearchInput{Query: query, Namespace: agentName, Limit: 5})
+// in the recall scope above for counterpart, as "[<source file>] <chunk>"
+// blocks, or "" when none score above ragMinSimilarity. A failed search is
+// logged and gives "".
+func (s *Service) loadRAGContext(ctx context.Context, agentName, counterpart, query string) string {
+	res, err := s.Memory.Search(ctx, memory.SearchInput{
+		Query: query, Namespace: agentName, Limit: 5,
+		ExcludeSlugPrefixes:     recallExcludedPrefixes,
+		CounterpartSlugPrefixes: recallCounterpartPrefixes, Counterpart: counterpart,
+	})
 	if err != nil {
 		s.logVA("rag-error", logger.Fields{{Key: "agent", Value: agentName}, {Key: "error", Value: err.Error()}})
 		return ""

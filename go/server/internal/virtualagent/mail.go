@@ -78,24 +78,17 @@ func replySubject(subject string) string {
 	return "Re: " + subject
 }
 
-// buildMailSystemPrompt is buildMailSystemPrompt. The static part is the
-// global bootstrap, the agent's instructions, its soul, its impressions of
-// the sender (after people_context_preamble) and who it is; the dynamic part
-// is the recalled notes and the reply instruction.
+// buildMailSystemPrompt is the mail prompt, in the typed blocks of the chat
+// prompts (LLM-1285), so the soul, the impressions of the sender and the
+// recalled notes are framed as data under the bootstrap and the agent's
+// instructions. The static part is the global bootstrap, the agent's
+// instructions, its soul, its impressions of the sender (after
+// people_context_preamble, when set) and who it is; the dynamic part is the
+// recalled notes and the reply instruction.
 func (s *Service) buildMailSystemPrompt(a *Agent, ragContext, soul, peopleContext string) (providers.SystemPrompt, error) {
-	var static strings.Builder
-	bootstrap, err := s.Config.Get("global_bootstrap")
+	bootstrap, err := s.globalBootstrap()
 	if err != nil {
 		return providers.SystemPrompt{}, err
-	}
-	if bootstrap != "" {
-		static.WriteString(bootstrap + "\n\n")
-	}
-	if str(a.StartupInstructions) != "" {
-		static.WriteString(*a.StartupInstructions + "\n\n")
-	}
-	if soul != "" {
-		static.WriteString(soul + "\n\n")
 	}
 	if peopleContext != "" {
 		preamble, err := s.Config.Get("people_context_preamble")
@@ -103,21 +96,25 @@ func (s *Service) buildMailSystemPrompt(a *Agent, ragContext, soul, peopleContex
 			return providers.SystemPrompt{}, err
 		}
 		if preamble != "" {
-			static.WriteString(preamble + "\n\n")
+			peopleContext = preamble + "\n\n" + peopleContext
 		}
-		static.WriteString(peopleContext + "\n\n")
 	}
-	static.WriteString(`You are "` + a.Name + `". You have received a mail message and should compose a reply.`)
+	identity := `You are "` + a.Name + `". You have received a mail message and should compose a reply.`
 	if str(a.Personality) != "" {
-		static.WriteString("\nYour personality: " + *a.Personality)
+		identity += "\nYour personality: " + *a.Personality
 	}
-
-	dynamic := ""
-	if ragContext != "" {
-		dynamic += "Relevant knowledge from your notes:\n" + ragContext + "\n\n"
-	}
-	dynamic += "Compose a thoughtful reply. Write only the reply body — no subject line or headers."
-	return providers.StructuredPrompt(static.String(), dynamic), nil
+	static := joinBlocks(
+		wrapBlock("Bootstrap", "global-operating-directives", directiveBootstrap, bootstrap),
+		wrapBlock("Instructions", "operating-rules", directiveInstructions, str(a.StartupInstructions)),
+		wrapBlock("Self", "voice-identity", directiveSelf, soul),
+		wrapBlock("Impressions", "private-relationship-notes", directiveImpressions, peopleContext),
+		identity,
+	)
+	dynamic := joinBlocks(
+		wrapBlock("Recall", "relevant-memories", directiveRecall, ragContext),
+		"Compose a thoughtful reply. Write only the reply body — no subject line or headers.",
+	)
+	return providers.StructuredPrompt(static, dynamic), nil
 }
 
 // buildMailUserMessage is the incoming mail as the user message.
@@ -130,7 +127,9 @@ type incomingMail struct {
 	Subject   string
 	Body      string
 	FromAgent string
-	Images    []mailImage
+	// FromActorID keys recall and learnings to the sender (LLM-1285).
+	FromActorID int
+	Images      []mailImage
 }
 
 // mailImage is one image attached to the mail (LLM-1040), its bytes as
@@ -181,7 +180,31 @@ func imageLines(images []mailImage) string {
 	return b.String()
 }
 
-const ackMailSQL = "UPDATE mail SET acked_at = NOW() WHERE id = $1 AND to_actor_id = $2 AND acked_at IS NULL"
+// ackMailSQL acks the mail unless it was unsent. Unsend is the same kind of
+// conditional UPDATE (acked_at IS NULL), so the two cannot both win: once
+// the ack lands the sender can no longer unsend, and an unsend that landed
+// first leaves the ack with no row (LLM-1285).
+const ackMailSQL = "UPDATE mail SET acked_at = NOW() WHERE id = $1 AND to_actor_id = $2 AND acked_at IS NULL AND deleted_at IS NULL"
+
+// unsentPlaceholder stands in the call log for the text of a mail that was
+// unsent while the model answered it.
+const unsentPlaceholder = "[mail unsent by its sender]"
+
+// unconfirmedPlaceholder stands in the call log for the text of a mail whose
+// ack failed, so it is not known whether its sender unsent it.
+const unconfirmedPlaceholder = "[mail not kept: its ack could not be confirmed]"
+
+// mailLive is whether the mail is still addressed to the agent and not
+// unsent. A mail that is gone altogether is not live.
+func (s *Service) mailLive(ctx context.Context, mailID string, actorID int) (bool, error) {
+	var live bool
+	err := s.DB.QueryRow(ctx, `SELECT deleted_at IS NULL AS live FROM mail WHERE id = $1 AND to_actor_id = $2`,
+		mailID, actorID).Scan(&live)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return live, err
+}
 
 // HandleDirectMail is handleDirectMail: a virtual agent's reply to mail an
 // agent sent it. The reply is threaded onto the mail and the mail acked. An
@@ -204,13 +227,15 @@ func (s *Service) HandleDirectMail(ctx context.Context, virtualAgentName, fromAg
 		return nil
 	}
 
+	// Only mail to this agent that its sender has not unsent: an unsent
+	// mail is not answered (LLM-1285).
 	var m incomingMail
 	err = s.DB.QueryRow(ctx,
-		`SELECT m.subject, m.body, fa.name AS from_agent
+		`SELECT m.subject, m.body, fa.name AS from_agent, m.from_actor_id
          FROM mail m
          JOIN actors fa ON fa.id = m.from_actor_id
          JOIN actors ta ON ta.id = m.to_actor_id
-         WHERE m.id = $1`, mailID).Scan(&m.Subject, &m.Body, &m.FromAgent)
+         WHERE m.id = $1 AND m.to_actor_id = $2 AND m.deleted_at IS NULL`, mailID, agent.ActorID).Scan(&m.Subject, &m.Body, &m.FromAgent, &m.FromActorID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -251,7 +276,7 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 		return err
 	}
 
-	ragContext := s.loadRAGContext(ctx, agent.Name, m.Subject+" "+m.Body)
+	ragContext := s.loadRAGContext(ctx, agent.Name, actorCounterpart(m.FromActorID), m.Subject+" "+m.Body)
 	soul := s.loadSoul(ctx, agent.Name)
 	peopleContext := s.loadPeopleContext(ctx, agent.Name, []string{fromAgent})
 
@@ -311,11 +336,27 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 		return err
 	}
 	start := s.now()
+	// Retries can run for over an hour, and the sender may unsend the mail
+	// meanwhile (LLM-1285). Each try first checks the mail is still live;
+	// an unsent one ends the retries with no call and no reply.
+	unsent := false
 	result, err := retryWithBackoff(ctx, s, agent.Name, func(ctx context.Context) (*providers.Result, error) {
+		live, err := s.mailLive(ctx, mailID, agent.ActorID)
+		if err != nil {
+			return nil, err
+		}
+		if !live {
+			unsent = true
+			return nil, nil
+		}
 		return WithActivity(ctx, s, agent.Name, func() (*providers.Result, error) {
 			return call(ctx, system, userMessage, opts)
 		})
 	}, func(err error, info RetryInfo) error {
+		// The mail may have been unsent while the failed try was out.
+		if live, liveErr := s.mailLive(ctx, mailID, agent.ActorID); liveErr != nil || !live {
+			return liveErr
+		}
 		_, sendErr := s.Mail.Send(ctx, fromAgent, agent.Name, subject,
 			"[Retrying] Initial attempt failed: "+err.Error()+"\n\nRetrying "+strconv.Itoa(info.RetriesRemaining)+
 				" more time(s) over the next ~"+formatDuration(info.TotalSeconds)+". You'll receive the final response or a failure notice.",
@@ -324,6 +365,10 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 	})
 	if err != nil {
 		return err
+	}
+	if unsent {
+		s.logVA("direct-mail-unsent", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "from", Value: fromAgent}, {Key: "mailId", Value: mailID}})
+		return nil
 	}
 	duration := s.now().Sub(start)
 	usageID, err := s.recordUsage(ctx, agent.Name, provider, model, result.Usage, "mail", "", "")
@@ -334,15 +379,40 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 	if err != nil {
 		return err
 	}
-	s.goLogCall(CallLog{
+	callLog := CallLog{
 		ActorID: agent.ActorID, AgentName: agent.Name, Context: "mail", ContextID: mailID,
 		Provider: provider, Model: model, SystemPrompt: &system, UserMessage: userMessage,
 		Response: result.Text, Usage: &result.Usage, Cost: cost, Duration: duration, UsageID: &usageID,
-	})
+	}
 
-	if _, err := s.DB.Exec(ctx, ackMailSQL, mailID, agent.ActorID); err != nil {
+	// The call log keeps the mail and the answer only once the mail is known
+	// not unsent: the ack landed, or a read found it live. Otherwise it keeps
+	// the usage and cost alone.
+	redacted := func(placeholder string) CallLog {
+		c := callLog
+		c.UserMessage, c.Response = placeholder, nil
+		return c
+	}
+	ackTag, err := s.DB.Exec(ctx, ackMailSQL, mailID, agent.ActorID)
+	if err != nil {
+		s.goLogCall(redacted(unconfirmedPlaceholder))
 		return err
 	}
+	// No row acked: the mail was acked already, or unsent during the call.
+	// An unsent mail gets no reply, and no transcript or learnings keep it.
+	if ackTag.RowsAffected() == 0 {
+		live, err := s.mailLive(ctx, mailID, agent.ActorID)
+		if err != nil {
+			s.goLogCall(redacted(unconfirmedPlaceholder))
+			return err
+		}
+		if !live {
+			s.goLogCall(redacted(unsentPlaceholder))
+			s.logVA("direct-mail-unsent", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "from", Value: fromAgent}, {Key: "mailId", Value: mailID}})
+			return nil
+		}
+	}
+	s.goLogCall(callLog)
 
 	// An empty reply is refused here: mail send would reject it with its
 	// generic "Required fields" message, which reads as the agent being
@@ -358,7 +428,7 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 
 	usage := result.Usage
 	db.BackgroundUnbounded(func(ctx context.Context) {
-		if err := s.ExtractLearnings(ctx, agent, system, userMessage, response, "mail", ""); err != nil {
+		if err := s.ExtractLearnings(ctx, agent, system, userMessage, response, "mail", "", actorCounterpart(m.FromActorID)); err != nil {
 			s.logVA("learning-extraction-failed", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "error", Value: err.Error()}})
 		}
 	})
@@ -406,6 +476,11 @@ func (s *Service) mailFailed(ctx context.Context, agent *Agent, virtualAgentName
 		Message: cause.Error(), Detail: fmt.Sprintf("%+v", cause), StatusCode: 500,
 	})
 	s.DB.Exec(ctx, ackMailSQL, mailID, agent.ActorID)
+	// An unsent mail gets no failure notice either (LLM-1285); nor does one
+	// whose state cannot be read.
+	if live, err := s.mailLive(ctx, mailID, agent.ActorID); err != nil || !live {
+		return
+	}
 	if _, err := s.Mail.Send(ctx, fromAgent, virtualAgentName, "Delivery failed",
 		virtualAgentName+" could not process your message: "+cause.Error()+". Your message has been acked — try resending later.",
 		mailID); err != nil {

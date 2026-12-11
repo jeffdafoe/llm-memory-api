@@ -94,3 +94,28 @@ func TestTombstoneLeavesTheNewOwnersChunks(t *testing.T) {
 		t.Errorf("live notes %v, want [a/X]", got)
 	}
 }
+
+// The retention age is the earlier of the client's session_date and
+// created_at (LLM-1285). session_date comes from the client unchecked, so a
+// date in the future must not keep an old conversation past its window; an
+// earlier one, or a malformed one, still works as before.
+func TestRetentionIgnoresAFutureSessionDate(t *testing.T) {
+	pool := testutil.ScratchDB(t, retireSchema(t)...)
+	ctx := context.Background()
+	exec(t, pool, `
+        INSERT INTO documents (namespace, slug, content, kind, created_at, metadata) VALUES
+            ('a', 'old-future-date', 's', 'conversation', now() - interval '80 days', '{"session_date": "2099-01-01"}'),
+            ('a', 'new-old-date', 's', 'conversation', now() - interval '2 days', '{"session_date": "2020-01-01"}'),
+            ('a', 'old-bad-date', 's', 'conversation', now() - interval '80 days', '{"session_date": "not a date"}'),
+            ('a', 'new-future-date', 's', 'conversation', now() - interval '2 days', '{"session_date": "2099-01-01"}'),
+            ('a', 'new-no-date', 's', 'conversation', now() - interval '2 days', '{}');
+        INSERT INTO namespace_usage (namespace, note_count, total_bytes) VALUES ('a', 5, 5);`)
+
+	j := &Job{DB: pool, Config: storeOf(map[string]string{"conversation_retention_days": "30"}), Log: &recorder{}}
+	if _, err := j.RetireConversations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := liveNotes(t, pool), []string{"a/new-future-date", "a/new-no-date"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("live notes %v, want %v", got, want)
+	}
+}

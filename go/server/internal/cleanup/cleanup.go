@@ -760,13 +760,16 @@ func (j *Job) RetireConversations(ctx context.Context) (logger.Fields, error) {
 	}
 
 	// Age is the session's own date (metadata.session_date, written by the
-	// memory-sync client), else created_at. pg_input_is_valid keeps a
-	// malformed client-supplied date from failing the statement; CASE casts
-	// only on the branch it takes.
+	// memory-sync client) or created_at, whichever is earlier. The client
+	// sends session_date and nothing checks it, so a future date must not
+	// keep a note from retiring (LLM-1285): LEAST lets it only make the note
+	// older. LEAST skips NULL, so a missing or malformed date falls back to
+	// created_at. pg_input_is_valid keeps a malformed date from failing the
+	// statement; CASE casts only on the branch it takes.
 	softDeleted, err := j.retireStage(ctx, `UPDATE documents
          SET deleted_at = NOW()
          WHERE kind = 'conversation' AND deleted_at IS NULL
-           AND COALESCE(
+           AND LEAST(
                    CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')
                         THEN (metadata->>'session_date')::date END,
                    created_at::date

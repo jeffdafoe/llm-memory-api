@@ -270,7 +270,10 @@ func buildExtractionPrompt(interactionType, contextHint string) string {
 // its answer is saved as learnings/<UTC date>-<time> in its namespace. NONE,
 // an empty answer and a truncated answer save nothing. The save checks a's
 // id, as LogTranscript's does.
-func (s *Service) ExtractLearnings(ctx context.Context, a *Agent, system providers.SystemPrompt, userMessage string, response any, interactionType, contextHint string) error {
+//
+// counterpart is who the learning came from (the sender, or the discussion),
+// kept in the note's metadata so recall offers it only to them (LLM-1285).
+func (s *Service) ExtractLearnings(ctx context.Context, a *Agent, system providers.SystemPrompt, userMessage string, response any, interactionType, contextHint, counterpart string) error {
 	enabled, err := s.isLearningEnabled(a)
 	if err != nil || !enabled {
 		return err
@@ -320,7 +323,7 @@ func (s *Service) ExtractLearnings(ctx context.Context, a *Agent, system provide
 	title := "Learning " + stamp + " (" + interactionType + ")"
 	if _, err := s.Notes.Save(ctx, notes.SaveInput{
 		Namespace: a.Name, Title: title, Content: text, Slug: slug, CreatedBy: a.Name,
-		NamespaceActorID: a.ActorID,
+		Metadata: counterpartMetadata(counterpart), NamespaceActorID: a.ActorID,
 	}); err != nil {
 		return err
 	}
