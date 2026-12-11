@@ -52,11 +52,11 @@ func expectedChunkCount(since time.Time) int {
 }
 
 func sharedAgentRow() []any {
-	return []any{pooledAgent, pooledActorID, "sim-shared", "conversation", nil, nil}
+	return []any{pooledAgent, pooledActorID, "sim-shared", "conversation", nil, nil, true}
 }
 
 func dedicatedAgentRow(mode string, lastDreamAt any) []any {
-	return []any{"prometheus", dedicatedActorID, mode, "conversation", lastDreamAt, nil}
+	return []any{"prometheus", dedicatedActorID, mode, "conversation", lastDreamAt, nil, false}
 }
 
 func rosterRowOf(prefix, display string, lastDreamAt any) []any {
@@ -179,6 +179,8 @@ func (r *typedRows) Scan(dest ...any) error {
 				s := v.(string)
 				*d = &s
 			}
+		case *bool:
+			*d = v.(bool)
 		case **bool:
 			if v != nil {
 				b := v.(bool)
@@ -922,6 +924,61 @@ func TestSharedAgentIsNotProbed(t *testing.T) {
 	run(t, f)
 	if db.fallbackCount != 0 || len(f.log.named("source-fallback")) != 0 {
 		t.Errorf("probed %d", db.fallbackCount)
+	}
+}
+
+// A virtual agent in companion or technical mode answers many
+// correspondents, so its logs are never read: a dream or soul built from
+// them would carry one correspondent's mail into replies to another
+// (LLM-1298). The logs here hold two correspondents; the gate stops the run
+// before the log query, the notes probe, any model call or a cursor move.
+func TestVirtualAgentOutsideVillageIsNotDreamed(t *testing.T) {
+	for _, mode := range []string{"companion", "technical"} {
+		t.Run(mode, func(t *testing.T) {
+			row := dedicatedAgentRow(mode, midnightAlignedSince(1))
+			row[0] = "claude-general"
+			row[6] = true
+			db := &routeDB{
+				agentRows: [][]any{row},
+				chunk: func(int) ([][]any, error) {
+					return [][]any{
+						{"conversations/a", "- **From:** alice\n\nmy private plans", testNow},
+						{"conversations/b", "- **From:** bob\n\nhello", testNow},
+					}, nil
+				},
+				fallback: []any{true, false, nil},
+			}
+			f := newCronFixture(db)
+			result := run(t, f)
+			if db.chunkCount != 0 || db.fallbackCount != 0 || len(db.agentCursorUpdates) != 0 {
+				t.Errorf("log queries %d, probes %d, cursor moves %v", db.chunkCount, db.fallbackCount, db.agentCursorUpdates)
+			}
+			results := value(result, "results").([]logger.Fields)
+			if len(results) != 1 || value(results[0], "agent") != "claude-general" || value(results[0], "skipped") != true {
+				t.Errorf("results %v", results)
+			}
+		})
+	}
+}
+
+// The gate is for virtual agents outside the village only: a virtual sim
+// NPC and a real (non-virtual) companion agent still read their logs.
+func TestSimNpcAndRealAgentStillDream(t *testing.T) {
+	sim := dedicatedAgentRow("sim", midnightAlignedSince(1))
+	sim[0] = "zbbs-john-ellis"
+	sim[6] = true
+	for name, row := range map[string][]any{
+		"virtual sim":           sim,
+		"non-virtual companion": dedicatedAgentRow("companion", midnightAlignedSince(1)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := &routeDB{agentRows: [][]any{row}, chunk: emptyChunks, fallback: []any{true, true, nil}}
+			f := newCronFixture(db)
+			run(t, f)
+			if db.chunkCount < 1 {
+				t.Errorf("the log query did not run")
+			}
+		})
 	}
 }
 

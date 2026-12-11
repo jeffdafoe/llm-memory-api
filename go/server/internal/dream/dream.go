@@ -220,12 +220,25 @@ type agentRow struct {
 	dreamSource         string
 	lastDreamAt         *time.Time
 	startupInstructions *string
+	virtual             bool
 	// dreamNotesKind is "note" for a notes-fallback run, which reads only
 	// the agent's own notes.
 	dreamNotesKind string
 }
 
 func (a *agentRow) source() string { return a.dreamSource }
+
+// mayDream reports whether the agent's dream, soul and people notes can
+// be built from its logs. A virtual agent in companion or technical mode
+// answers mail and chat from many correspondents, and its logs hold all of
+// them. Its soul goes into every reply, so one correspondent's words would
+// reach the others (LLM-1298); the dream itself feeds only that soul. So
+// such an agent is not dreamed. A sim NPC dreams: the village is one shared
+// world by design. A real agent's logs are its own sessions, and only that
+// agent reads its soul.
+func (a *agentRow) mayDream() bool {
+	return !a.virtual || a.dreamMode == "sim" || a.dreamMode == "sim-shared"
+}
 
 // findDreamAgent is the dream agent with the expertise tag: the first one
 // created by the system actor or a trusted creator, if it has a provider,
@@ -344,7 +357,7 @@ func (j *Job) runAgents(ctx context.Context, lock *runLock) (logger.Fields, erro
 	}
 
 	rows, err := j.DB.Query(ctx, `SELECT ac.name, ac.id AS actor_id, agc.dream_mode, agc.dream_source,
-                agc.last_dream_at, agc.startup_instructions
+                agc.last_dream_at, agc.startup_instructions, agc.virtual
          FROM agent_configuration agc
          JOIN actors ac ON ac.id = agc.actor_id
          WHERE agc.dream_mode IN ('companion', 'technical', 'sim', 'sim-shared')`)
@@ -354,7 +367,7 @@ func (j *Job) runAgents(ctx context.Context, lock *runLock) (logger.Fields, erro
 	var agents []*agentRow
 	for rows.Next() {
 		a := &agentRow{}
-		if err := rows.Scan(&a.name, &a.actorID, &a.dreamMode, &a.dreamSource, &a.lastDreamAt, &a.startupInstructions); err != nil {
+		if err := rows.Scan(&a.name, &a.actorID, &a.dreamMode, &a.dreamSource, &a.lastDreamAt, &a.startupInstructions, &a.virtual); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -430,6 +443,10 @@ func (j *Job) runAgents(ctx context.Context, lock *runLock) (logger.Fields, erro
 // dreamAgent dreams one agent and appends its result. skipDelay is true
 // where Node continued to the next agent without the pause.
 func (j *Job) dreamAgent(ctx context.Context, agent *agentRow, found map[string]string, results *[]logger.Fields, lock *runLock) (skipDelay bool, err error) {
+	if !agent.mayDream() {
+		*results = append(*results, logger.Fields{{Key: "agent", Value: agent.name}, {Key: "skipped", Value: true}, {Key: "reason", Value: "virtual agent outside the village"}})
+		return true, nil
+	}
 	if agent.dreamMode == "sim-shared" {
 		return true, j.processSharedAgent(ctx, agent, found, results, lock)
 	}
