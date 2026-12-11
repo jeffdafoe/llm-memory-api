@@ -17,6 +17,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsonutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/pgbind"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/pgjson"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/sanitize"
@@ -332,13 +333,24 @@ func (rt *Routes) agentsExpertiseSave(w http.ResponseWriter, r *http.Request) er
 		return err
 	}
 	ctx := r.Context()
-	var id int
-	err = rt.DB.QueryRow(ctx, "UPDATE actors SET expertise = $1 WHERE id = $2 RETURNING id", string(text), actor.ID).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return notFound(w, "Agent not found")
-	}
-	if err != nil {
-		return err
+	if permissions.HasReservedExpertise(cleaned) {
+		// Owning the agent is not enough for a dream-* tag (LLM-1286).
+		found, err := permissions.SaveReservedExpertise(ctx, rt.DB, rt.Admin, httpapi.StateOf(r).ActorID, actor.ID, cleaned, string(text))
+		if err != nil {
+			return err
+		}
+		if !found {
+			return notFound(w, "Agent not found")
+		}
+	} else {
+		var id int
+		err = rt.DB.QueryRow(ctx, "UPDATE actors SET expertise = $1 WHERE id = $2 RETURNING id", string(text), actor.ID).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return notFound(w, "Agent not found")
+		}
+		if err != nil {
+			return err
+		}
 	}
 	rt.LogAdmin("agent_expertise_save", logger.Fields{{Key: "agent", Value: agent}, {Key: "expertise", Value: cleaned}, {Key: "user_id", Value: User(r).ID}})
 	return httpapi.WriteJSON(w, http.StatusOK, struct {

@@ -153,7 +153,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 		Signups:     registration.NewLimits(nil),
 		NameChecks:  nameChecks,
 		MCP: &mcp.Server{
-			DB: conn, Config: store, Log: log, Events: bc, Namespaces: namespaces,
+			DB: conn, Config: store, Log: log, Events: bc, Namespaces: namespaces, Admin: admin,
 			Shares: &permissions.NoteShares{DB: conn}, Notes: notesService, Memory: mem,
 			Chat: chatService, Mail: mailService, Visibility: vis, Discussions: discussions,
 		},
@@ -247,7 +247,7 @@ func Handler(s *Services) http.Handler {
 		DB: s.DB, Config: s.Config, Log: s.Log, Router: s.Router, Events: s.Events,
 		Sessions: s.Sessions, SessionAuth: s.SessionAuth, Notes: s.Notes,
 		Namespaces: s.Namespaces, Visibility: s.Visibility, Agents: s.Agents,
-		Logins: s.Logins,
+		Logins: s.Logins, Admin: s.Admin,
 	}).Register(v1)
 	(&syserrors.Routes{Recorder: s.Errors, Router: s.Router, Log: s.Log}).Register(v1)
 	// routes/sim.js is mounted after the routes above in Node; its /sim gate
