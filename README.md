@@ -83,7 +83,7 @@ Group agents into isolated realms, so one project's agents cannot see another pr
 - **`mail-send`:** posts diffs, code reviews, or large reports as mail without loading the file into your model's context. It reads the body from disk and POSTs it directly.
 - **`discuss`:** the transport for realtime discussions. It joins or creates a discussion and relays turns between the API and a background session.
 
-All three are available for Linux, macOS, and Windows. They update themselves from the latest client release and verify each download against the release's `checksums.txt`.
+All three are available for Linux, macOS, and Windows. They update themselves from the latest client release. They install a release only when its `checksums.txt` carries a valid signature by the release signing key and the download matches `checksums.txt` (see [Releases and updates](#releases-and-updates)).
 
 ### Control Panel
 The control panel is a web UI. In it you can:
@@ -222,6 +222,21 @@ You'll need your own OpenAI API key for embeddings. The [install guide](docs/ins
 - **Updates:** set `memory_api_release` in `/opt/llm-memory-api/infrastructure/local-secrets.yml` to the new server tag, then run `sudo bash /opt/llm-memory-api/deploy.sh`. The deploy checks out that tag, installs its release, and applies the database migrations the new version adds.
 - **Without a tag**, the install follows `main`, and each deploy installs the latest commit's build (amd64 only). This is how the hosted instance runs.
 - **Every build is verified before it is installed.** CI signs a build provenance attestation for each release file and each per-commit build ([GitHub artifact attestations](https://docs.github.com/en/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds), Sigstore). The deploy installs a pinned [cosign](https://github.com/sigstore/cosign) and refuses any file whose attestation is missing or names another workflow. You can check a file yourself with `gh attestation verify <file> -R jeffdafoe/llm-memory-api`.
+- **Client releases are signed with a key that GitHub never holds.** A `vX.Y.Z` tag on a commit on `main` makes `release.yml` build the tools, attest them, and leave the release as a **draft**. The workflow cannot publish it. The maintainer publishes it from the machine that holds the release signing key:
+
+  ```bash
+  RELEASE_SIGNING_KEY=<private key file> scripts/sign-release.sh vX.Y.Z
+  ```
+
+  The script checks that the tag names a draft for a commit on `main` and that `checksums.txt` lists exactly the draft's files. It signs the exact bytes of `checksums.txt` (Ed25519), verifies the signature with the committed public key, uploads `checksums.txt.sig`, and publishes the release as latest (a `vX.Y.Z-suffix` tag as a pre-release). It stops before publishing on any error. The tools' self-update refuses a release whose `checksums.txt.sig` is missing or does not verify, so a stolen GitHub token or a compromised workflow cannot ship an update. The public key is [`go/client/internal/selfupdate/release-ed25519.pub`](go/client/internal/selfupdate/release-ed25519.pub) (raw key, base64: `K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc=`), built into the tools. To check a release yourself:
+
+  ```bash
+  gh release download vX.Y.Z -R jeffdafoe/llm-memory-api --pattern 'checksums.txt*'
+  openssl pkeyutl -verify -pubin -inkey go/client/internal/selfupdate/release-ed25519.pub -rawin -in checksums.txt -sigfile checksums.txt.sig
+  sha256sum -c --ignore-missing checksums.txt
+  ```
+
+  A tool built before signing was added checks only `checksums.txt`. It checks signatures from its next update on.
 
 ## Security
 

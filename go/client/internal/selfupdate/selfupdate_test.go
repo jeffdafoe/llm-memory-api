@@ -3,18 +3,26 @@ package selfupdate
 // These tests run the update against a fake GitHub: an httptest server (a
 // real HTTP server on a random local port, started and stopped by the
 // test) that serves the "latest release" API response, the release archive
-// and checksums.txt. The package-level seams in selfupdate.go point the
-// code at that server and stub out the final binary swap, so the test
-// binary on disk is never touched.
+// checksums.txt and checksums.txt.sig. The package-level seams in
+// selfupdate.go point the code at that server, stub out the final binary
+// swap, so the test binary on disk is never touched, and replace the
+// release signing key with a throwaway key that each test generates.
 
 import (
     "archive/tar"
     "archive/zip"
     "bytes"
     "compress/gzip"
+    "crypto/ecdsa"
+    "crypto/ed25519"
+    "crypto/elliptic"
+    "crypto/rand"
     "crypto/sha256"
+    "crypto/x509"
+    "encoding/base64"
     "encoding/hex"
     "encoding/json"
+    "encoding/pem"
     "fmt"
     "net/http"
     "net/http/httptest"
@@ -47,6 +55,17 @@ type fakeRelease struct {
     // tagName, when set, is the release's tag; the default is
     // "v" + testNewVersion.
     tagName string
+    // omitSignature leaves checksums.txt.sig out of the release's asset
+    // list. Otherwise the release has one whenever it has checksums.txt.
+    omitSignature bool
+    // signatureStatus, when set, is the HTTP status for checksums.txt.sig
+    // (the asset is still listed in the release).
+    signatureStatus int
+    // signature, when set, makes the signature that is served, from the
+    // key the updater trusts in this test and the checksums.txt bytes that
+    // are served. The default signs those bytes with that key: a validly
+    // signed release.
+    signature func(trusted ed25519.PrivateKey, checksums []byte) []byte
 }
 
 // replaceCall records what the update tried to install.
@@ -65,6 +84,22 @@ type fakeGitHub struct {
     latestRequests  atomic.Int32
 }
 
+// newSigningKey generates a throwaway Ed25519 key pair and returns the
+// private key and the public key as PEM, the format of release-ed25519.pub.
+func newSigningKey(t *testing.T) (ed25519.PrivateKey, []byte) {
+    t.Helper()
+    // nil means crypto/rand: a fresh random key on every run.
+    public, private, err := ed25519.GenerateKey(nil)
+    if err != nil {
+        t.Fatal(err)
+    }
+    der, err := x509.MarshalPKIXPublicKey(public)
+    if err != nil {
+        t.Fatal(err)
+    }
+    return private, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+}
+
 // startFakeGitHub serves release under archiveName and points the package
 // seams at it. The t.Cleanup calls restore the seams after the test, like
 // a tearDown().
@@ -77,9 +112,21 @@ func startFakeGitHub(t *testing.T, archiveName string, release fakeRelease) *fak
     t.Cleanup(server.Close)
     fake.url = server.URL
 
+    // The updater trusts this key for the length of the test.
+    trustedKey, trustedKeyPEM := newSigningKey(t)
+    var signature []byte
+    if release.signature != nil {
+        signature = release.signature(trustedKey, release.checksums)
+    } else {
+        signature = ed25519.Sign(trustedKey, release.checksums)
+    }
+
     assets := []asset{{Name: archiveName, BrowserDownloadURL: server.URL + "/download/" + archiveName}}
     if release.checksums != nil {
         assets = append(assets, asset{Name: checksumsAssetName, BrowserDownloadURL: server.URL + "/download/" + checksumsAssetName})
+        if !release.omitSignature {
+            assets = append(assets, asset{Name: signatureAssetName, BrowserDownloadURL: server.URL + "/download/" + signatureAssetName})
+        }
     }
 
     tagName := release.tagName
@@ -108,14 +155,22 @@ func startFakeGitHub(t *testing.T, archiveName string, release fakeRelease) *fak
         }
         w.Write(release.checksums)
     })
+    mux.HandleFunc("/download/"+signatureAssetName, func(w http.ResponseWriter, r *http.Request) {
+        if release.signatureStatus != 0 {
+            w.WriteHeader(release.signatureStatus)
+            return
+        }
+        w.Write(signature)
+    })
 
-    savedBase, savedReplace, savedOutput, savedVersion := apiBaseURL, replaceExecutable, output, Version
+    savedBase, savedReplace, savedOutput, savedVersion, savedKey := apiBaseURL, replaceExecutable, output, Version, releasePublicKeyPEM
     t.Cleanup(func() {
-        apiBaseURL, replaceExecutable, output, Version = savedBase, savedReplace, savedOutput, savedVersion
+        apiBaseURL, replaceExecutable, output, Version, releasePublicKeyPEM = savedBase, savedReplace, savedOutput, savedVersion, savedKey
     })
     apiBaseURL = server.URL
     output = &fake.out
     Version = testOldVersion
+    releasePublicKeyPEM = trustedKeyPEM
     replaceExecutable = func(binaryName string, data []byte) error {
         fake.replaced = &replaceCall{binaryName: binaryName, data: data}
         return nil
@@ -298,6 +353,188 @@ func TestCheckRejectsOversizedChecksumsFile(t *testing.T) {
     assertNotReplaced(t, fake, "checksums.txt is larger than")
     if n := fake.archiveRequests.Load(); n != 0 {
         t.Fatalf("archive was requested %d times; want 0", n)
+    }
+}
+
+// --- Check against the release signature (checksums.txt.sig) ---
+
+// signedRelease is a release whose archive and checksums.txt match, for the
+// signature tests to break one way or another.
+func signedRelease(t *testing.T) (string, fakeRelease) {
+    t.Helper()
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, testNewVersion)
+    return archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+    }
+}
+
+// A release published without going through scripts/sign-release.sh: what
+// a stolen token or a compromised workflow can make.
+func TestCheckRejectsUnsignedRelease(t *testing.T) {
+    archiveName, release := signedRelease(t)
+    release.omitSignature = true
+    fake := startFakeGitHub(t, archiveName, release)
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "has no checksums.txt.sig (it is not signed)")
+    assertNoArchiveRequest(t, fake)
+}
+
+func TestCheckRejectsUnreadableSignature(t *testing.T) {
+    archiveName, release := signedRelease(t)
+    release.signatureStatus = http.StatusNotFound
+    fake := startFakeGitHub(t, archiveName, release)
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "download checksums.txt.sig returned 404")
+    assertNoArchiveRequest(t, fake)
+}
+
+// A well-formed signature over the right bytes, by a key the updater does
+// not trust.
+func TestCheckRejectsSignatureByAnotherKey(t *testing.T) {
+    otherKey, _ := newSigningKey(t)
+    archiveName, release := signedRelease(t)
+    release.signature = func(_ ed25519.PrivateKey, checksums []byte) []byte {
+        return ed25519.Sign(otherKey, checksums)
+    }
+    fake := startFakeGitHub(t, archiveName, release)
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "checksums.txt.sig does not verify checksums.txt with the release signing key")
+    assertNoArchiveRequest(t, fake)
+}
+
+// The attack the signature exists for: someone swaps the archive and
+// rewrites checksums.txt to match it, but cannot sign the new list. The
+// signature is the real one, over the checksums.txt that was signed.
+func TestCheckRejectsTamperedChecksums(t *testing.T) {
+    tempDir := isolateTempDir(t)
+    archiveName, release := signedRelease(t)
+    signedChecksums := release.checksums
+    tampered := buildArchive(t, hostFormat(), "tampered binary")
+    release.archive = tampered
+    release.checksums = checksumsFile(map[string]string{archiveName: sha256Hex(tampered)})
+    release.signature = func(trusted ed25519.PrivateKey, _ []byte) []byte {
+        return ed25519.Sign(trusted, signedChecksums)
+    }
+    fake := startFakeGitHub(t, archiveName, release)
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "checksums.txt.sig does not verify checksums.txt")
+    assertNoArchiveRequest(t, fake)
+    assertTempDirEmpty(t, tempDir)
+}
+
+// A change of one byte anywhere in checksums.txt, even one that does not
+// touch this archive's entry, breaks the signature.
+func TestCheckRejectsChecksumsWithAnAddedLine(t *testing.T) {
+    archiveName, release := signedRelease(t)
+    signedChecksums := release.checksums
+    release.checksums = append(append([]byte{}, signedChecksums...), []byte(strings.Repeat("cd", 32)+"  extra.zip\n")...)
+    release.signature = func(trusted ed25519.PrivateKey, _ []byte) []byte {
+        return ed25519.Sign(trusted, signedChecksums)
+    }
+    fake := startFakeGitHub(t, archiveName, release)
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "does not verify")
+    assertNoArchiveRequest(t, fake)
+}
+
+func TestCheckRejectsSignatureOfTheWrongSize(t *testing.T) {
+    tests := []struct {
+        label  string
+        mangle func(signature []byte) []byte
+        reason string
+    }{
+        {"truncated", func(s []byte) []byte { return s[:ed25519.SignatureSize-1] }, "checksums.txt.sig is 63 bytes; an Ed25519 signature is 64"},
+        {"empty", func(s []byte) []byte { return []byte{} }, "checksums.txt.sig is 0 bytes"},
+        {"one byte extra", func(s []byte) []byte { return append(s, 0) }, "checksums.txt.sig is 65 bytes"},
+        {"over the size cap", func(s []byte) []byte { return bytes.Repeat(s, 20) }, "checksums.txt.sig is larger than 1024 bytes"},
+    }
+    for _, tc := range tests {
+        t.Run(tc.label, func(t *testing.T) {
+            archiveName, release := signedRelease(t)
+            release.signature = func(trusted ed25519.PrivateKey, checksums []byte) []byte {
+                return tc.mangle(ed25519.Sign(trusted, checksums))
+            }
+            fake := startFakeGitHub(t, archiveName, release)
+
+            Check(testBinary)
+
+            assertNotReplaced(t, fake, tc.reason)
+            assertNoArchiveRequest(t, fake)
+        })
+    }
+}
+
+// A broken verifying key fails closed: nothing is installed.
+func TestCheckRejectsWhenTheVerifyingKeyIsUnusable(t *testing.T) {
+    archiveName, release := signedRelease(t)
+    fake := startFakeGitHub(t, archiveName, release)
+    releasePublicKeyPEM = []byte("not a key")
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "release signing key is not a PEM public key")
+    assertNoArchiveRequest(t, fake)
+}
+
+// The key built into the binary is the release signing key, whose raw
+// public key is K3Q1/t0k...dDc= (the ticket LLM-1297 and the README give
+// the same value). A change to release-ed25519.pub fails here.
+func TestEmbeddedReleaseKeyIsTheReleaseSigningKey(t *testing.T) {
+    if !bytes.Equal(releasePublicKeyPEM, embeddedReleasePublicKey) {
+        t.Fatal("releasePublicKeyPEM is not the embedded key outside a test")
+    }
+    key, err := parseReleasePublicKey(embeddedReleasePublicKey)
+    if err != nil {
+        t.Fatal(err)
+    }
+    const want = "K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc="
+    if got := base64.StdEncoding.EncodeToString(key); got != want {
+        t.Fatalf("embedded release key is %s, want %s", got, want)
+    }
+}
+
+func TestParseReleasePublicKeyRejectsOtherKeys(t *testing.T) {
+    ecdsaKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+    if err != nil {
+        t.Fatal(err)
+    }
+    ecdsaDER, err := x509.MarshalPKIXPublicKey(&ecdsaKey.PublicKey)
+    if err != nil {
+        t.Fatal(err)
+    }
+    _, ed25519PEM := newSigningKey(t)
+    privateBlock, _ := pem.Decode(ed25519PEM)
+    privateBlock.Type = "PRIVATE KEY"
+
+    tests := []struct {
+        label   string
+        pem     []byte
+        errText string
+    }{
+        {"not PEM", []byte("K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc="), "not a PEM public key"},
+        {"another block type", pem.EncodeToMemory(privateBlock), "not a PEM public key"},
+        {"not a PKIX key", pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("junk")}), "release signing key:"},
+        {"an ECDSA key", pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: ecdsaDER}), "not an Ed25519 key"},
+    }
+    for _, tc := range tests {
+        t.Run(tc.label, func(t *testing.T) {
+            _, err := parseReleasePublicKey(tc.pem)
+            if err == nil || !strings.Contains(err.Error(), tc.errText) {
+                t.Fatalf("got %v; want an error containing %q", err, tc.errText)
+            }
+        })
     }
 }
 
@@ -486,7 +723,7 @@ func runDownload(t *testing.T, format string, archive []byte, truncate bool) (*f
         checksums:       checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
         truncateArchive: truncate,
     })
-    err := downloadAndReplace(testBinary, fake.url+"/download/"+archiveName, archiveName, fake.url+"/download/"+checksumsAssetName)
+    err := downloadAndReplace(testBinary, fake.url+"/download/"+archiveName, archiveName, fake.url+"/download/"+checksumsAssetName, fake.url+"/download/"+signatureAssetName)
     return fake, err
 }
 
