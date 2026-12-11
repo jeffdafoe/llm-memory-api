@@ -476,6 +476,40 @@ func TestCheckRejectsSignatureOfTheWrongSize(t *testing.T) {
     }
 }
 
+// A validly signed checksums.txt from an older release, republished under
+// a newer tag, is refused: archive names carry the version, and the updater
+// looks up only the name for the tag it installs. This is why the signed
+// file needs no "release vX.Y.Z" header line (devsync's file names carry no
+// version, so its checksums.txt has one).
+func TestCheckRejectsOlderSignedChecksumsUnderNewerTag(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, testNewVersion)
+    olderName := buildAssetName(testBinary, "1.0.5")
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{olderName: sha256Hex(archive)}),
+    })
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "no entry for "+archiveName)
+    assertNoArchiveRequest(t, fake)
+}
+
+// The same key signs devsync releases. A signed devsync checksums.txt has
+// no entry for a client tool archive, so it cannot stand in for ours.
+func TestCheckRejectsSignedChecksumsOfAnotherProduct(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, testNewVersion)
+    devsync := []byte("# devsync release v" + testNewVersion + "\n" + sha256Hex(archive) + " *devsync.exe\n")
+    fake := startFakeGitHub(t, archiveName, fakeRelease{archive: archive, checksums: devsync})
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "no entry for "+archiveName)
+    assertNoArchiveRequest(t, fake)
+}
+
 // A broken verifying key fails closed: nothing is installed.
 func TestCheckRejectsWhenTheVerifyingKeyIsUnusable(t *testing.T) {
     archiveName, release := signedRelease(t)
