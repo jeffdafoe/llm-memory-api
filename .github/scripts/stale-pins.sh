@@ -135,7 +135,8 @@ check_go_toolchain() {
     fi
     compare_pins "Go toolchain" "$latest" \
         "go/server/go.mod=$(sed -n 's/^toolchain go//p' "$ROOT/go/server/go.mod")" \
-        "go/client/go.mod=$(sed -n 's/^toolchain go//p' "$ROOT/go/client/go.mod")"
+        "go/client/go.mod=$(sed -n 's/^toolchain go//p' "$ROOT/go/client/go.mod")" \
+        "scripts/release-archive/go.mod=$(sed -n 's/^toolchain go//p' "$ROOT/scripts/release-archive/go.mod")"
 }
 
 # cosign has no security-only signal here (its checksums are pinned beside the
