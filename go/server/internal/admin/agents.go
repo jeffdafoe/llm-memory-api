@@ -779,6 +779,10 @@ func (rt *Routes) agentsUpdate(w http.ResponseWriter, r *http.Request) error {
 		if _, err := rt.DB.Exec(ctx, "UPDATE actors SET realms = $1 WHERE id = $2", pgbind.Value(f.Raw("realms")), actor.ID); err != nil {
 			return err
 		}
+		// Who sees whom comes from realm overlap, cached per viewer. The
+		// change moves this actor in or out of every other viewer's set,
+		// so every entry goes, not only this actor's (LLM-1283).
+		rt.Visibility.ClearCache(0)
 		fields = append(fields, "realms")
 	}
 	rt.LogAdmin("agent_update", logger.Fields{{Key: "agent", Value: agent}, {Key: "fields", Value: fields}, {Key: "user_id", Value: User(r).ID}})

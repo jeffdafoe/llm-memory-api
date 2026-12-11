@@ -89,3 +89,52 @@ func TestClaimNamespaceHoldsOffALaterSave(t *testing.T) {
 		t.Fatal(saveErr)
 	}
 }
+
+// A name with no notes but a grant or a live share on it is in use
+// (LLM-1283): those rows are keyed by the name and would apply to whoever
+// registers it. Both the first check and the claim refuse it; a revoked
+// share does not count.
+func TestNamespaceWithGrantsOrSharesIsTaken(t *testing.T) {
+	cases := []struct {
+		name  string
+		seed  string
+		taken bool
+	}{
+		{"nothing", ``, false},
+		{"namespace grant", `INSERT INTO namespace_permissions (actor_id, namespace, can_read) VALUES (1, 'newcomer', true)`, true},
+		{"live share", `INSERT INTO note_permissions (owner_namespace, slug_pattern, grantee_actor_id, can_read, granted_by) VALUES ('newcomer', 'notes/', NULL, true, 1)`, true},
+		{"revoked share", `INSERT INTO note_permissions (owner_namespace, slug_pattern, grantee_actor_id, can_read, granted_by, revoked_at) VALUES ('newcomer', 'notes/', NULL, true, 1, NOW())`, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			pool := testutil.ScratchDB(t, testutil.RealSchema(t)...)
+			ctx := context.Background()
+			if _, err := pool.Exec(ctx, `INSERT INTO actors (id, name) VALUES (1, 'granter')`); err != nil {
+				t.Fatal(err)
+			}
+			if c.seed != "" {
+				if _, err := pool.Exec(ctx, c.seed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check, err := NewCache(pool).CheckNameAvailability(ctx, pool, "newcomer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			claim, err := ClaimNamespace(ctx, tx, "newcomer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for what, a := range map[string]Availability{"check": check, "claim": claim} {
+				if c.taken && (a.Available || a.Reason != namespaceConflict) || !c.taken && !a.Available {
+					t.Fatalf("%s: want taken=%v, got %+v", what, c.taken, a)
+				}
+			}
+		})
+	}
+}
