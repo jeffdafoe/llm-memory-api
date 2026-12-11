@@ -51,6 +51,9 @@ type Routes struct {
 	Notes       *notes.Service
 	Namespaces  *permissions.Namespaces
 	Visibility  *visibility.Visibility
+	// Admin answers whether a caller is a superadmin, who alone may set a
+	// dream-* expertise tag (LLM-1286). Nil refuses those tags.
+	Admin *permissions.Admin
 	// Agents is the virtual-agent service behind /agent/tick and
 	// /agent/rate-limit.
 	Agents VirtualAgents
@@ -258,16 +261,24 @@ func (rt *Routes) logout(w http.ResponseWriter, r *http.Request) error {
 	agent := st.AuthenticatedAgent
 	token := strings.Replace(r.Header.Get("Authorization"), "Bearer ", "", 1)
 
-	// A client that hangs up cannot stop the delete halfway, and the cached
-	// token is dropped even when the delete fails (by the defer).
-	defer rt.SessionAuth.Forget(token)
+	// A client that hangs up cannot stop the delete halfway.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), credentialWriteTimeout)
 	defer cancel()
 	deleted, err := rt.Sessions.DeleteByToken(ctx, token, auth.SessionKindAPI, st.ActorID)
+	// The cached token is dropped only when its session was deleted, or may
+	// have been (the delete failed). Each drop invalidates every token lookup
+	// in flight, server-wide, and a lookup invalidated three times in a row is
+	// refused (auth.SessionAuth.resolve). An API key or web session token
+	// deletes nothing here, and could otherwise call logout in a loop to make
+	// other clients' requests fail (LLM-1284). A deleted session's token is
+	// refused by the auth middleware from then on, so it reaches this only
+	// once.
+	if err != nil || deleted {
+		rt.SessionAuth.Forget(token)
+	}
 	if err != nil {
 		return err
 	}
-	rt.SessionAuth.Forget(token)
 
 	rt.logAgent("logout", append(agentField(agent), logger.Field{Key: "session_deleted", Value: deleted}))
 	return httpapi.WriteJSON(w, http.StatusOK, messageResponse{Agent: agent, Message: "Logged out"})
@@ -609,7 +620,13 @@ func (rt *Routes) expertise(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if _, err := rt.DB.Exec(r.Context(), "UPDATE actors SET expertise = $1 WHERE id = $2", string(text), httpapi.StateOf(r).ActorID); err != nil {
+	self := httpapi.StateOf(r).ActorID
+	if permissions.HasReservedExpertise(cleaned) {
+		// A dream-* tag needs a superadmin (LLM-1286).
+		if _, err := permissions.SaveReservedExpertise(r.Context(), rt.DB, rt.Admin, self, self, cleaned, string(text)); err != nil {
+			return err
+		}
+	} else if _, err := rt.DB.Exec(r.Context(), "UPDATE actors SET expertise = $1 WHERE id = $2", string(text), self); err != nil {
 		return err
 	}
 	rt.logAgent("expertise_update", logger.Fields{{Key: "agent", Value: agent}, {Key: "expertise", Value: cleaned}})

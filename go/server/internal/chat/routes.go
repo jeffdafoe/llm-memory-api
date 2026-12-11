@@ -277,6 +277,9 @@ func (rt *Routes) send(w http.ResponseWriter, r *http.Request) error {
 	if in.PersistOnly && in.Wait {
 		return httpapi.BadRequest(w, "persist_only is incompatible with wait=true (nothing to wait for)")
 	}
+	if err := ValidateClientSend(in); err != nil {
+		return err
+	}
 
 	sent, pending, err := rt.Service.Send(r.Context(), in)
 	if err != nil {

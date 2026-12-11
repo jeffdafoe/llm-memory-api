@@ -216,7 +216,9 @@ func TestAgentsResetPassphrase(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT password_hash, password_salt")).WithArgs(2).
 		WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt", "oauth_salt"}).AddRow(&passwordHash, &passwordSalt, ""))
 	mock.ExpectBegin()
-	mock.ExpectQuery(regexp.QuoteMeta("UPDATE actors SET token_hash = $1, token_salt = $2, passphrase_rotated_at = NOW() WHERE id = $3 RETURNING id")).
+	// The reset also gives the account a new oauth_salt, which disconnects
+	// its OAuth apps (LLM-1289).
+	mock.ExpectQuery(`UPDATE actors SET token_hash = \$1, token_salt = \$2, passphrase_rotated_at = NOW\(\),\s+oauth_salt = replace\(gen_random_uuid\(\)::text, '-', ''\)\s+WHERE id = \$3 RETURNING id`).
 		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), 2).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(2))
 	mock.ExpectExec(regexp.QuoteMeta("DELETE FROM sessions WHERE actor_id = $1 AND kind = $2")).
 		WithArgs(2, auth.SessionKindAPI).WillReturnResult(pgxmock.NewResult("DELETE", 3))

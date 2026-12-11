@@ -379,14 +379,28 @@ func TestLoginDatabaseError(t *testing.T) {
 
 func TestLogout(t *testing.T) {
 	rt, mock, tokens := newRoutes(t, nil)
+	salt := "00ff"
+	hash, err := auth.Hash("web-token", salt)
+	if err != nil {
+		t.Fatal(err)
+	}
 	mock.ExpectQuery("token_lookup_hash = \\$3").WithArgs(2, "web", auth.TokenLookupHash("web-token")).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "token_hash", "token_salt"}))
-	mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs(2, "web").
-		WillReturnRows(pgxmock.NewRows([]string{"id", "token_hash", "token_salt"}))
+		WillReturnRows(pgxmock.NewRows([]string{"id", "token_hash", "token_salt"}).AddRow("9", hash, salt))
+	mock.ExpectExec("DELETE FROM sessions WHERE id = \\$1").WithArgs("9").WillReturnResult(pgxmock.NewResult("DELETE", 1))
 	rec := httptest.NewRecorder()
 	rt.logout(rec, request(""))
 	check(t, "logout", rec, 200, `{"message":"Logged out"}`)
 	if len(tokens.tokens) != 1 || tokens.tokens[0] != "web-token" {
+		t.Fatalf("forgot %v", tokens.tokens)
+	}
+
+	// A token that deletes nothing leaves the cache alone (LLM-1284).
+	mock.ExpectQuery("token_lookup_hash = \\$3").WithArgs(2, "web", auth.TokenLookupHash("web-token")).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "token_hash", "token_salt"}))
+	rec = httptest.NewRecorder()
+	rt.logout(rec, request(""))
+	check(t, "logout of nothing", rec, 200, `{"message":"Logged out"}`)
+	if len(tokens.tokens) != 1 {
 		t.Fatalf("forgot %v", tokens.tokens)
 	}
 
@@ -669,7 +683,6 @@ func TestVerify(t *testing.T) {
 	cols := []string{"id", "actor_id", "token_hash", "token_salt", "expires_at", "name", "realms"}
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs("web", auth.TokenLookupHash("tok")).
 		WillReturnRows(pgxmock.NewRows(cols))
-	mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs("web").WillReturnRows(pgxmock.NewRows(cols))
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs("api", auth.TokenLookupHash("tok")).
 		WillReturnRows(pgxmock.NewRows(cols).AddRow("s1", 4, hash, salt, testNow.Add(48*time.Hour), "agent-a", nil))
 	grants(mock, 4)

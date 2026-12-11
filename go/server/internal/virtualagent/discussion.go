@@ -732,27 +732,28 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 	}
 	userMessage := buildUserMessage(history, trigger, voteQuestion)
 
-	limited, err := s.IsRateLimited(ctx, agent.Name, "")
-	if err != nil {
-		return false, err
-	}
-	if limited {
+	// admitWithCost checks and counts the call under one lock, takes an
+	// in-flight slot, then checks the cost limit (LLM-1286).
+	adm, err := s.admitWithCost(ctx, agent, "")
+	var rateLimited *RateLimitedError
+	var overCost *OverCostLimitError
+	switch {
+	case errors.As(err, &rateLimited):
 		s.postError(ctx, agent.Name, d, humanID, "Rate limited — too many API calls. Cooling down.")
 		return false, nil
-	}
-	reason, err := s.isOverCostLimit(ctx, agent)
-	if err != nil {
+	case errors.As(err, &overCost):
+		s.postError(ctx, agent.Name, d, humanID, overCost.Reason)
+		return false, nil
+	case err != nil:
 		return false, err
 	}
-	if reason != "" {
-		s.postError(ctx, agent.Name, d, humanID, reason)
-		return false, nil
-	}
+	defer adm.release()
 
 	// One attempt, no retry: a failing agent leaves the discussion rather
 	// than holding the others up through a long backoff.
 	call, err := s.Providers.CreateProvider(provider, model, apiKey, conf)
 	if err != nil {
+		adm.refund()
 		return false, err
 	}
 	fromAgents := make([]string, len(history))
@@ -761,9 +762,6 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 	}
 	speakers := collectDistinctSpeakers(fromAgents, agent.Name)
 
-	if err := s.RecordCall(agent.Name, ""); err != nil {
-		return false, err
-	}
 	start := s.now()
 	callWith := func(opts *providers.RawOpts) (*providers.Result, error) {
 		return WithActivity(ctx, s, agent.Name, func() (*providers.Result, error) {

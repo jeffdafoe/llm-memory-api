@@ -10,8 +10,9 @@ set -e
 # repository's Releases; the v* releases are the client tools).
 # The install then uses that release's code and build, and later deploys stay
 # on it (memory_api_release in infrastructure/local-secrets.yml). Without it, a
-# re-install keeps the release already set there, and a first install follows
-# main. To follow main again, set memory_api_release: "" and run deploy.sh.
+# re-install keeps the release already set there, and a first install uses the
+# latest server release (not main, which can hold changes that no release has
+# yet). To follow main, set memory_api_release: "" and run deploy.sh.
 
 SECRETS=/opt/llm-memory-api/infrastructure/local-secrets.yml
 VERSION="${1:-}"
@@ -45,6 +46,19 @@ fi
 echo -e "\033[1m[1/4] Installing system dependencies...\033[0m"
 apt update
 apt install -y git ansible curl
+
+# A first install (no local-secrets.yml yet) with no version given uses the
+# latest server release: the highest server-vX.Y.Z tag, leaving out
+# pre-releases such as server-v1.3.0-rc1.
+if [ -z "$VERSION" ] && [ ! -f "$SECRETS" ]; then
+    VERSION=$(git ls-remote --tags --refs https://github.com/jeffdafoe/llm-memory-api.git 'refs/tags/server-v*' \
+        | sed 's#.*refs/tags/##' | grep -E '^server-v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+    if [ -z "$VERSION" ]; then
+        echo "No server release found. Give one, such as: sudo bash /tmp/install.sh server-v1.0.0"
+        exit 1
+    fi
+    echo "Installing the latest server release, $VERSION"
+fi
 
 # Clone repository
 echo -e "\033[1m[2/4] Cloning repository...\033[0m"

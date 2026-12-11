@@ -328,6 +328,8 @@ func TestSendToolCallResults(t *testing.T) {
 
 func TestSendEveryone(t *testing.T) {
 	s, mock, _, _ := newService(t)
+	var checked int
+	s.Superadmin = func(_ context.Context, actorID int) (bool, error) { checked = actorID; return true, nil }
 	expectActor(mock, "agent-a", 11)
 	mock.ExpectQuery("WHERE ac.name != ").WithArgs("agent-a").
 		WillReturnRows(pgxmock.NewRows([]string{"agent"}).AddRow("system").AddRow("agent-b"))
@@ -347,7 +349,66 @@ func TestSendEveryone(t *testing.T) {
 	if len(sent.ToAgents) != 2 || sent.ToAgents[0].Agent != "system" || sent.ToAgents[1].ID != 501 {
 		t.Errorf("%+v", sent.ToAgents)
 	}
+	if checked != 11 {
+		t.Errorf("superadmin checked for actor %d", checked)
+	}
 	testutil.WaitMet(t, mock)
+}
+
+// "*" is refused, before any row is written, for a sender that is not a
+// superadmin, when nobody is (no Superadmin check), and with tool results
+// from anyone (LLM-1284).
+func TestSendEveryoneRefused(t *testing.T) {
+	everyone := ToAgents{Given: true, Names: []string{"*"}}
+	for name, tc := range map[string]struct {
+		superadmin func(context.Context, int) (bool, error)
+		in         SendInput
+		status     int
+	}{
+		"not superadmin": {func(context.Context, int) (bool, error) { return false, nil }, SendInput{Message: str("all")}, 403},
+		"no check":       {nil, SendInput{Message: str("all")}, 403},
+		"tool results": {func(context.Context, int) (bool, error) { return true, nil },
+			SendInput{ToolCallResults: []ToolCallResult{{ID: "c1", Content: "x"}}}, 400},
+	} {
+		s, mock, _, _ := newService(t)
+		s.Superadmin = tc.superadmin
+		expectActor(mock, "agent-a", 11)
+		tc.in.FromAgent, tc.in.ToAgents = "agent-a", everyone
+		if _, _, err := s.Send(context.Background(), tc.in); status(err) != tc.status {
+			t.Errorf("%s: %v", name, err)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestValidateClientSend(t *testing.T) {
+	long := strings.Repeat("x", MaxMessageChars+1)
+	results := func(n int, content string) []ToolCallResult {
+		out := make([]ToolCallResult, n)
+		for i := range out {
+			out[i] = ToolCallResult{ID: "c", Content: content}
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		in   SendInput
+		want string
+	}{
+		"message at the cap":    {SendInput{Message: str(long[1:])}, ""},
+		"message over":          {SendInput{Message: str(long)}, "message exceeds 65536 chars"},
+		"results at the cap":    {SendInput{ToolCallResults: results(MaxToolCallResults, "x")}, ""},
+		"too many results":      {SendInput{ToolCallResults: results(MaxToolCallResults+1, "x")}, "tool_call_results may hold at most 64 entries"},
+		"result content over":   {SendInput{ToolCallResults: results(2, long)}, "tool_call_results[0].content exceeds 65536 chars"},
+		"recipients at the cap": {SendInput{Message: str("m"), ToAgents: To(make([]string, MaxRecipients)...)}, ""},
+		"too many recipients":   {SendInput{Message: str("m"), ToAgents: To(make([]string, MaxRecipients+1)...)}, "to_agents may name at most 16 agents"},
+	} {
+		err := ValidateClientSend(tc.in)
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || err.Error() != tc.want || status(err) != 400) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
 }
 
 // A discussion message goes to the joined participants and triggers the
@@ -754,6 +815,55 @@ func TestSendLoneSurrogateInToolCalls(t *testing.T) {
 	_, _, err := s.Send(context.Background(), SendInput{FromAgent: "agent-a", ToAgents: To("agent-b"), Message: str("x"), ToolCalls: json.RawMessage(`["\udc00"]`)})
 	if err == nil || status(err) != 0 {
 		t.Errorf("err %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+// An inbox over ReceiveLimit gives the oldest ReceiveLimit messages and the
+// full count in pending_count (LLM-1284).
+func TestReceiveLimit(t *testing.T) {
+	s, mock, _, _ := newService(t)
+	expectActor(mock, "agent-a", 11)
+	rows := pgxmock.NewRows([]string{"id", "from_agent", "to_agent", "message", "sent_at", "tool_calls", "tool_call_id"})
+	for i := 1; i <= ReceiveLimit+1; i++ {
+		rows.AddRow(i, "agent-b", "agent-a", "hi", sentAt, []byte(nil), (*string)(nil))
+	}
+	mock.ExpectQuery(`AND cmt.discussion_id IS NULL ORDER BY cm.id ASC LIMIT 201$`).WithArgs(11).WillReturnRows(rows)
+	mock.ExpectQuery(`^SELECT COUNT\(\*\)\s+FROM chat_messages cm .* AND cmt.discussion_id IS NULL$`).WithArgs(11).
+		WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int64(571)))
+	got, err := s.Receive(context.Background(), "agent-a", 0, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != ReceiveLimit || got.Messages[ReceiveLimit-1].ID != ReceiveLimit || got.PendingCount != 571 {
+		t.Errorf("%d messages, last %d, pending %d", len(got.Messages), got.Messages[len(got.Messages)-1].ID, got.PendingCount)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+// A page stops at receiveByteBudget, but always holds one message, so one
+// larger than the budget is still delivered. The count of a cut page is never
+// below the page plus the row left out, even when acks in between made the
+// count smaller.
+func TestReceiveByteBudget(t *testing.T) {
+	s, mock, _, _ := newService(t)
+	expectActor(mock, "agent-a", 11)
+	big := strings.Repeat("x", receiveByteBudget+1)
+	mock.ExpectQuery(`LIMIT 201$`).WithArgs(11).WillReturnRows(
+		pgxmock.NewRows([]string{"id", "from_agent", "to_agent", "message", "sent_at", "tool_calls", "tool_call_id"}).
+			AddRow(1, "agent-b", "agent-a", big, sentAt, []byte(nil), (*string)(nil)).
+			AddRow(2, "agent-b", "agent-a", "small", sentAt, []byte(nil), (*string)(nil)))
+	mock.ExpectQuery(`^SELECT COUNT`).WithArgs(11).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int64(0)))
+	got, err := s.Receive(context.Background(), "agent-a", 0, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != 1 || got.Messages[0].ID != 1 || got.PendingCount != 2 {
+		t.Errorf("%d messages, pending %d", len(got.Messages), got.PendingCount)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Error(err)

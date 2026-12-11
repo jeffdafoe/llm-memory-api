@@ -160,7 +160,7 @@ func (rt *DreamRoutes) consolidatePeople(w http.ResponseWriter, r *http.Request)
 		if a.mode == "sim" {
 			peopleAgent = simPeople
 		}
-		if peopleAgent == "" {
+		if peopleAgent.Name == "" {
 			results = append(results, consolidateAgentError{a.name, "dream-" + a.mode + "-people not available"})
 			continue
 		}
