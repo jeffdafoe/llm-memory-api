@@ -25,11 +25,11 @@ const ragMinSimilarity = 0.3
 // (memory.CounterpartKey). Recall keeps a learning only for the counterpart
 // it names, so the agent still remembers each sender's own history.
 //
-// recallExcludedPrefixes are never searched: conversations/ (each
-// transcript saves the whole system prompt, so it holds the soul and
-// whatever was recalled for that reply, from anyone), dreams/ (the dream's
-// summaries across transcripts) and context/ (the soul and the impressions
-// of every person). The soul and the impressions of the current counterpart
+// recallExcludedPrefixes are never searched: conversations/ (a sim NPC's
+// day logs, and a transcript a virtual agent saved before LLM-1298, which
+// holds the whole system prompt and whatever was recalled for that reply,
+// from anyone), dreams/ (the dream's summaries across those logs) and
+// context/ (the soul and the impressions of every person). The soul and the impressions of the current counterpart
 // still reach the prompt, read by name (loadSoul, loadPeopleContext). Sim
 // NPCs skip recall and replay their history instead.
 var (
@@ -86,10 +86,24 @@ func (s *Service) loadRAGContext(ctx context.Context, agentName, counterpart, qu
 	return strings.Join(parts, "\n\n")
 }
 
+// soulLoads reports whether the agent's soul goes into its prompts: only a
+// village NPC's (dream_mode sim). The dream writes a soul from an agent's
+// transcripts, so a virtual agent that answers many correspondents would
+// carry one correspondent's words into replies to another (LLM-1298). The
+// dream job no longer writes a soul for such an agent, and a soul left from
+// before, or from a mode change, is not read either. The village is one
+// shared world by design, so its NPCs keep theirs.
+func soulLoads(agent *Agent) bool {
+	return agent.DreamMode != nil && *agent.DreamMode == "sim"
+}
+
 // loadSoul is loadSoul: the agent's context/soul note, or "" when it has
-// none or it cannot be read.
-func (s *Service) loadSoul(ctx context.Context, agentName string) string {
-	n, err := s.Notes.Read(ctx, agentName, "context/soul")
+// none, it cannot be read, or soulLoads says it stays out of the prompt.
+func (s *Service) loadSoul(ctx context.Context, agent *Agent) string {
+	if !soulLoads(agent) {
+		return ""
+	}
+	n, err := s.Notes.Read(ctx, agent.Name, "context/soul")
 	if err != nil {
 		return ""
 	}

@@ -17,7 +17,6 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/notes"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
-	"github.com/jeffdafoe/llm-memory-api/go/server/internal/providers"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/virtualagent"
 )
 
@@ -172,51 +171,25 @@ func TestDreamSaveAfterActorDeleteDB(t *testing.T) {
 	victimRows(t, fx)
 }
 
-// A virtual agent's transcript save: the agent is loaded before its model
-// call, the delete commits before the log is written, and the save is
-// refused with nothing written.
-func TestVATranscriptSaveAfterActorDeleteDB(t *testing.T) {
+// A background save holds the actor id its caller read before the model
+// call (a virtual agent's learning, the dream). When the account is deleted
+// and a new account takes the name before the save, the stale id refuses
+// the save, so the erased account's note does not land in the new
+// account's namespace.
+func TestBackgroundSaveAfterNameReusedDB(t *testing.T) {
 	fx := newBackgroundFixture(t)
-	seed(t, fx.pool, `UPDATE agent_configuration SET dream_mode = 'companion' WHERE actor_id = 5`)
-	va := &virtualagent.Service{DB: fx.pool, Notes: fx.notes}
 	ctx, cancel := context.WithTimeout(context.Background(), testDeadline)
 	defer cancel()
-	agent, err := va.LoadAgent(ctx, "victim")
-	if err != nil || agent == nil {
-		t.Fatalf("load agent: %v %v", agent, err)
-	}
-
-	deleteActor(t, fx, "5")
-
-	err = va.LogTranscript(ctx, agent, providers.TextPrompt("system"), "question", "answer", nil, "mail", virtualagent.TranscriptMeta{})
-	status, code := apierr.StatusAndCode(err)
-	if err == nil || status != http.StatusConflict || code != "NAMESPACE_DELETED" {
-		t.Errorf("transcript save: %v (%d %s), want 409 NAMESPACE_DELETED", err, status, code)
-	}
-	victimRows(t, fx)
-}
-
-// The same, when a new account has taken the name before the save: the
-// save is held to the deleted account's id, so the erased account's
-// transcript does not land in the new account's namespace.
-func TestVATranscriptSaveAfterNameReusedDB(t *testing.T) {
-	fx := newBackgroundFixture(t)
-	seed(t, fx.pool, `UPDATE agent_configuration SET dream_mode = 'companion' WHERE actor_id = 5`)
-	va := &virtualagent.Service{DB: fx.pool, Notes: fx.notes}
-	ctx, cancel := context.WithTimeout(context.Background(), testDeadline)
-	defer cancel()
-	agent, err := va.LoadAgent(ctx, "victim")
-	if err != nil || agent == nil {
-		t.Fatalf("load agent: %v %v", agent, err)
-	}
 
 	deleteActor(t, fx, "5")
 	seed(t, fx.pool, `INSERT INTO actors (id, name) VALUES (11, 'victim')`)
 
-	err = va.LogTranscript(ctx, agent, providers.TextPrompt("system"), "question", "answer", nil, "mail", virtualagent.TranscriptMeta{})
+	_, err := fx.notes.Save(ctx, notes.SaveInput{
+		Namespace: "victim", Slug: "learnings/20261211-000000", Title: "Learning", Content: "text", NamespaceActorID: 5,
+	})
 	status, code := apierr.StatusAndCode(err)
 	if err == nil || status != http.StatusConflict || code != "NAMESPACE_DELETED" {
-		t.Errorf("transcript save: %v (%d %s), want 409 NAMESPACE_DELETED", err, status, code)
+		t.Errorf("save with the deleted account's id: %v (%d %s), want 409 NAMESPACE_DELETED", err, status, code)
 	}
 	victimRows(t, fx)
 }
@@ -301,28 +274,6 @@ func TestBackgroundSavesForALiveNamespaceDB(t *testing.T) {
 		}
 		if n := countFor(t, fx.pool, `SELECT count(*) FROM documents WHERE namespace = $1 AND slug LIKE 'dreams/%'`, "victim"); n != 1 {
 			t.Errorf("%d dream notes in the live namespace, want 1", n)
-		}
-	})
-	t.Run("virtual agent transcript", func(t *testing.T) {
-		fx := newBackgroundFixture(t)
-		seed(t, fx.pool, `UPDATE agent_configuration SET dream_mode = 'companion' WHERE actor_id = 5`)
-		va := &virtualagent.Service{DB: fx.pool, Notes: fx.notes}
-		ctx, cancel := context.WithTimeout(context.Background(), testDeadline)
-		defer cancel()
-		agent, err := va.LoadAgent(ctx, "victim")
-		if err != nil || agent == nil {
-			t.Fatalf("load agent: %v %v", agent, err)
-		}
-		if err := va.LogTranscript(ctx, agent, providers.TextPrompt("system"), "question", "answer", nil, "mail", virtualagent.TranscriptMeta{}); err != nil {
-			t.Fatalf("transcript save: %v", err)
-		}
-		for _, sql := range []string{
-			`SELECT count(*) FROM documents WHERE namespace = $1 AND slug LIKE 'conversations/%'`,
-			`SELECT count(*) FROM namespace_usage WHERE namespace = $1`,
-		} {
-			if n := countFor(t, fx.pool, sql, "victim"); n != 1 {
-				t.Errorf("%s: %d, want 1", sql, n)
-			}
 		}
 	})
 	t.Run("id of another actor", func(t *testing.T) {

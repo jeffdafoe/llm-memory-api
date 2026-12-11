@@ -156,7 +156,7 @@ func (r *recorder) LogError(subsystem, action string, opts logger.ErrorOpts) {
 const floating = "floating"
 
 // lanes splits a recording by lane: "" is the handler's own sequence, a
-// named lane is one background job (learning, transcript), each compared in
+// named lane is one background job (the learning extraction), compared in
 // order, and floating is compared as a multiset. cut is where the jobs
 // started after the reply (len(items) when they did not).
 func lanes[T any](items []T, cut int, lane func(i, cut int, it T) string) map[string][]string {
@@ -206,16 +206,14 @@ func isMailSend(q queryRec) bool { return q.Kind == "mail-send" }
 // queryLane places a query: the call logs and the mail call's spinner
 // off-switch (Timer: it goes off from a timer, which in Go can land anywhere,
 // even inside the learning job) float; before the cut is the handler's own
-// sequence; after it, the transcript's read, else the learning job (whose own
-// off-switch is not a timer's).
+// sequence; after it, the learning job (whose own off-switch is not a
+// timer's).
 func queryLane(i, cut int, q queryRec) string {
 	switch {
 	case q.Kind == "call-insert", q.Timer:
 		return floating
 	case i < cut:
 		return ""
-	case q.Kind == "dream-mode":
-		return "transcript"
 	}
 	return "learning"
 }
@@ -254,7 +252,7 @@ func checkSpinner(t *testing.T, name string, on, off []bool) {
 // compareMail is compare for handleDirectMail. Node finished its background
 // work in a fixed microtask order; Go runs it on goroutines. The handler's
 // own writes are compared in order, and so is each background job after the
-// reply (learning extraction, transcript), though the jobs may interleave;
+// reply (the learning extraction), though it may interleave with them;
 // the call logs and the activity spinner's off-switch float, and the
 // spinner is checked to go off only after it came on.
 func compareMail(t *testing.T, want *scenario, r *recorder, got outcome) {
@@ -286,8 +284,6 @@ func compareMail(t *testing.T, want *scenario, r *recorder, got outcome) {
 				return floating
 			case i < cut:
 				return ""
-			case l.Action == "transcript-log-failed":
-				return "transcript"
 			}
 			return "learning"
 		}))
@@ -299,12 +295,7 @@ func compareMail(t *testing.T, want *scenario, r *recorder, got outcome) {
 			return ""
 		}))
 	compareLanes(t, "notes", r.notes, want.Notes, noTail[noteRec],
-		lane(func(i, cut int, n noteRec) string {
-			if strings.HasPrefix(n.Slug, "conversations/") {
-				return "transcript"
-			}
-			return "learning"
-		}))
+		lane(func(i, cut int, n noteRec) string { return "learning" }))
 
 	var on, off []bool
 	for _, e := range r.events {
@@ -353,9 +344,6 @@ func orEmpty[T any](items []T) []T {
 }
 
 func TestDirectMailMatchesNode(t *testing.T) {
-	old := localZone
-	localZone = time.FixedZone("IST", 5*3600+1800)
-	defer func() { localZone = old }()
 	for _, c := range loadMailGoldens(t).Mail {
 		t.Run(c.Name, func(t *testing.T) {
 			s, r := newService(t, &c.scenario)

@@ -161,10 +161,6 @@ type goldenFile struct {
 		scenario
 		Call json.RawMessage `json:"call"`
 	} `json:"call_log"`
-	Transcript []struct {
-		scenario
-		Args json.RawMessage `json:"args"`
-	} `json:"transcript"`
 	Learning []struct {
 		scenario
 		Args json.RawMessage `json:"args"`
@@ -299,7 +295,6 @@ var kinds = []struct {
 	{"active-on", regexp.MustCompile(`UPDATE actors SET active_since = NOW\(\)`)},
 	{"active-off", regexp.MustCompile(`UPDATE actors SET active_since = NULL`)},
 	{"status", regexp.MustCompile(`UPDATE actors SET status`)},
-	{"dream-mode", regexp.MustCompile(`SELECT agc\.dream_mode`)},
 	{"errored-scan", regexp.MustCompile(`WHERE agc\.virtual = TRUE AND ac\.status`)},
 	{"mail-load", regexp.MustCompile(`JOIN actors fa ON fa\.id = m\.from_actor_id`)},
 	{"mail-ack", regexp.MustCompile(`UPDATE mail SET acked_at = NOW\(\)`)},
@@ -898,7 +893,7 @@ func agentFrom(t *testing.T, raw json.RawMessage) *Agent {
 	var a Agent
 	dest := []any{&a.ActorID, &a.Name, &a.Virtual, &a.Provider, &a.Model, &a.APIKey, &a.Configuration,
 		&a.StartupInstructions, &a.Personality, &a.Expertise, &a.CostBudgetDaily, &a.CostBudgetMonthly,
-		&a.CachePrompts, &a.LearningEnabled, &a.MaxTokens, &a.Temperature}
+		&a.CachePrompts, &a.LearningEnabled, &a.MaxTokens, &a.Temperature, &a.DreamMode}
 	if err := scanRow(v, dest); err != nil {
 		t.Fatal(err)
 	}
@@ -1122,47 +1117,6 @@ func TestCallLogMatchesNode(t *testing.T) {
 	}
 }
 
-func TestTranscriptMatchesNode(t *testing.T) {
-	old := localZone
-	localZone = time.FixedZone("IST", 5*3600+1800)
-	defer func() { localZone = old }()
-	for _, c := range loadGoldens(t).Transcript {
-		t.Run(c.Name, func(t *testing.T) {
-			s, r := newService(t, &c.scenario)
-			var args []any
-			switch c.Name {
-			case "truncate system":
-				args = []any{"va", strings.Repeat("S", 5000), strings.Repeat("u", 97000), "R", nil, "chat", jsutil.NewObject()}
-			case "truncate both":
-				args = []any{"va", strings.Repeat("S", 5000), strings.Repeat("x", 99500) + strings.Repeat("y", 1000), "R", nil, "chat", jsutil.NewObject()}
-			default:
-				v, _ := jsutil.Parse(c.Args)
-				args = v.([]any)
-			}
-			var usage *providers.Usage
-			if u, ok := args[4].(*jsutil.Object); ok {
-				x := resultFrom(t, json.RawMessage(`{"usage":`+jsutil.Marshal(u)+`}`)).Usage
-				usage = &x
-			}
-			meta := TranscriptMeta{}
-			if m, ok := args[6].(*jsutil.Object); ok {
-				meta.RequestingAgent, _ = m.Value("requestingAgent").(string)
-				meta.Model, _ = m.Value("model").(string)
-				if d := m.Value("discussionId"); jsutil.Truthy(d) {
-					meta.DiscussionID, _ = jsutil.ValueString(d)
-				}
-			}
-			user, _ := args[2].(string)
-			err := s.LogTranscript(context.Background(), &Agent{Name: args[0].(string)}, systemFrom(args[1]), user, args[3], usage, args[5].(string), meta)
-			got := outcome{}
-			if err != nil {
-				got = errText(err)
-			}
-			compare(t, &c.scenario, r, got)
-		})
-	}
-}
-
 func TestLearningMatchesNode(t *testing.T) {
 	for _, c := range loadGoldens(t).Learning {
 		t.Run(c.Name, func(t *testing.T) {
@@ -1275,7 +1229,7 @@ func TestPrepareValueMatchesNode(t *testing.T) {
 // bookkeepingScenario is an Invoke whose agent loads and whose limits pass.
 func bookkeepingScenario(answers string) *scenario {
 	sc := &scenario{Rows: map[string]json.RawMessage{
-		"load-agent":   json.RawMessage(`[{"actor_id":7,"agent":"va","virtual":true,"provider":"anthropic","model":"claude-haiku-4-5","api_key":"enc","configuration":"{\"_configVersion\":1}","startup_instructions":"S","personality":null,"expertise":[],"cost_budget_daily":null,"cost_budget_monthly":null,"cache_prompts":false,"learning_enabled":true,"max_tokens":null,"temperature":null}]`),
+		"load-agent":   json.RawMessage(`[{"actor_id":7,"agent":"va","virtual":true,"provider":"anthropic","model":"claude-haiku-4-5","api_key":"enc","configuration":"{\"_configVersion\":1}","startup_instructions":"S","personality":null,"expertise":[],"cost_budget_daily":null,"cost_budget_monthly":null,"cache_prompts":false,"learning_enabled":true,"max_tokens":null,"temperature":null,"dream_mode":"companion"}]`),
 		"cost-sums":    json.RawMessage(`[{"cost_today":"0","cost_monthly":"0"}]`),
 		"usage-insert": json.RawMessage(`[{"id":5}]`),
 	}}

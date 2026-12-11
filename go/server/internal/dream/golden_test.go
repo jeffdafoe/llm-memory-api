@@ -668,6 +668,8 @@ func assign(dest, v any) error {
 			s := v.(string)
 			*d = &s
 		}
+	case *bool:
+		*d = v.(bool)
 	case **bool:
 		if v == nil {
 			*d = nil

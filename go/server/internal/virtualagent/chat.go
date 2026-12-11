@@ -252,7 +252,7 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 		ragContext = s.loadRAGContext(ctx, agent.Name, actorCounterpart(d.FromActorID), ragQuery)
 		peopleContext = s.loadPeopleContext(ctx, agent.Name, []string{d.FromAgent})
 	}
-	soul := s.loadSoul(ctx, agent.Name)
+	soul := s.loadSoul(ctx, agent)
 
 	var systemPrompt providers.SystemPrompt
 	switch {
@@ -427,8 +427,8 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 		return nil, err
 	}
 
-	// On a tool-use turn the text is empty, so the call log and the
-	// transcript show the tool calls.
+	// On a tool-use turn the text is empty, so the call log shows the tool
+	// calls.
 	loggedResponse := response
 	if len(toolCalls) > 0 {
 		callsText, err := stringifyIndent(toolCallValues(toolCalls))
@@ -507,12 +507,6 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 			}
 		})
 	}
-	goDetached(func(bg context.Context) {
-		meta := TranscriptMeta{RequestingAgent: d.FromAgent, Model: *agent.Model}
-		if err := s.LogTranscript(bg, agent, systemPrompt, loggedUserMessage, loggedResponse, &usage, "chat", meta); err != nil {
-			s.logVA("transcript-log-failed", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "error", Value: err.Error()}})
-		}
-	})
 
 	out := jsutil.NewObject()
 	out.Set("text", response)

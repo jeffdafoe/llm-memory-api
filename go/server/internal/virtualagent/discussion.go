@@ -729,7 +729,7 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 	}
 
 	ragContext := s.loadRAGContext(ctx, agent.Name, discussionCounterpart(jsutil.NumberString(float64(d.ID))), d.Topic)
-	soul := s.loadSoul(ctx, agent.Name)
+	soul := s.loadSoul(ctx, agent)
 	var counterparts []string
 	for _, part := range participants {
 		if part.Agent != agent.Name && part.Status == "joined" {
@@ -888,12 +888,6 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 			}
 		})
 	}
-	goDetached(func(bg context.Context) {
-		meta := TranscriptMeta{DiscussionID: p.discussionID.String(), Model: model}
-		if err := s.LogTranscript(bg, agent, systemPrompt, userMessage, response, &usage, "discussion", meta); err != nil {
-			s.logVA("transcript-log-failed", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "error", Value: err.Error()}})
-		}
-	})
 	return false, nil
 }
 
