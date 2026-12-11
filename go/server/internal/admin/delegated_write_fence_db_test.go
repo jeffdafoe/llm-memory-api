@@ -235,11 +235,12 @@ var delegatedRoutes = []delegatedRoute{
 	},
 }
 
-// grantTo gives the grantee read and write on each namespace.
+// grantTo gives the grantee read, write and delete on each namespace: a
+// move needs all three on its source (permissions.MoveSourceOps).
 func grantTo(t *testing.T, fx *fenceFixture, namespaces []string) {
 	t.Helper()
 	for _, ns := range namespaces {
-		seed(t, fx.pool, `INSERT INTO namespace_permissions (actor_id, namespace, can_read, can_write) VALUES (7, '`+ns+`', true, true)`)
+		seed(t, fx.pool, `INSERT INTO namespace_permissions (actor_id, namespace, can_read, can_write, can_delete) VALUES (7, '`+ns+`', true, true, true)`)
 	}
 }
 

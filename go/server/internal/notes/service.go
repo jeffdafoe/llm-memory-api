@@ -1310,7 +1310,8 @@ type MoveInput struct {
 	SourceActorID int
 	// Writer is the actor a route moves the note for, as
 	// SaveInput.Writer is for a save. Move checks its write access to the
-	// target and the source again under the folder-move locks.
+	// target, and permissions.MoveSourceOps on the source, again under the
+	// folder-move locks.
 	Writer *permissions.Writer
 }
 
@@ -1395,17 +1396,18 @@ func (s *Service) Move(ctx context.Context, in MoveInput) (any, error) {
 	if err := memory.CheckNamespaceOwners(ctx, tx, owners); err != nil {
 		return nil, err
 	}
-	// Both namespaces, as the route checked write on both: the note and
-	// its chunks land in the target and leave the source. Both locks are
-	// held, so the check of each sees the delete of its actor either not
-	// started or committed.
-	if err := permissions.RecheckAccess(ctx, tx, in.Writer, target, permissions.Write); err != nil {
-		return nil, err
-	}
+	// Both namespaces, as the route checked them: write on the target, where
+	// the note and its chunks land, and permissions.MoveSourceOps (write,
+	// read and delete) on the source they leave, also when the two are one
+	// namespace (a rename). Both locks are held, so the check of each sees
+	// the delete of its actor either not started or committed.
 	if target != in.Namespace {
-		if err := permissions.RecheckAccess(ctx, tx, in.Writer, in.Namespace, permissions.Write); err != nil {
+		if err := permissions.RecheckAccess(ctx, tx, in.Writer, target, permissions.Write); err != nil {
 			return nil, err
 		}
+	}
+	if err := permissions.RecheckAll(ctx, tx, in.Writer, in.Namespace, permissions.MoveSourceOps...); err != nil {
+		return nil, err
 	}
 
 	// Only the live row (sourceID). Soft-deleted copies stay at the old slug

@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -81,6 +82,29 @@ func (s *Service) Send(ctx context.Context, toAgent, fromAgent, subject, body, i
 	return s.SendWithAttachments(ctx, toAgent, fromAgent, subject, body, inReplyTo, nil)
 }
 
+// Mail size limits (LLM-1284). Mail is never deleted, so an unbounded body
+// is a permanent cost to the database. Code-review diffs are the largest real
+// mail (up to about 450 KiB by 2026-12), so the body cap leaves room for
+// them. The subject column is varchar(500); checking it here gives a 400
+// instead of Postgres's error.
+const (
+	MaxBodyBytes    = 1024 * 1024
+	MaxSubjectChars = 500
+)
+
+// checkSize checks a subject and body against the limits; Send and Edit
+// both call it. varchar(500) counts characters, so the subject is counted in
+// runes.
+func checkSize(subject, body string) error {
+	if utf8.RuneCountInString(subject) > MaxSubjectChars {
+		return badRequest(fmt.Sprintf("subject exceeds %d characters", MaxSubjectChars))
+	}
+	if len(body) > MaxBodyBytes {
+		return badRequest(fmt.Sprintf("body exceeds %d bytes", MaxBodyBytes))
+	}
+	return nil
+}
+
 // SendWithAttachments is Send with image attachments (LLM-1040). The
 // message and its attachments are written in one transaction, committed
 // before the virtual recipient is triggered, so its reply always sees them.
@@ -88,7 +112,10 @@ func (s *Service) SendWithAttachments(ctx context.Context, toAgent, fromAgent, s
 	if toAgent == "" || fromAgent == "" || subject == "" || body == "" {
 		return nil, badRequest("Required fields: to_agent, from_agent, subject, body")
 	}
-	if err := validateAttachments(attachments); err != nil {
+	if err := checkSize(subject, body); err != nil {
+		return nil, err
+	}
+	if err := validateAttachments(ctx, attachments); err != nil {
 		return nil, err
 	}
 	toActor, err := s.Actors.RequireByName(ctx, toAgent)
@@ -254,6 +281,9 @@ func (s *Service) Receive(ctx context.Context, agent string, ids json.RawMessage
 		return nil, err
 	}
 	list, isArray := elements(ids)
+	if isArray && len(list) > MaxReceiveIDs {
+		return nil, badRequest(fmt.Sprintf("At most %d ids per receive", MaxReceiveIDs))
+	}
 	if !isArray || len(list) == 0 {
 		return nil, badRequest("Required field: ids (array of mail UUIDs). " +
 			"Use mail_check first to list unread mail with IDs, " +
@@ -378,6 +408,9 @@ func (s *Service) Edit(ctx context.Context, id, fromAgent, subject, body string)
 	if subject == "" && body == "" {
 		return nil, badRequest("At least one of subject or body must be provided")
 	}
+	if err := checkSize(subject, body); err != nil {
+		return nil, err
+	}
 	fromActor, err := s.Actors.RequireByName(ctx, fromAgent)
 	if err != nil {
 		return nil, err
@@ -471,8 +504,16 @@ type Unread struct {
 	BodyPreview string  `json:"body_preview"`
 }
 
-// Check lists the agent's unread mail, oldest first, with a 200-character
-// body preview.
+// MaxReceiveIDs is the most messages one receive reads (LLM-1284): with
+// bodies of up to MaxBodyBytes, it bounds the answer at 20 MiB.
+const MaxReceiveIDs = 20
+
+// CheckLimit is the most messages one check lists (LLM-1284): the oldest,
+// so reading and acking them brings up the next ones.
+const CheckLimit = 200
+
+// Check lists the agent's unread mail, oldest first, at most CheckLimit of
+// them, with a 200-character body preview.
 func (s *Service) Check(ctx context.Context, agent string) (*Messages[Unread], error) {
 	if agent == "" {
 		return nil, badRequest("Required field: agent")
@@ -486,7 +527,8 @@ func (s *Service) Check(ctx context.Context, agent string) (*Messages[Unread], e
          FROM mail m
          JOIN actors fa ON fa.id = m.from_actor_id
          WHERE m.to_actor_id = $1 AND m.acked_at IS NULL AND m.deleted_at IS NULL
-         ORDER BY m.sent_at ASC`, actor.ID)
+         ORDER BY m.sent_at ASC
+         LIMIT $2`, actor.ID, CheckLimit)
 	if err != nil {
 		return nil, err
 	}
