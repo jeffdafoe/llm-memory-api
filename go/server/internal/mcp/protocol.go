@@ -216,6 +216,13 @@ func writeTooLarge(w http.ResponseWriter) int {
 		fmt.Sprintf("Payload Too Large: Request body must not exceed %d bytes", maxReadBody), nil, nil))
 }
 
+// WriteBusy is the 503 of /mcp when the server's body budget is full
+// (httpapi.Admission, LLM-1296): a JSON-RPC error, so an MCP client shows the
+// message. The caller sets Retry-After and Connection: close.
+func WriteBusy(w http.ResponseWriter) {
+	writeJSONRPC(w, http.StatusServiceUnavailable, entryError(-32000, httpapi.AdmissionRefusedMessage, nil, nil))
+}
+
 // isJSONContentType is the SDK's isJsonContentType: the media type of the
 // header is application/json, parameters ignored.
 func isJSONContentType(ct string) bool {
