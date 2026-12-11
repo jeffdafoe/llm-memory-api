@@ -1101,7 +1101,15 @@ func (s *Server) serveLegacy(w http.ResponseWriter, r *http.Request, c caller, b
 		key  string
 		resp *jsutil.Object
 	}
-	answers := make(chan answer, len(requests))
+	// answers is unbuffered: a worker holds its answer, and its agent slot,
+	// until the loop below takes it (LLM-1284). So a client that stops
+	// reading stalls the batch at maxAgentToolCalls finished answers instead
+	// of the whole batch's answers sitting in memory. abandoned closes when
+	// this handler returns; a worker that finishes after that drops its
+	// answer, as nothing more is written.
+	answers := make(chan answer)
+	abandoned := make(chan struct{})
+	defer close(abandoned)
 	var running sync.WaitGroup
 	calls := 0
 	for _, req := range requests {
@@ -1112,8 +1120,15 @@ func (s *Server) serveLegacy(w http.ResponseWriter, r *http.Request, c caller, b
 		running.Add(1)
 		go func(req *jsutil.Object) {
 			defer running.Done()
-			resp, _ := s.dispatch(ctx, req, c, false)
-			answers <- answer{idKey(req.Value("id")), resp}
+			holder := &slotHolder{}
+			resp, _ := s.dispatch(context.WithValue(ctx, slotHolderKey{}, holder), req, c, false)
+			if holder.release != nil {
+				defer holder.release()
+			}
+			select {
+			case answers <- answer{idKey(req.Value("id")), resp}:
+			case <-abandoned:
+			}
 		}(req)
 	}
 	go func() {

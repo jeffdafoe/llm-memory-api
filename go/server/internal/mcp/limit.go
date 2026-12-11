@@ -23,6 +23,19 @@ const (
 	maxAgentQueuedToolCalls = 2 * maxBatchSize
 )
 
+// slotHolder, put in a tool call's context, takes over the release of the
+// call's slot from callTool. A 2025-era batch worker uses it to keep the slot
+// until the batch's writer has taken its answer: a client that reads slowly
+// then holds up the agent's next calls, instead of letting finished answers
+// pile up in memory (at most maxAgentToolCalls answers wait per agent).
+type slotHolder struct {
+	// release is nil when the call never got a slot (refused before, or the
+	// wait timed out).
+	release func()
+}
+
+type slotHolderKey struct{}
+
 var errToolCallQueueFull = errors.New("too many tool calls in progress for this agent; wait for some to finish and try again")
 
 // agentSlots is a counting semaphore per agent. The zero value is ready to

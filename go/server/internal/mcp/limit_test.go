@@ -139,3 +139,79 @@ func TestLegacyBatchToolCallsAreBounded(t *testing.T) {
 		t.Fatalf("%d calls ran at once", peak)
 	}
 }
+
+// blockingWriter is a client that stops reading: every Write waits for gate.
+type blockingWriter struct {
+	*httptest.ResponseRecorder
+	gate chan struct{}
+	mu   sync.Mutex
+}
+
+func (b *blockingWriter) Write(p []byte) (int, error) {
+	<-b.gate
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.ResponseRecorder.Write(p)
+}
+
+// WriteString is the path io.WriteString takes (the recorder has its own).
+func (b *blockingWriter) WriteString(s string) (int, error) { return b.Write([]byte(s)) }
+
+func (b *blockingWriter) Flush() {}
+
+// While the client does not read, a batch holds at most maxAgentToolCalls
+// finished answers waiting (and one in the write): the waiting workers keep
+// their slots, so no further call runs (LLM-1284). Once the client reads
+// again, every call is answered.
+func TestLegacyBatchStallsWithASlowClient(t *testing.T) {
+	s, _, _ := testServer(t)
+	var mu sync.Mutex
+	finished := 0
+	saved := toolHandlers["read_instructions"]
+	toolHandlers["read_instructions"] = func(_ *Server, _ context.Context, _ *jsutil.Object, _ caller) (string, error) {
+		mu.Lock()
+		finished++
+		mu.Unlock()
+		return "done", nil
+	}
+	t.Cleanup(func() { toolHandlers["read_instructions"] = saved })
+	workersDone := make(chan struct{})
+	s.callsDone = func() { close(workersDone) }
+
+	const calls = 20
+	var parts []string
+	for i := 1; i <= calls; i++ {
+		parts = append(parts, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"read_instructions"}}`, i))
+	}
+	r := httptest.NewRequest("POST", "/mcp", strings.NewReader("["+strings.Join(parts, ",")+"]"))
+	for k, v := range legacy {
+		r.Header.Set(k, v)
+	}
+	w := &blockingWriter{ResponseRecorder: httptest.NewRecorder(), gate: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			st := httpapi.StateOf(r)
+			st.MCPAgent, st.MCPPermissions = "agent-a", []string{"mcp_read_note"}
+			s.ServeHTTP(w, r)
+		})
+		httpapi.WithState(httpapi.ParseJSONBody(inner)).ServeHTTP(w, r)
+	}()
+
+	// Let the batch run as far as it can while the first write is blocked.
+	time.Sleep(200 * time.Millisecond)
+	mu.Lock()
+	stalled := finished
+	mu.Unlock()
+	if stalled > maxAgentToolCalls+1 {
+		t.Errorf("%d calls finished while the client was not reading", stalled)
+	}
+
+	close(w.gate)
+	<-done
+	<-workersDone
+	if n := strings.Count(w.Body.String(), `"text":"done"`); n != calls {
+		t.Fatalf("%d of %d calls answered", n, calls)
+	}
+}

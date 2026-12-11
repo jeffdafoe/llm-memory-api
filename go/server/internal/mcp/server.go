@@ -164,7 +164,13 @@ func (s *Server) callTool(ctx context.Context, c caller, name string, args any) 
 		return errorResult("Error: timed out waiting for a free tool-call slot (at most " +
 			strconv.Itoa(maxAgentToolCalls) + " run at once per agent)"), nil
 	}
-	defer release()
+	// A batch worker keeps the slot until its answer has been handed to the
+	// writer (slotHolder in limit.go); any other caller gives it back here.
+	if holder, ok := ctx.Value(slotHolderKey{}).(*slotHolder); ok {
+		holder.release = release
+	} else {
+		defer release()
+	}
 
 	// Signup funnel (LLM-734): a real tool call counts as use, stamped before
 	// the tool runs so one that fails still counts.
