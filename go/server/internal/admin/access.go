@@ -6,11 +6,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/pgbind"
@@ -193,6 +196,56 @@ func (rt *Routes) firstRealm(ctx context.Context, q rowQuerier, actorID int) (st
 	return defaultRealm, nil
 }
 
+// hostedRealms is the hosted_realms config: the realms this instance hosts,
+// trimmed, without empty entries.
+func (rt *Routes) hostedRealms() ([]string, error) {
+	text, err := rt.Config.Get("hosted_realms")
+	if err != nil {
+		return nil, err
+	}
+	hosted := []string{}
+	for _, realm := range strings.Split(text, ",") {
+		if t := jsutil.Trim(realm); t != "" {
+			hosted = append(hosted, t)
+		}
+	}
+	return hosted, nil
+}
+
+// inviteRealmAllowed answers an error unless the caller may make invites into
+// realm (LLM-1288). The realm must be hosted here, and one of the caller's own
+// unless the caller is superadmin. Otherwise access:write would get around the
+// superadmin-only realm change (agentsUpdate): the signup lands in whatever
+// realm its invite names. An account without realms has llm-memory, as in
+// firstRealm.
+func (rt *Routes) inviteRealmAllowed(w http.ResponseWriter, r *http.Request, realm string) (bool, error) {
+	hosted, err := rt.hostedRealms()
+	if err != nil {
+		return false, err
+	}
+	if !slices.Contains(hosted, realm) {
+		return false, httpapi.BadRequest(w, "Unknown realm: "+realm)
+	}
+	ctx := r.Context()
+	super, err := rt.Admin.IsSuperadmin(ctx, User(r).ID)
+	if err != nil || super {
+		return err == nil, err
+	}
+	var own []string
+	err = rt.DB.QueryRow(ctx, "SELECT realms FROM actors WHERE id = $1", User(r).ID).Scan(&own)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return false, err
+	}
+	if len(own) == 0 {
+		own = []string{defaultRealm}
+	}
+	if !slices.Contains(own, realm) {
+		httpapi.WriteError(w, http.StatusForbidden, "FORBIDDEN", "You can only create invites in your own realms")
+		return false, nil
+	}
+	return true, nil
+}
+
 // accessRequestsReject is POST /admin/access-requests/reject.
 func (rt *Routes) accessRequestsReject(w http.ResponseWriter, r *http.Request) error {
 	f, ok := httpapi.BodyFields(r)
@@ -274,6 +327,8 @@ func (rt *Routes) inviteCodesGenerate(w http.ResponseWriter, r *http.Request) er
 			return err
 		}
 		realm = first
+	} else if ok, err := rt.inviteRealmAllowed(w, r, realm.(string)); !ok {
+		return err
 	}
 	// The batch is one transaction, so a refused issuer (lockInviteIssuer)
 	// leaves no invite of it behind.

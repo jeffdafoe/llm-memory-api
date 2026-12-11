@@ -213,6 +213,17 @@ func (d *dbHarness) salt(id int) (salt string) {
 	return salt
 }
 
+// With no signing secret there is no token to give (LLM-1288): one made with
+// an empty secret is one anyone can compute.
+func TestIssueTokenWithoutSecret(t *testing.T) {
+	d := newDBHarness(t)
+	a := d.insertActor("nora")
+	d.store.Set("mcp_oauth_bearer_secret", "")
+	if _, err := d.rt.issueToken(context.Background(), a, "nora", nil); !errors.Is(err, ErrNoSigningSecret) {
+		t.Fatalf("empty secret: %v", err)
+	}
+}
+
 // issueToken by itself: an id that was deleted, even with its name now held
 // by another account, gives errAgentGone.
 func TestIssueTokenForDeletedAccount(t *testing.T) {

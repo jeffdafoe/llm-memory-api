@@ -167,7 +167,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 	hub.LiveSessions = sessions.Live
 	rule := &feedRule{
 		actors: actorCache, visibility: vis, namespaces: namespaces,
-		shares: &permissions.NoteShares{DB: conn}, errorf: log.Errorf,
+		shares: &permissions.NoteShares{DB: conn}, admin: admin, errorf: log.Errorf,
 	}
 	hub.Allow = rule.allow
 	// In the background, so a logout does not wait for the check.
@@ -203,7 +203,12 @@ func LogDir() string {
 
 // Handler builds the full middleware chain, outermost first:
 //
-//	Recover → WithState → ParseJSONBody → RequestLog → Recover → routes
+//	Recover → WithState → Admission → ParseJSONBody → RequestLog → Recover → routes
+//
+// Admission (LLM-1296) charges each body against a process-wide byte budget
+// before any of it is read, and answers 503 when the budget is full; see
+// httpapi/admission.go. A refusal is not in the request log, as a body the
+// parser rejects is not; newAdmission writes a line to the activity log.
 //
 // The order follows server.js: the JSON parser runs before the request log, so
 // a rejected body is answered and never logged, and the log sees the parsed
@@ -308,7 +313,8 @@ func Handler(s *Services) http.Handler {
 	})
 
 	requestLog := &httpapi.RequestLog{DB: s.DB}
-	chain := httpapi.Recover(httpapi.WithState(httpapi.ParseJSONBody(requestLog.Middleware(httpapi.Recover(root)))))
+	admission := newAdmission(s.Log)
+	chain := httpapi.Recover(httpapi.WithState(admission.Middleware(httpapi.ParseJSONBody(requestLog.Middleware(httpapi.Recover(root))))))
 	// server.js has an 'upgrade' listener, so Node hands every upgrade
 	// request to it before Express: none is parsed, logged or routed.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -318,4 +324,30 @@ func Handler(s *Services) http.Handler {
 		}
 		chain.ServeHTTP(w, r)
 	})
+}
+
+// newAdmission is the server's body budget (LLM-1296). /mcp is refused with
+// a JSON-RPC error, every other path with the JSON error body. Refusals are
+// logged at most once a minute, with a count, so a limit set too low shows
+// in the activity log.
+func newAdmission(log *logger.Logger) *httpapi.Admission {
+	admission := httpapi.NewAdmission()
+	admission.Refuse = func(w http.ResponseWriter, r *http.Request) {
+		if httpapi.RawPath(r) == "/mcp" {
+			mcp.WriteBusy(w)
+			return
+		}
+		httpapi.WriteAdmissionRefused(w)
+	}
+	if log != nil {
+		admission.OnRefuse = func(path string, charge, inFlight int64, refused int) {
+			log.Log("server", "Request bodies refused: admission budget full", logger.Fields{
+				{Key: "refused", Value: refused},
+				{Key: "latest_path", Value: path},
+				{Key: "latest_bytes", Value: charge},
+				{Key: "in_flight_bytes", Value: inFlight},
+			})
+		}
+	}
+	return admission
 }

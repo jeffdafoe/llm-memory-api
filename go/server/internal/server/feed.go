@@ -18,6 +18,7 @@ type feedRule struct {
 	visibility *visibility.Visibility
 	namespaces *permissions.Namespaces
 	shares     *permissions.NoteShares
+	admin      *permissions.Admin
 	errorf     func(format string, args ...any)
 }
 
@@ -57,12 +58,23 @@ func (f *feedRule) allow(ctx context.Context, viewer events.Viewer, event string
 func (f *feedRule) check(ctx context.Context, viewer events.Viewer, event string, data feedData) (bool, error) {
 	switch event {
 	case "agent_activity":
+		// The agents list (agents:read) and the dashboard (dashboard:read)
+		// both show who is active (LLM-1288).
+		ok, err := f.hasAny(ctx, viewer, "agents", "dashboard")
+		if !ok || err != nil {
+			return false, err
+		}
 		return f.seesAll(ctx, viewer, data.Agent)
 	case "chat_message":
+		// /admin/chat needs comms:read, which an account can lose (LLM-1288).
+		ok, err := f.admin.HasPermission(ctx, viewer.ActorID, "comms", "read")
+		if !ok || err != nil {
+			return false, err
+		}
 		// As /admin/chat: a discussion message by its sender, a direct one
 		// by its sender or its recipient. One event names every recipient,
 		// so without the sender all of them must be visible.
-		ok, err := f.seesAll(ctx, viewer, data.FromAgent)
+		ok, err = f.seesAll(ctx, viewer, data.FromAgent)
 		if ok || err != nil || data.DiscussionID != nil {
 			return ok, err
 		}
@@ -74,6 +86,17 @@ func (f *feedRule) check(ctx context.Context, viewer events.Viewer, event string
 			return ok, err
 		}
 		return f.shares.HasNoteAccess(ctx, data.Namespace, &data.Slug, viewer.ActorID, permissions.Read)
+	}
+	return false, nil
+}
+
+// hasAny reports whether the viewer holds read on any of the resources.
+func (f *feedRule) hasAny(ctx context.Context, viewer events.Viewer, resources ...string) (bool, error) {
+	for _, resource := range resources {
+		ok, err := f.admin.HasPermission(ctx, viewer.ActorID, resource, "read")
+		if ok || err != nil {
+			return ok, err
+		}
 	}
 	return false, nil
 }

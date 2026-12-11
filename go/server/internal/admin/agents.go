@@ -189,15 +189,9 @@ func (rt *Routes) agentsList(w http.ResponseWriter, r *http.Request) error {
 	if !ok || quota == 0 {
 		quota = defaultStorageQuota
 	}
-	realmsText, err := rt.Config.Get("hosted_realms")
+	hosted, err := rt.hostedRealms()
 	if err != nil {
 		return err
-	}
-	hosted := []string{}
-	for _, realm := range strings.Split(realmsText, ",") {
-		if t := jsutil.Trim(realm); t != "" {
-			hosted = append(hosted, t)
-		}
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, struct {
 		Agents              []pgjson.Row    `json:"agents"`
@@ -384,7 +378,9 @@ func (rt *Routes) agentsResetPassphrase(w http.ResponseWriter, r *http.Request) 
 	}
 	phrase := diceware.Passphrase()
 	salt := auth.GenerateSalt()
-	hash, err := auth.Hash(phrase, salt)
+	// The current form and iteration count, as the agent's own rotation
+	// (agent/routes.go) writes it; auth.Hash is the old, weaker form.
+	hash, err := auth.HashPassword(phrase, salt)
 	if err != nil {
 		return err
 	}
