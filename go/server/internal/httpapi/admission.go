@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"sync"
@@ -20,16 +21,28 @@ import (
 // 2 GB VPS has room for.
 //
 // Admission is a byte budget, taken before any body byte is read and given
-// back when the handler returns. A request is charged its Content-Length,
-// which net/http enforces (the handler cannot read past it), so the charge
-// is the most the request can bring in. A request the budget cannot take is
-// answered 503 at once, without reading its body: it never waits, so it
-// holds nothing while the server is short of memory.
+// back when the handler returns, or later when work the handler leaves
+// running keeps the request's input (HoldAdmission). A request is charged
+// its Content-Length, which net/http enforces (the handler cannot read past
+// it), so the charge is the most the request can bring in. A request the
+// budget cannot take is answered 503 at once and no handler reads its body:
+// it never waits, so it holds nothing while the server is short of memory.
+// (net/http itself may then read and throw away up to 256 KiB of the unread
+// body as it closes the connection; it keeps none of it.)
 //
-// Small bodies are never refused because of large ones: a body over
-// AdmissionSmallBody is admitted only while the bytes in flight stay within
-// AdmissionLargeCeiling, which leaves the rest of AdmissionBudget to small
-// bodies alone. A request with no body is charged nothing and never refused.
+// At least AdmissionBudget - AdmissionLargeCeiling (16 MiB) is kept for
+// small bodies: a body over AdmissionSmallBody is admitted only while the
+// bytes in flight, small and large together, stay within
+// AdmissionLargeCeiling; a small body is admitted up to the whole budget.
+// Large bodies can fill at most the ceiling, so small bodies are refused
+// only once they hold the rest themselves. A request with no body is charged
+// nothing and never refused.
+//
+// With the budget full (eight 3 MB image mails and sixty-four 256 KiB
+// bodies), the parsed requests held 92 MiB of heap in a measurement, 2.4
+// times their body bytes; image pixel decodes add at most two of about 48 MB
+// each (decodeSlots in internal/mail/attachments.go, which also bound how
+// many sends wait to decode). That is well inside the VPS's free memory.
 //
 // The limits are far above real traffic. In the week to 2026-12-11 the
 // largest body was a 2.97 MB mail with image attachments, and no two bodies
@@ -40,9 +53,10 @@ const (
 	// AdmissionBudget is the most body bytes all requests in flight may
 	// declare together.
 	AdmissionBudget = 40 << 20
-	// AdmissionLargeCeiling is the most body bytes in flight once a large
-	// body is admitted: four bodies at MaxBodyBytes, or seven 3 MB mails with
-	// images.
+	// AdmissionLargeCeiling bounds a large body's admission: it is admitted
+	// only if the bytes in flight, small and large together and its own
+	// included, stay within this. Room for four bodies at MaxBodyBytes, or
+	// eight 3 MB mails with images.
 	AdmissionLargeCeiling = 24 << 20
 	// AdmissionSmallBody is the largest body that counts as small: room for
 	// salem's chat context and the routine MCP and admin traffic.
@@ -87,8 +101,9 @@ func NewAdmission() *Admission {
 }
 
 // Middleware charges each request before next reads its body, and gives the
-// charge back when next returns. It must sit before ParseJSONBody and every
-// other body reader.
+// charge back when next returns, unless next handed it to work that goes on
+// (HoldAdmission). It must sit before ParseJSONBody and every other body
+// reader.
 func (a *Admission) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		charge := bodyCharge(r)
@@ -101,26 +116,86 @@ func (a *Admission) Middleware(next http.Handler) http.Handler {
 			a.refuse(w, r, charge, inFlight)
 			return
 		}
+		ticket := &admissionTicket{admission: a, charge: charge}
 		// defer gives the charge back on every way out of next, a panic
 		// included (Recover sits outside this middleware too).
-		defer a.release(charge)
-		next.ServeHTTP(w, r)
+		defer ticket.handlerDone()
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), admissionTicketKey{}, ticket)))
 	})
 }
 
 // bodyCharge is the most body bytes a request can make the server hold. A
-// known Content-Length is the exact bound; it is capped at MaxBodyBytes, the
-// most any reader here reads (a longer JSON body is refused 413 unread). A
-// body of unknown length (chunked) is charged MaxBodyBytes. nginx buffers
-// each body and sends a Content-Length, so in production every body has one.
+// known Content-Length is the exact bound (net/http stops the body there);
+// it is capped at MaxBodyBytes, because every reader refuses a longer
+// declared body without reading it (ParseJSONBody 413, ReadForm over
+// MaxFormBytes, /mcp over 4 MiB). A body of unknown length (chunked) is
+// charged MaxBodyBytes+1, the most ParseJSONBody reads before it refuses;
+// the other readers stop sooner. nginx buffers request bodies (our config
+// leaves proxy_request_buffering on) and sends a Content-Length, so in
+// production a chunked body is rare.
 func bodyCharge(r *http.Request) int64 {
 	if r.Body == nil || r.Body == http.NoBody {
 		return 0
 	}
-	if r.ContentLength < 0 || r.ContentLength > MaxBodyBytes {
+	if r.ContentLength < 0 {
+		return MaxBodyBytes + 1
+	}
+	if r.ContentLength > MaxBodyBytes {
 		return MaxBodyBytes
 	}
 	return r.ContentLength
+}
+
+// admissionTicket is one admitted request's charge. It goes back once: when
+// the handler returns, or, if the handler called HoldAdmission, when the
+// work it left running calls the function HoldAdmission gave it.
+type admissionTicket struct {
+	admission *Admission
+	charge    int64
+
+	mu       sync.Mutex
+	held     bool
+	released bool
+}
+
+type admissionTicketKey struct{}
+
+func (t *admissionTicket) handlerDone() {
+	t.mu.Lock()
+	held := t.held
+	t.mu.Unlock()
+	if !held {
+		t.release()
+	}
+}
+
+func (t *admissionTicket) release() {
+	t.mu.Lock()
+	if t.released {
+		t.mu.Unlock()
+		return
+	}
+	t.released = true
+	t.mu.Unlock()
+	t.admission.release(t.charge)
+}
+
+// HoldAdmission keeps the request's charge past the handler's return, for
+// work that keeps the request's input after the handler returns (a 2025-era
+// MCP batch whose client hung up runs its calls to the end). The handler
+// calls it before it returns; the work calls the returned function when it
+// no longer needs the input. Calling that function more than once is safe.
+// A request with no charge (no body, or no Admission in the chain) gets a
+// function that does nothing.
+func HoldAdmission(r *http.Request) func() {
+	ticket, _ := r.Context().Value(admissionTicketKey{}).(*admissionTicket)
+	if ticket == nil {
+		return func() {}
+	}
+	ticket.mu.Lock()
+	ticket.held = true
+	ticket.mu.Unlock()
+	return ticket.release
 }
 
 // acquire takes charge from the budget if there is room for it. It returns
@@ -153,8 +228,11 @@ func (a *Admission) InFlight() int64 {
 }
 
 func (a *Admission) refuse(w http.ResponseWriter, r *http.Request, charge, inFlight int64) {
-	// Connection: close tells net/http not to read the unread body to reuse
-	// the connection: the body is not read at all.
+	// Connection: close tells net/http not to drain the unread body to reuse
+	// the connection. It sends the answer first; then, when it closes the
+	// body, it reads and discards what is left only if that is 256 KiB or
+	// less, else it closes the connection at once. Either way nothing of the
+	// body is kept.
 	w.Header().Set("Connection", "close")
 	w.Header().Set("Retry-After", strconv.Itoa(admissionRetryAfter))
 	if a.Refuse != nil {

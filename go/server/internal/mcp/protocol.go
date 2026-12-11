@@ -1104,6 +1104,10 @@ func (s *Server) serveLegacy(w http.ResponseWriter, r *http.Request, c caller, b
 	// The context is released only when every tool call has finished, so a
 	// client that goes away does not cut the work short.
 	ctx, cancel := detached(r)
+	// The workers keep the batch's parsed requests after this handler
+	// returns to a client that went away, so the request's body charge
+	// (httpapi.Admission, LLM-1296) stays taken until they finish.
+	releaseInput := httpapi.HoldAdmission(r)
 	type answer struct {
 		key  string
 		resp *jsutil.Object
@@ -1146,6 +1150,7 @@ func (s *Server) serveLegacy(w http.ResponseWriter, r *http.Request, c caller, b
 	go func() {
 		running.Wait()
 		cancel()
+		releaseInput()
 		if s.callsDone != nil {
 			s.callsDone()
 		}

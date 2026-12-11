@@ -105,7 +105,8 @@ func TestAdmissionSmallBodiesPassWhileLargeAreRefused(t *testing.T) {
 		t.Fatalf("small: status %d, handler calls %d; want 200, 1", rec.Code, calls.Load())
 	}
 
-	// Small bodies are refused only past the whole budget.
+	// The reserve is a floor, not a separate pool: small bodies are refused
+	// once small and large together reach the whole budget.
 	a.inFlight = 950
 	rec = httptest.NewRecorder()
 	admissionChain(a, &calls).ServeHTTP(rec, jsonRequest(90, &reads))
@@ -174,7 +175,8 @@ func TestAdmissionReleasesOnPanic(t *testing.T) {
 }
 
 // A request with no body is charged nothing, so it passes a full budget; a
-// body of unknown length is charged MaxBodyBytes; a Content-Length over
+// body of unknown length is charged MaxBodyBytes+1, the most ParseJSONBody
+// reads of it; a Content-Length over
 // MaxBodyBytes is charged MaxBodyBytes, the most any reader takes.
 func TestAdmissionCharges(t *testing.T) {
 	a := smallAdmission()
@@ -188,8 +190,8 @@ func TestAdmissionCharges(t *testing.T) {
 
 	chunked := httptest.NewRequest(http.MethodPost, "/v1/x", strings.NewReader("{}"))
 	chunked.ContentLength = -1
-	if got := bodyCharge(chunked); got != MaxBodyBytes {
-		t.Fatalf("unknown length charged %d, want %d", got, MaxBodyBytes)
+	if got := bodyCharge(chunked); got != MaxBodyBytes+1 {
+		t.Fatalf("unknown length charged %d, want %d", got, MaxBodyBytes+1)
 	}
 	huge := httptest.NewRequest(http.MethodPost, "/v1/x", strings.NewReader("{}"))
 	huge.ContentLength = 50 << 20

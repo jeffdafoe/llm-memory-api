@@ -1,15 +1,19 @@
 package server
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 )
@@ -106,3 +110,64 @@ func (b countingBody) Read(p []byte) (int, error) {
 }
 
 func (b countingBody) Close() error { return nil }
+
+// Over a real HTTP/1.1 connection, a refused request whose body is only
+// partly sent gets its 503 at once, and the server closes the connection.
+// With more than 256 KiB unsent, net/http closes without reading on; with
+// less, it reads and discards the rest first (keeping none of it), so the
+// close comes once the client has sent it.
+func TestAdmissionRefusalOverConnection(t *testing.T) {
+	admission := newAdmission(nil)
+	admission.Budget, admission.LargeCeiling = 0, 0 // every body is refused
+	handled := atomic.Bool{}
+	srv := httptest.NewServer(admission.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handled.Store(true)
+	})))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		name          string
+		contentLength int
+		sendRest      bool
+	}{
+		{"large remainder", httpapi.MaxBodyBytes, false},
+		{"small remainder", 1000, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
+			head := fmt.Sprintf("POST /v1/mail/send HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n{\"x\":", tc.contentLength)
+			if _, err := io.WriteString(conn, head); err != nil {
+				t.Fatal(err)
+			}
+
+			reader := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(reader, nil)
+			if err != nil {
+				t.Fatalf("no answer to the partly sent body: %v", err)
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusServiceUnavailable || !resp.Close {
+				t.Fatalf("status %d, close %v; want 503 and close", resp.StatusCode, resp.Close)
+			}
+
+			if tc.sendRest {
+				rest := strings.Repeat(" ", tc.contentLength-len(`{"x":`))
+				if _, err := io.WriteString(conn, rest); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := reader.ReadByte(); err != io.EOF {
+				t.Fatalf("connection not closed by the server: %v", err)
+			}
+		})
+	}
+	if handled.Load() {
+		t.Fatal("the handler ran for a refused request")
+	}
+}
