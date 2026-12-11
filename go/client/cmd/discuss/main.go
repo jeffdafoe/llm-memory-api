@@ -19,7 +19,9 @@ package main
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -41,6 +43,14 @@ import (
 //
 //go:embed discussion-prompt.tpl
 var embeddedTemplate string
+
+// passphraseEnv carries a --passphrase value from the launcher to the
+// transport child it spawns. An environment variable is used instead of
+// the child's command line because any local user can read another
+// process's command line (ps, /proc/PID/cmdline); its environment is
+// readable only by the same user. The child reads it only in --transport
+// mode, so a shell that happens to export it doesn't override --config.
+const passphraseEnv = "LLM_MEMORY_DISCUSS_PASSPHRASE"
 
 func main() {
 	// Check for --version flag before anything else
@@ -66,6 +76,10 @@ func main() {
 	// Parse flags from os.Args[2:]
 	args := os.Args[2:]
 	opts := parseArgs(args, command)
+	if opts.transportMode && opts.passphrase == "" {
+		opts.passphrase = os.Getenv(passphraseEnv)
+	}
+	os.Unsetenv(passphraseEnv)
 
 	// Load config from .agent.json
 	cfg := discuss.DefaultConfig()
@@ -117,7 +131,7 @@ func main() {
 
 	if opts.transportMode {
 		// Direct transport mode — run the full discussion lifecycle
-		runTransport(cfg, command, opts.discussionID)
+		runTransport(cfg, command, opts.discussionID, opts.readyFile)
 	} else {
 		// Launcher mode — spawn transport as background process, poll for prompt
 		runLauncher(cfg, command, opts)
@@ -127,7 +141,10 @@ func main() {
 // runTransport is the main entry point when running in --transport mode.
 // It handles the full discussion lifecycle: login, create/join, wait,
 // proxy, transport loop, cleanup.
-func runTransport(cfg *discuss.Config, command string, discussionID int) {
+//
+// readyFile is set when a launcher started this transport. Once the prompt
+// is written, its path goes into readyFile so the launcher can find it.
+func runTransport(cfg *discuss.Config, command string, discussionID int, readyFile string) {
 	logger := discuss.NewLogger("") // will be set after workDir is known
 
 	// Health check
@@ -195,14 +212,32 @@ func runTransport(cfg *discuss.Config, command string, discussionID int) {
 
 	// Set workDir now that we have the discussion ID
 	cfg.SetWorkDir(discussionID)
-	paths := discuss.InitPaths(cfg.WorkDir)
-	logger.SetLogFile(paths.LogFile)
 
-	if err := os.MkdirAll(cfg.WorkDir, 0755); err != nil {
-		fmt.Fprintf(os.Stderr, "Create work dir: %s\n", err)
+	// Check the base dir and discuss-N before writing anything into them:
+	// both must be ours (see EnsurePrivateDir), or another user could swap
+	// poll.sh, which the subagent runs. On Unix, EnsurePrivateDir returns
+	// the real (symlink-free) path it checked and only that path is used
+	// from here on, and discuss-N must be a plain directory, not a link.
+	// (Windows: the path is only made absolute; see workdir_other.go.)
+	base, err := discuss.EnsurePrivateDir(filepath.Dir(cfg.WorkDir))
+	if err == nil {
+		cfg.WorkDir, err = discuss.EnsurePrivateSubdir(base, filepath.Base(cfg.WorkDir))
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Work dir: %s\n", err)
 		client.Logout()
 		os.Exit(1)
 	}
+	paths := discuss.InitPaths(cfg.WorkDir)
+	logger.SetLogFile(paths.LogFile)
+
+	dataTag, err := discuss.NewDataTag()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s\n", err)
+		client.Logout()
+		os.Exit(1)
+	}
+	cfg.DataTag = dataTag
 	if err := paths.EnsureDirectories(); err != nil {
 		fmt.Fprintf(os.Stderr, "%s\n", err)
 		client.Logout()
@@ -216,7 +251,12 @@ func runTransport(cfg *discuss.Config, command string, discussionID int) {
 		client.Logout()
 		os.Exit(1)
 	}
-	paths.WritePollScript(cfg.WorkDir)
+	if err := paths.WritePollScript(cfg.WorkDir); err != nil {
+		fmt.Fprintf(os.Stderr, "Write poll script: %s\n", err)
+		paths.ReleaseLock()
+		client.Logout()
+		os.Exit(1)
+	}
 
 	// Wait for all participants
 	if err := discuss.WaitForReady(client, discussionID, cfg, logger); err != nil {
@@ -238,6 +278,7 @@ func runTransport(cfg *discuss.Config, command string, discussionID int) {
 		append([]string{cfg.Agent}, others...),
 		cfg.MaxRounds, logger, paths,
 	)
+	convergence.DataTag = cfg.DataTag
 	proxy, err := discuss.NewProxyServer(client, discussionID, cfg.Agent,
 		convergence, paths, logger, startTime)
 	if err != nil {
@@ -248,8 +289,21 @@ func runTransport(cfg *discuss.Config, command string, discussionID int) {
 	}
 	proxy.Start()
 
-	// Generate prompt
-	discuss.GeneratePrompt(cfg, paths, discussionID, proxy.Port(), logger, embeddedTemplate)
+	// Generate prompt. Stop if the write fails: prompt.txt may still hold
+	// an earlier run's prompt, and the launcher must never be told to print
+	// that one.
+	if _, err := discuss.GeneratePrompt(cfg, paths, discussionID, proxy.URL(), logger, embeddedTemplate); err != nil {
+		logger.Log("Generate prompt: %s", err)
+		paths.ReleaseLock()
+		client.Logout()
+		proxy.Close()
+		os.Exit(1)
+	}
+	if readyFile != "" {
+		if err := writeReadyFile(readyFile, paths.PromptFile); err != nil {
+			logger.Log("Could not write ready file %s: %s", readyFile, err)
+		}
+	}
 
 	// Log summary
 	logger.Log("Discussion #%d ready", discussionID)
@@ -296,10 +350,12 @@ func runTransport(cfg *discuss.Config, command string, discussionID int) {
 func runLauncher(cfg *discuss.Config, command string, opts *options) {
 	workDir := cfg.WorkDirBase
 	if workDir == "" {
-		workDir = filepath.Join(os.TempDir(), "llm")
+		workDir = discuss.DefaultWorkDirBase()
 	}
-	if err := os.MkdirAll(workDir, 0755); err != nil {
-		fmt.Fprintf(os.Stderr, "Create work dir: %s\n", err)
+	// Use the checked path from here on (see runTransport)
+	workDir, err := discuss.EnsurePrivateDir(workDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Work dir: %s\n", err)
 		os.Exit(1)
 	}
 
@@ -320,7 +376,7 @@ func runLauncher(cfg *discuss.Config, command string, opts *options) {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "WARNING: Could not copy context file: %s\n", err)
 		} else {
-			os.WriteFile(uniquePath, data, 0644)
+			os.WriteFile(uniquePath, data, 0600)
 			// Replace context-file in child args
 			for i, a := range childArgs {
 				if a == "--context-file" && i+1 < len(childArgs) {
@@ -335,23 +391,39 @@ func runLauncher(cfg *discuss.Config, command string, opts *options) {
 	logFile := filepath.Join(workDir, "discuss-transport.log")
 	os.Remove(logFile) // clear old log
 
+	// The transport tells us where it wrote the prompt through a file in a
+	// directory made for this launch only. MkdirTemp picks a name no other
+	// launcher has, so two launchers in the same work dir never read each
+	// other's file. We remove the directory when we stop waiting, so a
+	// transport that finishes after that fails to write instead of leaving
+	// a file behind.
+	readyDir, err := os.MkdirTemp(workDir, "discuss-ready-")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Create ready dir: %s\n", err)
+		os.Exit(1)
+	}
+	readyFile := filepath.Join(readyDir, "prompt-path")
+
 	// Spawn self as background transport process
 	exe, _ := os.Executable()
-	transportArgs := append(childArgs, "--transport")
+	transportArgs := append(childArgs, "--transport", "--ready-file", readyFile)
 
-	logFd, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY, 0644)
+	logFd, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
+		os.RemoveAll(readyDir)
 		fmt.Fprintf(os.Stderr, "Open log file: %s\n", err)
 		os.Exit(1)
 	}
 
 	cmd := exec.Command(exe, transportArgs...)
+	cmd.Env = childEnv(os.Environ(), opts.passphrase)
 	cmd.Stdout = logFd
 	cmd.Stderr = logFd
 	// On Windows, we can't use SysProcAttr for detaching the same way,
 	// but the process will outlive us since we exit after reading the prompt.
 	if err := cmd.Start(); err != nil {
 		logFd.Close()
+		os.RemoveAll(readyDir)
 		fmt.Fprintf(os.Stderr, "Start transport: %s\n", err)
 		os.Exit(1)
 	}
@@ -362,37 +434,111 @@ func runLauncher(cfg *discuss.Config, command string, opts *options) {
 	// Release the child so it's not killed when we exit
 	cmd.Process.Release()
 
-	// Poll for "Prompt written to <path>" in the transport log
-	timeoutSec := 600
-	promptRe := regexp.MustCompile(`Prompt written to (.+)`)
+	// Wait for the transport to name its prompt file, then print it.
+	// os.Exit skips deferred calls, so remove the ready dir by hand.
+	timeout := 600 * time.Second
+	prompt, err := waitForPrompt(workDir, readyFile, opts.discussionID, timeout, 2*time.Second)
+	os.RemoveAll(readyDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: %s\n", err)
+		data, _ := os.ReadFile(logFile)
+		if len(data) > 0 {
+			fmt.Fprintf(os.Stderr, "--- Transport log ---\n%s\n", string(data))
+		}
+		os.Exit(1)
+	}
+	fmt.Print(prompt)
+	os.Exit(0)
+}
 
-	for elapsed := 0; elapsed < timeoutSec; elapsed += 2 {
-		time.Sleep(2 * time.Second)
+// waitForPrompt polls readyFile until the transport writes the prompt path
+// into it, checks that path, and returns the prompt file's contents.
+//
+// The launcher used to find the prompt by searching the transport log for
+// "Prompt written to <path>". That log also holds text from the server
+// (the discussion topic, participant names, error bodies), so a hostile
+// topic could name any local file and the launcher printed it into the
+// agent's context (LLM-1282). The ready file is written only by the
+// transport, and holds only the path, so no server text reaches it.
+// checkPromptPath is a second guard in case that ever changes.
+func waitForPrompt(workDir, readyFile string, discussionID int, timeout, interval time.Duration) (string, error) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		time.Sleep(interval)
 
-		data, err := os.ReadFile(logFile)
-		if err != nil {
+		data, err := os.ReadFile(readyFile)
+		if errors.Is(err, fs.ErrNotExist) {
+			// Not written yet.
 			continue
 		}
-
-		match := promptRe.FindSubmatch(data)
-		if match != nil {
-			promptPath := strings.TrimSpace(string(match[1]))
-			prompt, err := os.ReadFile(promptPath)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Failed to read prompt at %s: %s\n", promptPath, err)
-				os.Exit(1)
-			}
-			fmt.Print(string(prompt))
-			os.Exit(0)
+		if err != nil {
+			return "", fmt.Errorf("read ready file: %w", err)
 		}
-	}
 
-	fmt.Fprintf(os.Stderr, "ERROR: prompt.txt not found after %ds\n", timeoutSec)
-	data, _ := os.ReadFile(logFile)
-	if len(data) > 0 {
-		fmt.Fprintf(os.Stderr, "--- Transport log ---\n%s\n", string(data))
+		discussDir, err := checkPromptPath(workDir, string(data), discussionID)
+		if err != nil {
+			return "", err
+		}
+
+		// Read through an os.Root opened on the work dir, with a path we
+		// build ourselves from the checked directory name. os.Root refuses
+		// any path, symlink included, that leads outside workDir, so even
+		// a link placed under the work dir cannot redirect the read.
+		root, err := os.OpenRoot(workDir)
+		if err != nil {
+			return "", fmt.Errorf("open work dir: %w", err)
+		}
+		prompt, err := root.ReadFile(filepath.Join(discussDir, "prompt.txt"))
+		root.Close()
+		if err != nil {
+			return "", fmt.Errorf("read prompt in %s: %w", discussDir, err)
+		}
+		return string(prompt), nil
 	}
-	os.Exit(1)
+	return "", fmt.Errorf("prompt.txt not found after %s", timeout)
+}
+
+// discussDirRe matches the per-discussion directory name that
+// Config.SetWorkDir builds: "discuss-<id>".
+var discussDirRe = regexp.MustCompile(`^discuss-[0-9]+$`)
+
+// checkPromptPath accepts only <workDir>/discuss-<id>/prompt.txt, the
+// path the transport builds with Config.SetWorkDir and InitPaths, and
+// returns the "discuss-<id>" directory name. When the discussion ID is
+// known (join with an explicit ID), the ID must match too.
+//
+// The path must already be in clean form (filepath.Clean leaves it as is),
+// so "..", doubled separators and the like are refused, not repaired. The
+// compare is on strings: it works because the launcher and the transport
+// build workDir from the same config value.
+func checkPromptPath(workDir, promptPath string, discussionID int) (string, error) {
+	discussDir := filepath.Dir(promptPath)
+	name := filepath.Base(discussDir)
+	ok := promptPath != "" &&
+		filepath.Clean(promptPath) == promptPath &&
+		filepath.Base(promptPath) == "prompt.txt" &&
+		filepath.Dir(discussDir) == filepath.Clean(workDir) &&
+		discussDirRe.MatchString(name)
+	if ok && discussionID > 0 {
+		ok = name == fmt.Sprintf("discuss-%d", discussionID)
+	}
+	if !ok {
+		return "", fmt.Errorf("refusing prompt path %q: not %s", promptPath,
+			filepath.Join(workDir, "discuss-<id>", "prompt.txt"))
+	}
+	return name, nil
+}
+
+// writeReadyFile writes the prompt path into readyFile for the launcher.
+// It writes a temporary file and renames it, so the launcher sees either
+// no file or the whole path (rename replaces the name in one step on the
+// file systems we run on; Go does not promise this on every platform).
+func writeReadyFile(readyFile, promptPath string) error {
+	tmp := readyFile + ".tmp"
+	if err := os.WriteFile(tmp, []byte(promptPath), 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, readyFile)
 }
 
 // --- Argument parsing ---
@@ -412,8 +558,9 @@ type options struct {
 	agent          string
 	passphrase     string
 	apiURL         string
-	discussionID  int
-	transportMode bool
+	discussionID   int
+	transportMode  bool
+	readyFile      string // set by the launcher for the transport child
 }
 
 func parseArgs(args []string, command string) *options {
@@ -493,6 +640,11 @@ func parseArgs(args []string, command string) *options {
 			}
 		case "--transport":
 			opts.transportMode = true
+		case "--ready-file":
+			if i+1 < len(args) {
+				opts.readyFile = args[i+1]
+				i++
+			}
 		default:
 			// Bare numeric argument for join command = discussion ID
 			if command == "join" && opts.discussionID == 0 {
@@ -507,7 +659,8 @@ func parseArgs(args []string, command string) *options {
 }
 
 // buildChildArgs reconstructs the CLI arguments for the child transport
-// process, preserving all flags from the original invocation.
+// process, preserving all flags from the original invocation except
+// --passphrase, which goes through childEnv instead.
 func buildChildArgs(command string, opts *options) []string {
 	args := []string{command}
 	if opts.configPath != "" {
@@ -546,9 +699,6 @@ func buildChildArgs(command string, opts *options) []string {
 	if opts.agent != "" {
 		args = append(args, "--agent", opts.agent)
 	}
-	if opts.passphrase != "" {
-		args = append(args, "--passphrase", opts.passphrase)
-	}
 	if opts.apiURL != "" {
 		args = append(args, "--api-url", opts.apiURL)
 	}
@@ -556,6 +706,22 @@ func buildChildArgs(command string, opts *options) []string {
 		args = append(args, strconv.Itoa(opts.discussionID))
 	}
 	return args
+}
+
+// childEnv returns the environment for the transport child: the parent's
+// environment without any inherited passphraseEnv, plus passphraseEnv set
+// to the --passphrase value when one was given.
+func childEnv(parent []string, passphrase string) []string {
+	env := make([]string, 0, len(parent)+1)
+	for _, kv := range parent {
+		if !strings.HasPrefix(kv, passphraseEnv+"=") {
+			env = append(env, kv)
+		}
+	}
+	if passphrase != "" {
+		env = append(env, passphraseEnv+"="+passphrase)
+	}
+	return env
 }
 
 func printUsage() {
@@ -578,7 +744,8 @@ Options:
   --timeout <minutes>   Max duration in minutes (default: 120)
   --join-timeout <sec>  Seconds to wait for invitation (default: 300)
   --agent <name>        Override agent name from config
-  --passphrase <text>   Override passphrase from config
+  --passphrase <text>   Override passphrase from config (visible to other
+                        local users in the process list; prefer --config)
   --api-url <url>       Override API URL from config
 `)
 }

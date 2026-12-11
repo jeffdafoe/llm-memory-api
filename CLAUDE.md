@@ -39,7 +39,7 @@ When a session starts from a continuation summary, treat operational details in 
 - **Scripts**: `node/api/scripts/` — the cron scripts the deploy copies (`db-cleanup.sh`, `pg-backup.sh`)
 - **Migrations**: `migrations/` — raw SQL, sequential MEM-XXX numbering
 - **Infrastructure**: `infrastructure/` — Ansible playbooks, roles, and templates for deployment
-- **Discussion transport**: `go/client/cmd/discuss/` — Go binary for multi-agent discussions (replaces legacy `node/client/discuss.js`)
+- **Discussion transport**: `go/client/cmd/discuss/` — Go binary for multi-agent discussions. The default work dir is the per-user cache dir (`<UserCacheDir>/llm-memory`); `.agent.json` `work_dir` or `--work-dir` overrides it
 
 ## Deployment
 

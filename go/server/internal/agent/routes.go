@@ -51,6 +51,9 @@ type Routes struct {
 	Notes       *notes.Service
 	Namespaces  *permissions.Namespaces
 	Visibility  *visibility.Visibility
+	// Admin answers whether a caller is a superadmin, who alone may set a
+	// dream-* expertise tag (LLM-1286). Nil refuses those tags.
+	Admin *permissions.Admin
 	// Agents is the virtual-agent service behind /agent/tick and
 	// /agent/rate-limit.
 	Agents VirtualAgents
@@ -617,7 +620,13 @@ func (rt *Routes) expertise(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if _, err := rt.DB.Exec(r.Context(), "UPDATE actors SET expertise = $1 WHERE id = $2", string(text), httpapi.StateOf(r).ActorID); err != nil {
+	self := httpapi.StateOf(r).ActorID
+	if permissions.HasReservedExpertise(cleaned) {
+		// A dream-* tag needs a superadmin (LLM-1286).
+		if _, err := permissions.SaveReservedExpertise(r.Context(), rt.DB, rt.Admin, self, self, cleaned, string(text)); err != nil {
+			return err
+		}
+	} else if _, err := rt.DB.Exec(r.Context(), "UPDATE actors SET expertise = $1 WHERE id = $2", string(text), self); err != nil {
 		return err
 	}
 	rt.logAgent("expertise_update", logger.Fields{{Key: "agent", Value: agent}, {Key: "expertise", Value: cleaned}})

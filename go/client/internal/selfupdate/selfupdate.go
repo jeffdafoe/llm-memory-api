@@ -6,11 +6,20 @@
 // the new binary to the original path, and cleans up the .old file on
 // the next run.
 //
-// Before anything is extracted or replaced, the downloaded archive's
-// SHA-256 must match its entry in the release's checksums.txt (written by
-// GoReleaser, see .goreleaser.yml). A release with no checksums.txt, no
-// entry for the archive, or a different digest is not applied: the error
-// is printed and the current binary keeps running.
+// Before anything is downloaded or replaced, the release's checksums.txt
+// (written by GoReleaser, see .goreleaser.yml) must carry a valid Ed25519
+// signature, checksums.txt.sig, made with the release signing key. That key
+// is kept off GitHub (scripts/sign-release.sh signs each release on Jeff's
+// machine); its public half is built into the binary (release-ed25519.pub).
+// So a stolen GitHub token or a compromised workflow can publish a release,
+// but not one that the tools install. Then the downloaded archive's SHA-256
+// must match its entry in the signed checksums.txt. A release with no
+// signature, a signature that does not verify, no checksums.txt, no entry
+// for the archive, or a different digest is not applied: the error is
+// printed and the current binary keeps running.
+//
+// Only a newer version is installed. When "latest" points to an older
+// release than the running one, nothing is downloaded.
 package selfupdate
 
 import (
@@ -18,9 +27,14 @@ import (
     "archive/zip"
     "bytes"
     "compress/gzip"
+    "crypto/ed25519"
     "crypto/sha256"
+    "crypto/x509"
+    _ "embed" // enables the //go:embed directive below
     "encoding/hex"
     "encoding/json"
+    "encoding/pem"
+    "errors"
     "fmt"
     "io"
     "net/http"
@@ -29,6 +43,8 @@ import (
     "runtime"
     "strings"
     "time"
+
+    "golang.org/x/mod/semver"
 )
 
 // Version is set at build time via ldflags:
@@ -49,16 +65,34 @@ const (
     // maxChecksumsSize caps how much of checksums.txt is read. The real
     // file is about 2 KB (one line per archive).
     maxChecksumsSize = 1 << 20
+
+    // signatureAssetName is the Ed25519 signature over the exact bytes of
+    // checksums.txt: 64 raw bytes, uploaded by scripts/sign-release.sh.
+    signatureAssetName = checksumsAssetName + ".sig"
+
+    // maxSignatureSize caps how much of checksums.txt.sig is read. A valid
+    // signature is exactly ed25519.SignatureSize (64) bytes; the cap is
+    // larger so a wrong-size file is reported with its size.
+    maxSignatureSize = 1024
 )
+
+// embeddedReleasePublicKey is the public half of the release signing key,
+// a PEM "PUBLIC KEY" block (the file release-ed25519.pub next to this one).
+// //go:embed copies the file into the binary at build time.
+//
+//go:embed release-ed25519.pub
+var embeddedReleasePublicKey []byte
 
 // These package-level variables are seams for the tests in
 // selfupdate_test.go: the tests point apiBaseURL at a local fake server,
 // swap replaceExecutable for a stub so the test binary is never
-// overwritten, and capture output. Production code never changes them.
+// overwritten, capture output, and verify signatures with a throwaway key
+// instead of the release key. Production code never changes them.
 var (
-    apiBaseURL        = "https://api.github.com"
-    replaceExecutable = replaceBinary
-    output            = io.Writer(os.Stderr)
+    apiBaseURL          = "https://api.github.com"
+    replaceExecutable   = replaceBinary
+    output              = io.Writer(os.Stderr)
+    releasePublicKeyPEM = embeddedReleasePublicKey
 )
 
 // releaseResponse is the subset of the GitHub Releases API response we need.
@@ -88,14 +122,39 @@ func Check(binaryName string) {
     // once the old process has exited).
     cleanOld()
 
+    // A build stamped with something other than a semantic version (a
+    // custom -X value) cannot tell whether a release is newer, so it never
+    // updates, and it asks GitHub nothing.
+    if !semver.IsValid("v" + Version) {
+        fmt.Fprintf(output, "  Update check skipped: running version v%s is not a semantic version\n", Version)
+        return
+    }
+
     latest, err := fetchLatestRelease(binaryName)
     if err != nil {
         fmt.Fprintf(output, "  Update check failed: %s\n", err)
         return
     }
 
+    // Client releases are v* tags, and only those are covered by the
+    // repository's tag rulesets, so a tag without the "v" (1.2.3) is not
+    // one of ours.
+    if !strings.HasPrefix(latest.TagName, "v") {
+        fmt.Fprintf(output, "  Update check failed: latest release tag %q does not start with \"v\"; keeping v%s\n", latest.TagName, Version)
+        return
+    }
     latestVersion := strings.TrimPrefix(latest.TagName, "v")
-    if latestVersion == Version {
+    order, err := compareVersions(latestVersion, Version)
+    if err != nil {
+        fmt.Fprintf(output, "  Update check failed: %s; keeping v%s\n", err, Version)
+        return
+    }
+    // Equal is the usual case and prints nothing. An older "latest" is
+    // never installed: a downgrade could bring back a fixed bug.
+    if order < 0 {
+        fmt.Fprintf(output, "  Update: latest release v%s is older than v%s; keeping v%s\n", latestVersion, Version, Version)
+    }
+    if order <= 0 {
         return
     }
 
@@ -115,14 +174,41 @@ func Check(binaryName string) {
         return
     }
 
+    // Without the signature, checksums.txt proves only that whoever
+    // uploaded the archive also uploaded a matching list, so the update is
+    // not applied.
+    signatureURL := findAssetURL(latest.Assets, signatureAssetName)
+    if signatureURL == "" {
+        fmt.Fprintf(output, "  Update failed: release v%s has no %s (it is not signed); keeping v%s\n", latestVersion, signatureAssetName, Version)
+        return
+    }
+
     fmt.Fprintf(output, "  Updating %s from v%s to v%s...\n", binaryName, Version, latestVersion)
 
-    if err := downloadAndReplace(binaryName, downloadURL, assetName, checksumsURL); err != nil {
+    if err := downloadAndReplace(binaryName, downloadURL, assetName, checksumsURL, signatureURL); err != nil {
         fmt.Fprintf(output, "  Update failed: %s; keeping v%s\n", err, Version)
         return
     }
 
     fmt.Fprintf(output, "  Updated to v%s\n", latestVersion)
+}
+
+// compareVersions orders candidate against current by semantic version
+// precedence: -1 when candidate is older, 0 when equal, +1 when newer.
+// 1.10.0 is after 1.9.0, 1.7.0-rc1 is before 1.7.0, and build metadata
+// (1.2.3+build.1) does not count. Both are tag names without the leading
+// "v". A version that is not a valid semantic version is an error, so the
+// update is not applied.
+func compareVersions(candidate, current string) (int, error) {
+    // The semver package wants the "v" prefix.
+    c, cur := "v"+candidate, "v"+current
+    if !semver.IsValid(c) {
+        return 0, fmt.Errorf("latest release tag v%s is not a semantic version", candidate)
+    }
+    if !semver.IsValid(cur) {
+        return 0, fmt.Errorf("running version v%s is not a semantic version", current)
+    }
+    return semver.Compare(c, cur), nil
 }
 
 // findAssetURL returns the download URL of the release asset with the
@@ -175,16 +261,18 @@ func buildAssetName(binaryName, version string) string {
     return fmt.Sprintf("%s_%s_%s_%s.%s", binaryName, version, runtime.GOOS, runtime.GOARCH, ext)
 }
 
-// downloadAndReplace downloads the release archive, checks its SHA-256
-// against the release's checksums.txt, extracts the binary, and replaces
-// the currently running executable. Nothing is extracted or replaced
-// unless the digest matches.
-func downloadAndReplace(binaryName, url, assetName, checksumsURL string) error {
+// downloadAndReplace checks the release's signature over checksums.txt,
+// downloads the release archive, checks its SHA-256 against the signed
+// checksums.txt, extracts the binary, and replaces the currently running
+// executable. Nothing is extracted or replaced unless the signature
+// verifies and the digest matches.
+func downloadAndReplace(binaryName, url, assetName, checksumsURL, signatureURL string) error {
     client := &http.Client{Timeout: 60 * time.Second}
 
-    // Fetch the expected digest first: it is a small file, and a release
-    // without an entry for this archive fails before the big download.
-    want, err := fetchExpectedDigest(client, checksumsURL, assetName)
+    // Fetch the expected digest first: these are small files, and a
+    // release that is not signed, or has no entry for this archive, fails
+    // before the big download.
+    want, err := fetchExpectedDigest(client, checksumsURL, signatureURL, assetName)
     if err != nil {
         return err
     }
@@ -243,30 +331,86 @@ func downloadAndReplace(binaryName, url, assetName, checksumsURL string) error {
     return replaceExecutable(binaryName, binaryData)
 }
 
-// fetchExpectedDigest downloads checksums.txt and returns the SHA-256
-// listed for assetName.
-func fetchExpectedDigest(client *http.Client, checksumsURL, assetName string) ([]byte, error) {
-    resp, err := client.Get(checksumsURL)
+// fetchExpectedDigest downloads checksums.txt and its signature, checks
+// the signature, and returns the SHA-256 listed for assetName.
+func fetchExpectedDigest(client *http.Client, checksumsURL, signatureURL, assetName string) ([]byte, error) {
+    body, err := fetchSmallAsset(client, checksumsURL, checksumsAssetName, maxChecksumsSize)
     if err != nil {
-        return nil, fmt.Errorf("download %s: %w", checksumsAssetName, err)
+        return nil, err
+    }
+    signature, err := fetchSmallAsset(client, signatureURL, signatureAssetName, maxSignatureSize)
+    if err != nil {
+        return nil, err
+    }
+    // The signature covers the exact bytes that are parsed next, so no
+    // entry in checksums.txt is trusted before it verifies.
+    if err := verifyChecksumsSignature(body, signature); err != nil {
+        return nil, err
+    }
+    return parseChecksums(body, assetName)
+}
+
+// fetchSmallAsset downloads a release file of at most limit bytes. name is
+// the file's name, for error messages.
+func fetchSmallAsset(client *http.Client, url, name string, limit int) ([]byte, error) {
+    resp, err := client.Get(url)
+    if err != nil {
+        return nil, fmt.Errorf("download %s: %w", name, err)
     }
     defer resp.Body.Close()
 
     if resp.StatusCode != 200 {
-        return nil, fmt.Errorf("download %s returned %d", checksumsAssetName, resp.StatusCode)
+        return nil, fmt.Errorf("download %s returned %d", name, resp.StatusCode)
     }
 
     // Read one byte past the cap: io.LimitReader just stops at the limit,
     // so without the extra byte an oversized file would look complete and
     // a conflicting entry after the cut would go unseen.
-    body, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumsSize+1))
+    body, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
     if err != nil {
-        return nil, fmt.Errorf("download %s: %w", checksumsAssetName, err)
+        return nil, fmt.Errorf("download %s: %w", name, err)
     }
-    if len(body) > maxChecksumsSize {
-        return nil, fmt.Errorf("%s is larger than %d bytes", checksumsAssetName, maxChecksumsSize)
+    if len(body) > limit {
+        return nil, fmt.Errorf("%s is larger than %d bytes", name, limit)
     }
-    return parseChecksums(body, assetName)
+    return body, nil
+}
+
+// verifyChecksumsSignature checks that signature is a valid Ed25519
+// signature, by the release signing key, over the exact bytes of
+// checksums.txt.
+func verifyChecksumsSignature(checksums, signature []byte) error {
+    key, err := parseReleasePublicKey(releasePublicKeyPEM)
+    if err != nil {
+        return err
+    }
+    if len(signature) != ed25519.SignatureSize {
+        return fmt.Errorf("%s is %d bytes; an Ed25519 signature is %d", signatureAssetName, len(signature), ed25519.SignatureSize)
+    }
+    if !ed25519.Verify(key, checksums, signature) {
+        return fmt.Errorf("%s does not verify %s with the release signing key", signatureAssetName, checksumsAssetName)
+    }
+    return nil
+}
+
+// parseReleasePublicKey decodes a PEM "PUBLIC KEY" block (the format
+// `openssl pkey -pubout` writes) that holds an Ed25519 key.
+func parseReleasePublicKey(pemBytes []byte) (ed25519.PublicKey, error) {
+    block, _ := pem.Decode(pemBytes)
+    if block == nil || block.Type != "PUBLIC KEY" {
+        return nil, errors.New("release signing key is not a PEM public key")
+    }
+    key, err := x509.ParsePKIXPublicKey(block.Bytes)
+    if err != nil {
+        return nil, fmt.Errorf("release signing key: %w", err)
+    }
+    // ParsePKIXPublicKey returns `any`; the type assertion with ", ok"
+    // checks the key's type without panicking when it is another kind.
+    edKey, ok := key.(ed25519.PublicKey)
+    if !ok {
+        return nil, fmt.Errorf("release signing key is a %T, not an Ed25519 key", key)
+    }
+    return edKey, nil
 }
 
 // parseChecksums finds assetName in a checksums.txt body. Each line is

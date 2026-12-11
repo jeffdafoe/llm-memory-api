@@ -3256,6 +3256,12 @@
      ]
     },
     {
+     "kind": "cost-sums",
+     "params": [
+      "7"
+     ]
+    },
+    {
      "kind": "status",
      "params": [
       "available",
@@ -3485,10 +3491,22 @@
      ]
     },
     {
+     "kind": "cost-sums",
+     "params": [
+      "7"
+     ]
+    },
+    {
      "kind": "status",
      "params": [
       "degraded",
       "va"
+     ]
+    },
+    {
+     "kind": "cost-sums",
+     "params": [
+      "7"
      ]
     },
     {
@@ -9623,6 +9641,12 @@
      ]
     },
     {
+     "kind": "cost-sums",
+     "params": [
+      "7"
+     ]
+    },
+    {
      "kind": "active-on",
      "params": [
       "7"
@@ -9956,6 +9980,12 @@
       "Re: Build question",
       "[Retrying] Initial attempt failed: bad request\n\nRetrying 3 more time(s) over the next ~2 minutes. You'll receive the final response or a failure notice.",
       "a1b2c3d4-0000-4000-8000-000000000001"
+     ]
+    },
+    {
+     "kind": "cost-sums",
+     "params": [
+      "7"
      ]
     },
     {
@@ -10296,6 +10326,12 @@
      ]
     },
     {
+     "kind": "cost-sums",
+     "params": [
+      "7"
+     ]
+    },
+    {
      "kind": "active-on",
      "params": [
       "7"
@@ -10630,6 +10666,12 @@
      ]
     },
     {
+     "kind": "cost-sums",
+     "params": [
+      "7"
+     ]
+    },
+    {
      "kind": "active-on",
      "params": [
       "7"
@@ -10647,6 +10689,12 @@
      "params": [
       "degraded",
       "va"
+     ]
+    },
+    {
+     "kind": "cost-sums",
+     "params": [
+      "7"
      ]
     },
     {
@@ -11014,6 +11062,12 @@
       "Re: Build question",
       "[Retrying] Initial attempt failed: down\n\nRetrying 1 more time(s) over the next ~10 seconds. You'll receive the final response or a failure notice.",
       "a1b2c3d4-0000-4000-8000-000000000001"
+     ]
+    },
+    {
+     "kind": "cost-sums",
+     "params": [
+      "7"
      ]
     },
     {

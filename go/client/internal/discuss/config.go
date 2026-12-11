@@ -31,6 +31,11 @@ type Config struct {
 	Mode                 string   // "realtime" or "async"
 	Initiator            bool     // true if this agent created the discussion
 
+	// DataTag is a random per-run tag that fences text written by other
+	// agents (topic, context, messages, vote questions) in the subagent's
+	// prompt and inbox. See untrusted.go.
+	DataTag string
+
 	// Limits
 	MaxMessages    int
 	TimeoutMinutes int
@@ -112,11 +117,11 @@ func (c *Config) Validate() error {
 }
 
 // SetWorkDir sets the full working directory path based on the discussion ID.
-// Falls back to os.TempDir()/llm if no base was configured.
+// Falls back to DefaultWorkDirBase() if no base was configured.
 func (c *Config) SetWorkDir(discussionID int) {
 	base := c.WorkDirBase
 	if base == "" {
-		base = filepath.Join(os.TempDir(), "llm")
+		base = DefaultWorkDirBase()
 	}
 	c.WorkDir = filepath.Join(base, fmt.Sprintf("discuss-%d", discussionID))
 }

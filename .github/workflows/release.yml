@@ -1,11 +1,18 @@
 name: Release
 
-# A v* tag publishes the client tools' release: memory-sync, discuss and
+# A v* tag builds the client tools' release: memory-sync, discuss and
 # mail-send for every platform, with one checksums.txt (.goreleaser.yml).
-# Every file in checksums.txt gets a signed build provenance attestation, and
-# the release becomes public only after that. This is the repository's
-# "latest" release, which the clients' self-update and the VPS tools page read.
-# The server has its own release line on server-v* tags (release-server.yml).
+# Every file in checksums.txt gets a signed build provenance attestation.
+# The workflow leaves the release as a draft: nothing here can publish it.
+# scripts/sign-release.sh, run on Jeff's machine with the release signing key
+# (which GitHub never holds), rebuilds every binary from the tagged commit,
+# and only if CI's binaries are byte-identical signs checksums.txt, uploads
+# checksums.txt.sig and publishes the release. The clients' self-update installs only a release
+# whose checksums.txt.sig verifies (LLM-1297), so a stolen token or a
+# compromised workflow cannot ship an update. The published release is the
+# repository's "latest" release, which the clients' self-update and the VPS
+# tools page read. The server has its own release line on server-v* tags
+# (release-server.yml).
 
 on:
   push:
@@ -31,8 +38,9 @@ jobs:
       TAG: ${{ github.ref_name }}
     steps:
       # A re-run never touches a release that is already public, since
-      # someone may be downloading it. A draft left by a failed run is
-      # replaced (.goreleaser.yml, replace_existing_draft).
+      # someone may be downloading it. A draft, signed or not, is replaced
+      # (.goreleaser.yml, replace_existing_draft); a replaced draft must be
+      # signed again.
       - name: Look for an earlier publish
         id: existing
         run: |
@@ -57,12 +65,31 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # Only a commit that is on main is released (LLM-1287). This release
+      # becomes "latest", which every client installs by self-update, so a
+      # v* tag on a side branch or an unmerged commit must not publish.
+      # fetch-depth: 0 above fetched every branch, origin/main included.
+      # This is a second line of defense, not the control: a tag push runs
+      # release.yml as it is at the tagged commit, so a commit without this
+      # step skips it. Who may create a v* tag is set by the "release tags"
+      # repository ruleset, not by this workflow.
+      - name: The tagged commit is on main
+        if: steps.existing.outputs.published != 'true'
+        run: |
+          commit=$(git rev-parse HEAD)
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+              echo "::error::$TAG points to $commit, which is not on main. Tag a commit on main."
+              exit 1
+          fi
+          echo "$commit is on main."
+
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: steps.existing.outputs.published != 'true'
         with:
           go-version-file: go/client/go.mod
 
-      # The release is created as a draft (.goreleaser.yml, release.draft).
+      # The release is created as a draft (.goreleaser.yml, release.draft),
+      # and stays one.
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         if: steps.existing.outputs.published != 'true'
         with:
@@ -81,13 +108,9 @@ jobs:
         with:
           subject-checksums: dist/checksums.txt
 
-      # Only after the attestation. A tag with a pre-release suffix (v1.7.0-rc1)
-      # stays a pre-release and never becomes latest; any other becomes
-      # latest, as goreleaser made it before.
-      - name: Publish the release
+      # Publishing is not done here. It needs the release signing key,
+      # which only Jeff's machine has (README, "Releases and updates").
+      - name: Leave the release as a draft for signing
         if: steps.existing.outputs.published != 'true'
         run: |
-          case "$TAG" in
-              *-*) gh release edit "$TAG" --draft=false ;;
-              *) gh release edit "$TAG" --draft=false --latest ;;
-          esac
+          echo "::notice::$TAG is a draft. Sign and publish it with: RELEASE_SIGNING_KEY=/path/to/release-ed25519.key scripts/sign-release.sh $TAG <approved commit ID>"

@@ -3,18 +3,26 @@ package selfupdate
 // These tests run the update against a fake GitHub: an httptest server (a
 // real HTTP server on a random local port, started and stopped by the
 // test) that serves the "latest release" API response, the release archive
-// and checksums.txt. The package-level seams in selfupdate.go point the
-// code at that server and stub out the final binary swap, so the test
-// binary on disk is never touched.
+// checksums.txt and checksums.txt.sig. The package-level seams in
+// selfupdate.go point the code at that server, stub out the final binary
+// swap, so the test binary on disk is never touched, and replace the
+// release signing key with a throwaway key that each test generates.
 
 import (
     "archive/tar"
     "archive/zip"
     "bytes"
     "compress/gzip"
+    "crypto/ecdsa"
+    "crypto/ed25519"
+    "crypto/elliptic"
+    "crypto/rand"
     "crypto/sha256"
+    "crypto/x509"
+    "encoding/base64"
     "encoding/hex"
     "encoding/json"
+    "encoding/pem"
     "fmt"
     "net/http"
     "net/http/httptest"
@@ -44,6 +52,20 @@ type fakeRelease struct {
     // truncateArchive declares the full archive length but sends only half
     // of it, like a connection that drops mid-download.
     truncateArchive bool
+    // tagName, when set, is the release's tag; the default is
+    // "v" + testNewVersion.
+    tagName string
+    // omitSignature leaves checksums.txt.sig out of the release's asset
+    // list. Otherwise the release has one whenever it has checksums.txt.
+    omitSignature bool
+    // signatureStatus, when set, is the HTTP status for checksums.txt.sig
+    // (the asset is still listed in the release).
+    signatureStatus int
+    // signature, when set, makes the signature that is served, from the
+    // key the updater trusts in this test and the checksums.txt bytes that
+    // are served. The default signs those bytes with that key: a validly
+    // signed release.
+    signature func(trusted ed25519.PrivateKey, checksums []byte) []byte
 }
 
 // replaceCall records what the update tried to install.
@@ -59,6 +81,23 @@ type fakeGitHub struct {
     out             bytes.Buffer
     replaced        *replaceCall
     archiveRequests atomic.Int32
+    latestRequests  atomic.Int32
+}
+
+// newSigningKey generates a throwaway Ed25519 key pair and returns the
+// private key and the public key as PEM, the format of release-ed25519.pub.
+func newSigningKey(t *testing.T) (ed25519.PrivateKey, []byte) {
+    t.Helper()
+    // nil means crypto/rand: a fresh random key on every run.
+    public, private, err := ed25519.GenerateKey(nil)
+    if err != nil {
+        t.Fatal(err)
+    }
+    der, err := x509.MarshalPKIXPublicKey(public)
+    if err != nil {
+        t.Fatal(err)
+    }
+    return private, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
 }
 
 // startFakeGitHub serves release under archiveName and points the package
@@ -73,13 +112,30 @@ func startFakeGitHub(t *testing.T, archiveName string, release fakeRelease) *fak
     t.Cleanup(server.Close)
     fake.url = server.URL
 
+    // The updater trusts this key for the length of the test.
+    trustedKey, trustedKeyPEM := newSigningKey(t)
+    var signature []byte
+    if release.signature != nil {
+        signature = release.signature(trustedKey, release.checksums)
+    } else {
+        signature = ed25519.Sign(trustedKey, release.checksums)
+    }
+
     assets := []asset{{Name: archiveName, BrowserDownloadURL: server.URL + "/download/" + archiveName}}
     if release.checksums != nil {
         assets = append(assets, asset{Name: checksumsAssetName, BrowserDownloadURL: server.URL + "/download/" + checksumsAssetName})
+        if !release.omitSignature {
+            assets = append(assets, asset{Name: signatureAssetName, BrowserDownloadURL: server.URL + "/download/" + signatureAssetName})
+        }
     }
 
+    tagName := release.tagName
+    if tagName == "" {
+        tagName = "v" + testNewVersion
+    }
     mux.HandleFunc("/repos/"+owner+"/"+repo+"/releases/latest", func(w http.ResponseWriter, r *http.Request) {
-        json.NewEncoder(w).Encode(releaseResponse{TagName: "v" + testNewVersion, Assets: assets})
+        fake.latestRequests.Add(1)
+        json.NewEncoder(w).Encode(releaseResponse{TagName: tagName, Assets: assets})
     })
     mux.HandleFunc("/download/"+archiveName, func(w http.ResponseWriter, r *http.Request) {
         fake.archiveRequests.Add(1)
@@ -99,14 +155,22 @@ func startFakeGitHub(t *testing.T, archiveName string, release fakeRelease) *fak
         }
         w.Write(release.checksums)
     })
+    mux.HandleFunc("/download/"+signatureAssetName, func(w http.ResponseWriter, r *http.Request) {
+        if release.signatureStatus != 0 {
+            w.WriteHeader(release.signatureStatus)
+            return
+        }
+        w.Write(signature)
+    })
 
-    savedBase, savedReplace, savedOutput, savedVersion := apiBaseURL, replaceExecutable, output, Version
+    savedBase, savedReplace, savedOutput, savedVersion, savedKey := apiBaseURL, replaceExecutable, output, Version, releasePublicKeyPEM
     t.Cleanup(func() {
-        apiBaseURL, replaceExecutable, output, Version = savedBase, savedReplace, savedOutput, savedVersion
+        apiBaseURL, replaceExecutable, output, Version, releasePublicKeyPEM = savedBase, savedReplace, savedOutput, savedVersion, savedKey
     })
     apiBaseURL = server.URL
     output = &fake.out
     Version = testOldVersion
+    releasePublicKeyPEM = trustedKeyPEM
     replaceExecutable = func(binaryName string, data []byte) error {
         fake.replaced = &replaceCall{binaryName: binaryName, data: data}
         return nil
@@ -292,6 +356,379 @@ func TestCheckRejectsOversizedChecksumsFile(t *testing.T) {
     }
 }
 
+// --- Check against the release signature (checksums.txt.sig) ---
+
+// signedRelease is a release whose archive and checksums.txt match, for the
+// signature tests to break one way or another.
+func signedRelease(t *testing.T) (string, fakeRelease) {
+    t.Helper()
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, testNewVersion)
+    return archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+    }
+}
+
+// A release published without going through scripts/sign-release.sh: what
+// a stolen token or a compromised workflow can make.
+func TestCheckRejectsUnsignedRelease(t *testing.T) {
+    archiveName, release := signedRelease(t)
+    release.omitSignature = true
+    fake := startFakeGitHub(t, archiveName, release)
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "has no checksums.txt.sig (it is not signed)")
+    assertNoArchiveRequest(t, fake)
+}
+
+func TestCheckRejectsUnreadableSignature(t *testing.T) {
+    archiveName, release := signedRelease(t)
+    release.signatureStatus = http.StatusNotFound
+    fake := startFakeGitHub(t, archiveName, release)
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "download checksums.txt.sig returned 404")
+    assertNoArchiveRequest(t, fake)
+}
+
+// A well-formed signature over the right bytes, by a key the updater does
+// not trust.
+func TestCheckRejectsSignatureByAnotherKey(t *testing.T) {
+    otherKey, _ := newSigningKey(t)
+    archiveName, release := signedRelease(t)
+    release.signature = func(_ ed25519.PrivateKey, checksums []byte) []byte {
+        return ed25519.Sign(otherKey, checksums)
+    }
+    fake := startFakeGitHub(t, archiveName, release)
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "checksums.txt.sig does not verify checksums.txt with the release signing key")
+    assertNoArchiveRequest(t, fake)
+}
+
+// The attack the signature exists for: someone swaps the archive and
+// rewrites checksums.txt to match it, but cannot sign the new list. The
+// signature is the real one, over the checksums.txt that was signed.
+func TestCheckRejectsTamperedChecksums(t *testing.T) {
+    tempDir := isolateTempDir(t)
+    archiveName, release := signedRelease(t)
+    signedChecksums := release.checksums
+    tampered := buildArchive(t, hostFormat(), "tampered binary")
+    release.archive = tampered
+    release.checksums = checksumsFile(map[string]string{archiveName: sha256Hex(tampered)})
+    release.signature = func(trusted ed25519.PrivateKey, _ []byte) []byte {
+        return ed25519.Sign(trusted, signedChecksums)
+    }
+    fake := startFakeGitHub(t, archiveName, release)
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "checksums.txt.sig does not verify checksums.txt")
+    assertNoArchiveRequest(t, fake)
+    assertTempDirEmpty(t, tempDir)
+}
+
+// A change of one byte anywhere in checksums.txt, even one that does not
+// touch this archive's entry, breaks the signature.
+func TestCheckRejectsChecksumsWithAnAddedLine(t *testing.T) {
+    archiveName, release := signedRelease(t)
+    signedChecksums := release.checksums
+    release.checksums = append(append([]byte{}, signedChecksums...), []byte(strings.Repeat("cd", 32)+"  extra.zip\n")...)
+    release.signature = func(trusted ed25519.PrivateKey, _ []byte) []byte {
+        return ed25519.Sign(trusted, signedChecksums)
+    }
+    fake := startFakeGitHub(t, archiveName, release)
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "does not verify")
+    assertNoArchiveRequest(t, fake)
+}
+
+func TestCheckRejectsSignatureOfTheWrongSize(t *testing.T) {
+    tests := []struct {
+        label  string
+        mangle func(signature []byte) []byte
+        reason string
+    }{
+        {"truncated", func(s []byte) []byte { return s[:ed25519.SignatureSize-1] }, "checksums.txt.sig is 63 bytes; an Ed25519 signature is 64"},
+        {"empty", func(s []byte) []byte { return []byte{} }, "checksums.txt.sig is 0 bytes"},
+        {"one byte extra", func(s []byte) []byte { return append(s, 0) }, "checksums.txt.sig is 65 bytes"},
+        {"over the size cap", func(s []byte) []byte { return bytes.Repeat(s, 20) }, "checksums.txt.sig is larger than 1024 bytes"},
+    }
+    for _, tc := range tests {
+        t.Run(tc.label, func(t *testing.T) {
+            archiveName, release := signedRelease(t)
+            release.signature = func(trusted ed25519.PrivateKey, checksums []byte) []byte {
+                return tc.mangle(ed25519.Sign(trusted, checksums))
+            }
+            fake := startFakeGitHub(t, archiveName, release)
+
+            Check(testBinary)
+
+            assertNotReplaced(t, fake, tc.reason)
+            assertNoArchiveRequest(t, fake)
+        })
+    }
+}
+
+// A validly signed checksums.txt from an older release, republished under
+// a newer tag, is refused: archive names carry the version, and the updater
+// looks up only the name for the tag it installs. This is why the signed
+// file needs no "release vX.Y.Z" header line (devsync's file names carry no
+// version, so its checksums.txt has one).
+func TestCheckRejectsOlderSignedChecksumsUnderNewerTag(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, testNewVersion)
+    olderName := buildAssetName(testBinary, "1.0.5")
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{olderName: sha256Hex(archive)}),
+    })
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "no entry for "+archiveName)
+    assertNoArchiveRequest(t, fake)
+}
+
+// The same key signs devsync releases. A signed devsync checksums.txt has
+// no entry for a client tool archive, so it cannot stand in for ours.
+func TestCheckRejectsSignedChecksumsOfAnotherProduct(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, testNewVersion)
+    devsync := []byte("# devsync release v" + testNewVersion + "\n" + sha256Hex(archive) + " *devsync.exe\n")
+    fake := startFakeGitHub(t, archiveName, fakeRelease{archive: archive, checksums: devsync})
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "no entry for "+archiveName)
+    assertNoArchiveRequest(t, fake)
+}
+
+// A broken verifying key fails closed: nothing is installed.
+func TestCheckRejectsWhenTheVerifyingKeyIsUnusable(t *testing.T) {
+    archiveName, release := signedRelease(t)
+    fake := startFakeGitHub(t, archiveName, release)
+    releasePublicKeyPEM = []byte("not a key")
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "release signing key is not a PEM public key")
+    assertNoArchiveRequest(t, fake)
+}
+
+// The key built into the binary is the release signing key, whose raw
+// public key is K3Q1/t0k...dDc= (the ticket LLM-1297 and the README give
+// the same value). A change to release-ed25519.pub fails here.
+func TestEmbeddedReleaseKeyIsTheReleaseSigningKey(t *testing.T) {
+    if !bytes.Equal(releasePublicKeyPEM, embeddedReleasePublicKey) {
+        t.Fatal("releasePublicKeyPEM is not the embedded key outside a test")
+    }
+    key, err := parseReleasePublicKey(embeddedReleasePublicKey)
+    if err != nil {
+        t.Fatal(err)
+    }
+    const want = "K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc="
+    if got := base64.StdEncoding.EncodeToString(key); got != want {
+        t.Fatalf("embedded release key is %s, want %s", got, want)
+    }
+}
+
+func TestParseReleasePublicKeyRejectsOtherKeys(t *testing.T) {
+    ecdsaKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+    if err != nil {
+        t.Fatal(err)
+    }
+    ecdsaDER, err := x509.MarshalPKIXPublicKey(&ecdsaKey.PublicKey)
+    if err != nil {
+        t.Fatal(err)
+    }
+    _, ed25519PEM := newSigningKey(t)
+    privateBlock, _ := pem.Decode(ed25519PEM)
+    privateBlock.Type = "PRIVATE KEY"
+
+    tests := []struct {
+        label   string
+        pem     []byte
+        errText string
+    }{
+        {"not PEM", []byte("K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc="), "not a PEM public key"},
+        {"another block type", pem.EncodeToMemory(privateBlock), "not a PEM public key"},
+        {"not a PKIX key", pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("junk")}), "release signing key:"},
+        {"an ECDSA key", pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: ecdsaDER}), "not an Ed25519 key"},
+    }
+    for _, tc := range tests {
+        t.Run(tc.label, func(t *testing.T) {
+            _, err := parseReleasePublicKey(tc.pem)
+            if err == nil || !strings.Contains(err.Error(), tc.errText) {
+                t.Fatalf("got %v; want an error containing %q", err, tc.errText)
+            }
+        })
+    }
+}
+
+// --- Check against a latest release that is not newer ---
+
+// A "latest" release older than the running version (someone marked an old
+// release latest, or published one with a low tag) is never downloaded.
+func TestCheckRefusesDowngrade(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, "0.9.0")
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+        tagName:   "v0.9.0",
+    })
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "latest release v0.9.0 is older than v"+testOldVersion)
+    assertNoArchiveRequest(t, fake)
+}
+
+// The usual case: already on the latest version. Nothing is downloaded
+// and nothing is printed.
+func TestCheckSameVersionIsQuiet(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, testOldVersion)
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+        tagName:   "v" + testOldVersion,
+    })
+
+    Check(testBinary)
+
+    if fake.replaced != nil || fake.out.Len() != 0 {
+        t.Fatalf("replaced=%v, output %q; want no update and no output", fake.replaced != nil, &fake.out)
+    }
+    assertNoArchiveRequest(t, fake)
+}
+
+// Build metadata does not change the version's precedence, so a release
+// that differs only in it is the same version: quiet, no download.
+func TestCheckBuildMetadataOnlyIsQuiet(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, "1.2.3+build.2")
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+        tagName:   "v1.2.3+build.2",
+    })
+    Version = "1.2.3+build.1"
+
+    Check(testBinary)
+
+    if fake.replaced != nil || fake.out.Len() != 0 {
+        t.Fatalf("replaced=%v, output %q; want no update and no output", fake.replaced != nil, &fake.out)
+    }
+    assertNoArchiveRequest(t, fake)
+}
+
+// A running version that is not a semantic version (a custom -X stamp)
+// skips the check before asking GitHub anything.
+func TestCheckSkipsWhenRunningVersionIsNotAVersion(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, testNewVersion)
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+    })
+    Version = "custom"
+
+    Check(testBinary)
+
+    if fake.replaced != nil {
+        t.Fatalf("binary was replaced; output:\n%s", &fake.out)
+    }
+    if !strings.Contains(fake.out.String(), "running version vcustom is not a semantic version") {
+        t.Fatalf("output does not say why the check was skipped:\n%s", &fake.out)
+    }
+    if n := fake.latestRequests.Load(); n != 0 {
+        t.Fatalf("latest release was requested %d times; want 0", n)
+    }
+    assertNoArchiveRequest(t, fake)
+}
+
+// A tag without the "v" prefix is not a client release tag (the tag
+// rulesets cover v* only), even when the rest is a newer version.
+func TestCheckRefusesTagWithoutVPrefix(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, testNewVersion)
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+        tagName:   testNewVersion,
+    })
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, `latest release tag "`+testNewVersion+`" does not start with "v"`)
+    assertNoArchiveRequest(t, fake)
+}
+
+// A tag that is not a semantic version cannot be ordered, so it is not
+// installed.
+func TestCheckRefusesTagThatIsNotAVersion(t *testing.T) {
+    archiveName := buildAssetName(testBinary, "nightly")
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   buildArchive(t, hostFormat(), testBinaryBytes),
+        checksums: checksumsFile(nil),
+        tagName:   "vnightly",
+    })
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "latest release tag vnightly is not a semantic version")
+    assertNoArchiveRequest(t, fake)
+}
+
+func TestCompareVersions(t *testing.T) {
+    cases := []struct {
+        candidate, current string
+        want               int
+        wantErr            bool
+    }{
+        {"1.1.0", "1.0.0", 1, false},
+        {"1.0.0", "1.0.0", 0, false},
+        {"0.9.0", "1.0.0", -1, false},
+        // Numeric, not string, order.
+        {"1.10.0", "1.9.0", 1, false},
+        {"1.9.0", "1.10.0", -1, false},
+        // A pre-release comes before its release.
+        {"1.7.0", "1.7.0-rc1", 1, false},
+        {"1.7.0-rc1", "1.7.0", -1, false},
+        {"1.7.0-rc2", "1.7.0-rc1", 1, false},
+        // Build metadata does not count.
+        {"1.2.3+build.2", "1.2.3+build.1", 0, false},
+        {"nightly", "1.0.0", 0, true},
+        {"1.1.0", "custom", 0, true},
+        {"", "1.0.0", 0, true},
+    }
+    for _, c := range cases {
+        got, err := compareVersions(c.candidate, c.current)
+        if (err != nil) != c.wantErr {
+            t.Errorf("compareVersions(%q, %q) error = %v, want error %v", c.candidate, c.current, err, c.wantErr)
+            continue
+        }
+        if got != c.want {
+            t.Errorf("compareVersions(%q, %q) = %d, want %d", c.candidate, c.current, got, c.want)
+        }
+    }
+}
+
+func assertNoArchiveRequest(t *testing.T, fake *fakeGitHub) {
+    t.Helper()
+    if n := fake.archiveRequests.Load(); n != 0 {
+        t.Fatalf("archive was requested %d times; want 0", n)
+    }
+}
+
 // assertNotReplaced checks that Check stopped before the binary swap, said
 // why, and said the current version stays.
 func assertNotReplaced(t *testing.T, fake *fakeGitHub, reason string) {
@@ -320,7 +757,7 @@ func runDownload(t *testing.T, format string, archive []byte, truncate bool) (*f
         checksums:       checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
         truncateArchive: truncate,
     })
-    err := downloadAndReplace(testBinary, fake.url+"/download/"+archiveName, archiveName, fake.url+"/download/"+checksumsAssetName)
+    err := downloadAndReplace(testBinary, fake.url+"/download/"+archiveName, archiveName, fake.url+"/download/"+checksumsAssetName, fake.url+"/download/"+signatureAssetName)
     return fake, err
 }
 

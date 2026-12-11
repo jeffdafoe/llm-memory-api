@@ -365,6 +365,12 @@ func (rt *Routes) actorsPermissionsSave(w http.ResponseWriter, r *http.Request) 
 	if err := memory.CheckNamespaceOwners(ctx, tx, owners); err != nil {
 		return err
 	}
+	// A name no actor held at the read must still be unowned: a grant on
+	// it would otherwise apply to the account that registered it while
+	// this ran (memory.CheckNamespacesUnowned).
+	if err := memory.CheckNamespacesUnowned(ctx, tx, memory.Unowned(owners, names...)...); err != nil {
+		return err
+	}
 	rows, err := tx.Query(ctx, "DELETE FROM namespace_permissions WHERE actor_id = $1 RETURNING namespace, can_read, can_write, can_delete", actorID)
 	if err != nil {
 		return err

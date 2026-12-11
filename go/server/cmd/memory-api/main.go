@@ -2,12 +2,12 @@
 //
 // It reads the same environment as the Node server (/etc/memory-api/env):
 // DATABASE_URL, PORT (default 3100), MEMORY_API_HOST (default 127.0.0.1),
-// BASE_URL and LOG_DIR. It refuses to start when the config table cannot be
-// read.
+// BASE_URL and LOG_DIR. It refuses to start when BASE_URL is missing or not
+// an https origin (baseurl.go), or when the config table cannot be read.
 //
 // `memory-api staleness-check <recipient>` instead runs the weekly staleness
 // check once (staleness.go), `memory-api create-user <username>
-// <password>` creates an admin web user (createuser.go), and
+// [<password>]` creates an admin web user (createuser.go), and
 // `memory-api --version` prints the version.
 package main
 
@@ -112,6 +112,9 @@ func run() error {
 	// A bad *_API_BASE value stops the server here, with its name, instead
 	// of failing every provider or embeddings call later.
 	if err := apibase.Check(); err != nil {
+		return err
+	}
+	if err := checkBaseURL(os.Getenv("BASE_URL")); err != nil {
 		return err
 	}
 

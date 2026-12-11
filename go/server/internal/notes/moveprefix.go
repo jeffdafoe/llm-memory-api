@@ -241,8 +241,10 @@ type MovePrefixInput struct {
 	NewPrefix      string
 	OverwriteSlugs []string
 	// Fence is who the move is for: the move changes nothing when its actor
-	// no longer holds the namespace or its writer no longer holds write
-	// there. The zero Fence checks nothing. The dry run ignores it.
+	// no longer holds the namespace or its writer no longer holds write,
+	// read and delete there (permissions.MoveSourceOps). The zero Fence
+	// checks nothing. The dry run ignores it: its routes require read and
+	// run a read fence around it instead.
 	Fence Fence
 }
 
@@ -375,8 +377,10 @@ func (s *Service) MovePrefix(ctx context.Context, in MovePrefixInput) (PrefixMov
 		return PrefixMoved{}, err
 	}
 	// The fence's checks, under the lock (exclusive here) and before the
-	// first row lock.
-	if err := in.Fence.check(ctx, tx, in.Namespace, permissions.Write); err != nil {
+	// first row lock. A folder move is a rename of every note under the
+	// prefix, so the writer needs what a note move needs on its source
+	// (permissions.MoveSourceOps), as the routes check.
+	if err := in.Fence.check(ctx, tx, in.Namespace, permissions.MoveSourceOps...); err != nil {
 		return PrefixMoved{}, err
 	}
 
