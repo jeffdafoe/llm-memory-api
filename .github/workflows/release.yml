@@ -112,4 +112,4 @@ jobs:
       - name: Leave the release as a draft for signing
         if: steps.existing.outputs.published != 'true'
         run: |
-          echo "::notice::$TAG is a draft. Sign and publish it with: RELEASE_SIGNING_KEY=<key file> scripts/sign-release.sh $TAG"
+          echo "::notice::$TAG is a draft. Sign and publish it with: RELEASE_SIGNING_KEY=/path/to/release-ed25519.key scripts/sign-release.sh $TAG"

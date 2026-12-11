@@ -225,18 +225,24 @@ You'll need your own OpenAI API key for embeddings. The [install guide](docs/ins
 - **Client releases are signed with a key that GitHub never holds.** A `vX.Y.Z` tag on a commit on `main` makes `release.yml` build the tools, attest them, and leave the release as a **draft**. The workflow cannot publish it. The maintainer publishes it from the machine that holds the release signing key:
 
   ```bash
-  RELEASE_SIGNING_KEY=<private key file> scripts/sign-release.sh vX.Y.Z
+  RELEASE_SIGNING_KEY="/path/to/release-ed25519.key" scripts/sign-release.sh vX.Y.Z
   ```
 
-  The script checks that the tag names a draft for a commit on `main` and that `checksums.txt` lists exactly the draft's files. It signs the exact bytes of `checksums.txt` (Ed25519), verifies the signature with the committed public key, uploads `checksums.txt.sig`, and publishes the release as latest (a `vX.Y.Z-suffix` tag as a pre-release). It stops before publishing on any error. The tools' self-update refuses a release whose `checksums.txt.sig` is missing or does not verify, so a stolen GitHub token or a compromised workflow cannot ship an update. The public key is [`go/client/internal/selfupdate/release-ed25519.pub`](go/client/internal/selfupdate/release-ed25519.pub) (raw key, base64: `K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc=`), built into the tools. To check a release yourself:
+  The script works on that one draft, by its release ID. It checks that the tag's commit is on `main` and that `checksums.txt` lists exactly the draft's files with the SHA-256 digests GitHub reports for them. It signs the exact bytes of `checksums.txt` (Ed25519), verifies the signature with the committed public key, uploads `checksums.txt.sig`, and checks again that the draft, its files and the tag are unchanged. Then it publishes the release as latest (a `vX.Y.Z-suffix` tag as a pre-release). It stops before publishing on any error. The tools' self-update refuses a release whose `checksums.txt.sig` is missing or does not verify, so a release that was not signed this way, or a file changed after signing, never reaches a tool through self-update. The public key is [`go/client/internal/selfupdate/release-ed25519.pub`](go/client/internal/selfupdate/release-ed25519.pub) (raw key, base64: `K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc=`), built into the tools.
+
+  To check a download yourself, with a copy of the public key that you got from this repository (not from the release):
 
   ```bash
-  gh release download vX.Y.Z -R jeffdafoe/llm-memory-api --pattern 'checksums.txt*'
-  openssl pkeyutl -verify -pubin -inkey go/client/internal/selfupdate/release-ed25519.pub -rawin -in checksums.txt -sigfile checksums.txt.sig
+  gh release download vX.Y.Z -R jeffdafoe/llm-memory-api --pattern 'checksums.txt*' --pattern 'mail-send_*_windows_amd64.zip'
+  openssl pkeyutl -verify -pubin -inkey release-ed25519.pub -rawin -in checksums.txt -sigfile checksums.txt.sig
   sha256sum -c --ignore-missing checksums.txt
   ```
 
-  A tool built before signing was added checks only `checksums.txt`. It checks signatures from its next update on.
+  `openssl` prints `Signature Verified Successfully`, and `sha256sum` prints `OK` for the archive.
+
+  A tool built before signing was added does not check signatures, so its own next update trusts `checksums.txt` alone. Install the first signed release by hand and check it as above; from then on the tool checks every update.
+
+  The tools page on a server (`/tools/`, set up by the deploy) serves the latest release without checking its signature. Check a file from it as above.
 
 ## Security
 
