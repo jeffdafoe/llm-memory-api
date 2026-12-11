@@ -231,6 +231,16 @@ Package registries, npm above all, are a routine supply-chain attack path. The p
 - **CI installs the admin UI's packages with `npm ci --ignore-scripts`**, so no package install script runs in the job that publishes the build.
 - **In local development, run npm installs through [Socket Firewall](https://docs.socket.dev/docs/socket-firewall-free) (`sfw`).** It filters install requests against Socket's malicious-package database at the network layer, and blocks confirmed malware before any postinstall script can run. Install it with `npm i -g sfw`, and use `sfw npm install` in place of `npm install`. No account or API key is required.
 
+### Scanning
+
+These checks watch the code and its dependencies:
+
+- **[Aikido Security](https://www.aikido.dev)** scans the repository through its GitHub connection: the dependencies for known vulnerabilities and malware, the code itself, committed secrets, and the infrastructure configuration.
+- **[CodeQL](https://codeql.github.com)** analyzes the Go server and client tools, the admin UI's JavaScript and the GitHub Actions workflows, on each pull request, each push to `main` and once a week (`.github/workflows/codeql.yml`).
+- **[govulncheck](https://go.dev/doc/security/vuln/)** runs in CI for the server and the client tools. It reports known vulnerabilities in the pinned Go toolchain and in the Go modules, but only where the code reaches them. A new Go security release makes it fail, which is the signal to raise the toolchain line in `go.mod`.
+- **[Socket](https://socket.dev)** checks the dependency changes in each pull request for malicious and risky packages.
+- **[Dependabot](https://docs.github.com/en/code-security/dependabot)** opens updates for the npm packages, the Go modules and the GitHub Actions, which are pinned to commit SHAs. A weekly check (`.github/workflows/stale-pins.yml`) finds the pins Dependabot does not watch: the Go toolchain, and the PostgreSQL and Node.js major lines.
+
 ## Questions
 
 [Open a discussion](https://github.com/jeffdafoe/llm-memory-api/discussions/new?category=q-a) if you have any questions.
