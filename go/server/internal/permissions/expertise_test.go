@@ -59,16 +59,16 @@ func TestSaveReservedExpertise(t *testing.T) {
 	t.Run("an agent claiming a tag for itself is refused", func(t *testing.T) {
 		mock := testutil.NewMock(t)
 		str := `["go"]`
-		lockCurrent(mock, 4, &str)
 		expectGrants(mock, 4, false)
+		lockCurrent(mock, 4, &str)
 		mock.ExpectRollback()
 		_, err := SaveReservedExpertise(ctx, mock, &Admin{DB: mock}, 4, 4, []string{"go", "dream-sim"}, `["go","dream-sim"]`)
 		refused(t, mock, err)
 	})
 	t.Run("an owner tagging its agent is refused", func(t *testing.T) {
 		mock := testutil.NewMock(t)
-		lockCurrent(mock, 9, nil)
 		expectGrants(mock, 4, false)
+		lockCurrent(mock, 9, nil)
 		mock.ExpectRollback()
 		_, err := SaveReservedExpertise(ctx, mock, &Admin{DB: mock}, 4, 9, []string{"dream-sim"}, `["dream-sim"]`)
 		refused(t, mock, err)
@@ -84,8 +84,8 @@ func TestSaveReservedExpertise(t *testing.T) {
 	t.Run("a superadmin may set it", func(t *testing.T) {
 		mock := testutil.NewMock(t)
 		str := `[]`
-		lockCurrent(mock, 9, &str)
 		expectGrants(mock, 1, true)
+		lockCurrent(mock, 9, &str)
 		expectWrite(mock, `["dream-sim"]`, 9)
 		found, err := SaveReservedExpertise(ctx, mock, &Admin{DB: mock}, 1, 9, []string{"dream-sim"}, `["dream-sim"]`)
 		if err != nil || !found {
@@ -98,6 +98,7 @@ func TestSaveReservedExpertise(t *testing.T) {
 	t.Run("a tag already held may stay", func(t *testing.T) {
 		mock := testutil.NewMock(t)
 		str := `["dream-sim", "go"]`
+		expectGrants(mock, 4, false)
 		lockCurrent(mock, 9, &str)
 		expectWrite(mock, `["dream-sim","rust"]`, 9)
 		if _, err := SaveReservedExpertise(ctx, mock, &Admin{DB: mock}, 4, 9, []string{"dream-sim", "rust"}, `["dream-sim","rust"]`); err != nil {
@@ -109,6 +110,7 @@ func TestSaveReservedExpertise(t *testing.T) {
 	})
 	t.Run("no such actor", func(t *testing.T) {
 		mock := testutil.NewMock(t)
+		expectGrants(mock, 1, true)
 		mock.ExpectBegin()
 		mock.ExpectQuery(`FOR UPDATE`).WithArgs(77).WillReturnRows(pgxmock.NewRows([]string{"expertise"}))
 		mock.ExpectRollback()

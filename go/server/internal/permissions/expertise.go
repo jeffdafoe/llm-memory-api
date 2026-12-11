@@ -49,8 +49,18 @@ func HasReservedExpertise(tags []string) bool {
 // The check and the write share one transaction holding the actor's row
 // lock (SELECT ... FOR UPDATE), so an edit checked before a superadmin
 // removed a tag cannot commit afterwards and put it back: it waits for
-// the removal and then reads the list without the tag.
+// the removal and then reads the list without the tag. Whether the caller
+// is a superadmin is read before the transaction: that lookup goes
+// through admin's own pool, and a transaction waiting on a second
+// connection while it holds one can use up the pool under load.
 func SaveReservedExpertise(ctx context.Context, conn db.DB, admin *Admin, callerID, targetID int, tags []string, stored string) (found bool, err error) {
+	super := false
+	if admin != nil {
+		if super, err = admin.IsSuperadmin(ctx, callerID); err != nil {
+			return false, err
+		}
+	}
+
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -87,17 +97,9 @@ func SaveReservedExpertise(ctx context.Context, conn db.DB, admin *Admin, caller
 			break
 		}
 	}
-	if added != "" {
-		super := false
-		if admin != nil {
-			if super, err = admin.IsSuperadmin(ctx, callerID); err != nil {
-				return false, err
-			}
-		}
-		if !super {
-			return true, apierr.New(http.StatusForbidden,
-				`Only a superadmin may set the expertise tag "`+added+`": `+ReservedExpertisePrefix+`* tags choose the agents that write every account's dreams`)
-		}
+	if added != "" && !super {
+		return true, apierr.New(http.StatusForbidden,
+			`Only a superadmin may set the expertise tag "`+added+`": `+ReservedExpertisePrefix+`* tags choose the agents that write every account's dreams`)
 	}
 	if _, err := tx.Exec(ctx, "UPDATE actors SET expertise = $1 WHERE id = $2", stored, targetID); err != nil {
 		return false, err

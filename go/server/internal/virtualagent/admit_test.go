@@ -212,34 +212,37 @@ func TestGatedAttemptsGateEveryRetry(t *testing.T) {
 }
 
 // The slot of the call that answered stays taken until its usage is
-// written: with max_in_flight 1, no other call reaches the provider while
-// the usage write is stuck.
+// written: with max_in_flight 1, no other call gets a slot while the
+// usage write is under way, and one does once Invoke has returned.
 func TestInvokeHoldsSlotUntilUsageWritten(t *testing.T) {
-	old := bookkeepingTimeout
-	bookkeepingTimeout = 400 * time.Millisecond
-	defer func() { bookkeepingTimeout = old }()
 	answer := `[{"result":{"text":"ok","tool_calls":[],"usage":{"input_tokens":1,"output_tokens":1},"finish_reason":"end_turn","truncated":false}}]`
 	for _, retry := range []bool{false, true} {
 		sc := bookkeepingScenario(answer)
 		sc.Config = map[string]string{"virtual_agent_max_in_flight": "1"}
 		s, r := newService(t, sc)
-		r.block = map[string]bool{"usage-insert": true}
-		called := make(chan struct{}, 1)
-		r.onCall = func() { called <- struct{}{} }
+		release := make(chan struct{})
+		r.hold = map[string]chan struct{}{"usage-insert": release}
+		r.started = make(chan string, 1)
 		done := make(chan error, 1)
 		go func() {
 			_, err := s.Invoke(context.Background(), "va", InvokeOptions{UserMessage: "Hi", Retry: retry})
 			done <- err
 		}()
-		<-called
-		// The provider stub returns at once; give Invoke time to reach the
-		// stuck usage write.
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-r.started:
+		case err := <-done:
+			t.Fatalf("retry %v: Invoke returned (%v) before its usage write", retry, err)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("retry %v: the usage write never started", retry)
+		}
 		var rl *RateLimitedError
 		if _, err := s.admit(context.Background(), "va", ""); !errors.As(err, &rl) {
-			t.Fatalf("retry %v: a call got a slot while the usage write was stuck (err %v)", retry, err)
+			t.Fatalf("retry %v: a call got a slot during the usage write (err %v)", retry, err)
 		}
-		<-done
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatalf("retry %v: Invoke: %v", retry, err)
+		}
 		a, err := s.admit(context.Background(), "va", "")
 		if err != nil {
 			t.Fatalf("retry %v: slot not given back after Invoke returned: %v", retry, err)

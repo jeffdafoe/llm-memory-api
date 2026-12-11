@@ -245,6 +245,10 @@ type recorder struct {
 	// inside each provider call.
 	block  map[string]bool
 	onCall func()
+	// hold makes a query kind signal started when it begins, then wait
+	// until its channel is closed (admit_test.go).
+	hold    map[string]chan struct{}
+	started chan string
 	// onDuring handles an answer's During triggers inside the call.
 	onDuring func(payload json.RawMessage)
 	// project keeps only these columns of a kind's golden rows (Node read
@@ -372,6 +376,13 @@ func (r *recorder) query(ctx context.Context, sql string, args []any) (string, [
 	}
 	if r.block[kind] {
 		<-ctx.Done()
+	}
+	if release, ok := r.hold[kind]; ok {
+		r.started <- kind
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return kind, nil, err
