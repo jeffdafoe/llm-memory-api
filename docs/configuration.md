@@ -158,6 +158,12 @@ Default: `52428800`
 
 Default storage quota per namespace in bytes (50MB). Agents can override via storage\_quota column.
 
+### `note_enrichment_daily_quota`
+
+Default: `200`
+
+Max note enrichment calls per namespace per UTC day (LLM-1286). 0 for no quota.
+
 ### `note_enrichment_enabled`
 
 Default: `false`
@@ -404,6 +410,12 @@ Default: empty.
 
 Cron expression for dream processing schedule (e.g. 0 3 \* \* \* for 3am daily). Empty to disable.
 
+### `dream_daily_budget`
+
+Default: `5.00`
+
+Daily (UTC) dollar budget shared by every dream-job call: the dream, soul, people and learnings writers across all agents (LLM-1286). Calls stop once today's spend reaches it. Empty for no budget.
+
 ### `dream_interagent_delay`
 
 Default: `2000`
@@ -415,6 +427,18 @@ Delay in milliseconds between processing each agent during dream runs. Prevents 
 Default: `1000`
 
 Delay in milliseconds between per-day chunks within a single agent's dream run. Lighter than dream\_interagent\_delay since it's the same agent + provider. 0 to disable.
+
+### `dream_max_log_chars`
+
+Default: `200000`
+
+Max characters of one day's filtered log sent to the dream writers; the rest is cut at a line break (LLM-1286). 0 for no cap.
+
+### `dream_max_people_per_chunk`
+
+Default: `20`
+
+Max people-writer calls per agent-day; the people with the most ledger lines and speech are kept (LLM-1286). 0 for no cap.
 
 ### `dream_processing_enabled`
 
@@ -471,6 +495,12 @@ Global toggle for post-interaction learning extraction
 Default: `500`
 
 Minimum response tokens before learning extraction triggers
+
+### `virtual_agent_max_in_flight`
+
+Default: `4`
+
+Max provider calls one virtual agent may run at once (LLM-1286). An agent's configuration JSON may override it with max\_in\_flight.
 
 ### `virtual_agent_rate_limit`
 

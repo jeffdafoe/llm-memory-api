@@ -339,11 +339,13 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 		rateLimitScene = deref(d.SceneID)
 	}
 	errorOpts := sendOpts{sceneID: d.SceneID, conversationID: d.ConversationID, isError: true}
-	limited, err := s.IsRateLimited(ctx, agent.Name, rateLimitScene)
-	if err != nil {
-		return nil, err
-	}
-	if limited {
+	// admitWithCost checks and counts the call under one lock, takes an
+	// in-flight slot, then checks the cost limit (LLM-1286).
+	adm, err := s.admitWithCost(ctx, agent, rateLimitScene)
+	var rateLimited *RateLimitedError
+	var overCost *OverCostLimitError
+	switch {
+	case errors.As(err, &rateLimited):
 		s.logVA("direct-chat-rate-limited", logger.Fields{{Key: "agent", Value: d.VirtualAgent}, {Key: "from", Value: d.FromAgent}})
 		if err := s.chatSend(ctx, d.VirtualAgent, d.FromAgent, "[Error] Rate limited — too many API calls. Please wait before trying again.", errorOpts); err != nil {
 			return nil, err
@@ -352,13 +354,8 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 		// answers 429, so the engine sees a cooldown, not a malformed reply.
 		resume := s.RateLimitResumeSeconds(agent.Name)
 		return nil, &statusError{429, &chat.RateLimitedError{Message: "Rate limited — too many API calls", ResumesInSeconds: &resume}}
-	}
-
-	reason, err := s.isOverCostLimit(ctx, agent)
-	if err != nil {
-		return nil, err
-	}
-	if reason != "" {
+	case errors.As(err, &overCost):
+		reason := overCost.Reason
 		s.logVA("direct-chat-over-cost-limit", logger.Fields{{Key: "agent", Value: d.VirtualAgent}, {Key: "from", Value: d.FromAgent}, {Key: "reason", Value: reason}})
 		if err := s.chatSend(ctx, d.VirtualAgent, d.FromAgent, "[Error] "+reason, errorOpts); err != nil {
 			return nil, err
@@ -366,13 +363,15 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 		// A 402 on the wait=true route (LLM-513), so the engine raises its
 		// budget alarm instead of booking a malformed reply.
 		return nil, &statusError{402, &chat.OverBudgetError{Message: reason}}
+	case err != nil:
+		return nil, err
 	}
+	// Given back when the turn returns, if no attempt has done so.
+	defer adm.release()
 
 	call, err := s.Providers.CreateProvider(*agent.Provider, *agent.Model, apiKey, conf)
 	if err != nil {
-		return nil, err
-	}
-	if err := s.RecordCall(agent.Name, rateLimitScene); err != nil {
+		adm.refund()
 		return nil, err
 	}
 	start := s.now()
@@ -396,7 +395,8 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 	if isSimChat && d.AckReplyOnInsert {
 		result, err = callProvider(ctx)
 	} else {
-		result, err = retryWithBackoff(ctx, s, agent.Name, callProvider, func(err error, info RetryInfo) error {
+		attempts := gatedAttempts(s, agent.Name, adm, s.costGate(agent, rateLimitScene), callProvider)
+		result, err = retryWithBackoff(ctx, s, agent.Name, attempts, func(err error, info RetryInfo) error {
 			text := fmt.Sprintf("[Retrying] Initial attempt failed: %s. Retrying %d more time(s) over the next ~%s.",
 				err.Error(), info.RetriesRemaining, formatDuration(info.TotalSeconds))
 			return s.chatSend(ctx, d.VirtualAgent, d.FromAgent, text, errorOpts)

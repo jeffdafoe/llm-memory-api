@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
@@ -131,6 +132,16 @@ type InvokeOptions struct {
 	SkipCostLimit bool
 	// Retry runs the call under retryWithBackoff (Node's skipRetry: false).
 	Retry bool
+	// AgentID, when set, loads the agent by actor id instead of by name,
+	// and the agent must be virtual (LLM-1286). The dream job finds its
+	// writers by expertise tag; by the time it calls one, a name could have
+	// been renamed or taken by another actor, while the id cannot.
+	AgentID int
+	// DreamBudget refuses the call once the dream job's shared daily
+	// budget is spent (overDreamBudget). The dream job sets it: its calls
+	// skip the per-agent limits, since one dream agent serves every
+	// dreaming account and its own budget would stop all of them together.
+	DreamBudget bool
 }
 
 // InvokeResult is invokeAgent's answer.
@@ -177,35 +188,74 @@ func (s *Service) Invoke(ctx context.Context, agentName string, opts InvokeOptio
 	if !hasMessages && opts.UserMessage == "" {
 		return nil, errors.New("invokeAgent: either userMessage or messages is required")
 	}
-	agent, err := s.LoadAgent(ctx, agentName)
-	if err != nil {
-		return nil, err
-	}
-	if agent == nil {
-		return nil, errors.New("Agent not found: " + agentName)
+	var agent *Agent
+	var err error
+	if opts.AgentID != 0 {
+		agent, err = s.LoadAgentByID(ctx, opts.AgentID)
+		if err != nil {
+			return nil, err
+		}
+		if agent == nil || !agent.Virtual {
+			return nil, errors.New("Virtual agent not found: id " + strconv.Itoa(opts.AgentID))
+		}
+		// The id decides; every later step (limits, usage, the call log)
+		// uses the name the agent has now.
+		agentName = agent.Name
+	} else {
+		agent, err = s.LoadAgent(ctx, agentName)
+		if err != nil {
+			return nil, err
+		}
+		if agent == nil {
+			return nil, errors.New("Agent not found: " + agentName)
+		}
 	}
 	if str(agent.APIKey) == "" || str(agent.Provider) == "" || str(agent.Model) == "" {
 		return nil, errors.New("Agent " + agentName + " missing provider/model/api_key")
 	}
 	provider, model := *agent.Provider, *agent.Model
 
-	if !opts.SkipRateLimit {
-		limited, err := s.IsRateLimited(ctx, agentName, "")
-		if err != nil {
-			return nil, err
+	// gate runs the limits the options leave on, before every attempt:
+	// the rate check and its count together in admit (LLM-1286), then the
+	// agent's cost limit and the shared budget. The admission it returns
+	// (nil when the rate limit is skipped) holds an in-flight slot until
+	// released.
+	gate := func(ctx context.Context) (*admission, error) {
+		var adm *admission
+		if !opts.SkipRateLimit {
+			var err error
+			if adm, err = s.admit(ctx, agentName, ""); err != nil {
+				return nil, err
+			}
 		}
-		if limited {
-			return nil, &RateLimitedError{Agent: agentName}
-		}
-	}
-	if !opts.SkipCostLimit {
-		reason, err := s.isOverCostLimit(ctx, agent)
-		if err != nil {
-			return nil, err
-		}
-		if reason != "" {
+		refuse := func(reason string, err error) (*admission, error) {
+			if adm != nil {
+				adm.refund()
+			}
+			if err != nil {
+				return nil, err
+			}
 			return nil, &OverCostLimitError{Agent: agentName, Reason: reason}
 		}
+		if !opts.SkipCostLimit {
+			if reason, err := s.isOverCostLimit(ctx, agent); err != nil || reason != "" {
+				return refuse(reason, err)
+			}
+		}
+		if opts.DreamBudget {
+			if reason, err := s.overDreamBudget(ctx); err != nil || reason != "" {
+				return refuse(reason, err)
+			}
+		}
+		return adm, nil
+	}
+	firstAdmission, err := gate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if firstAdmission != nil {
+		// Given back when Invoke returns, if no attempt has done so.
+		defer firstAdmission.release()
 	}
 
 	apiKey, err := s.Providers.DecryptAPIKey(*agent.APIKey)
@@ -226,9 +276,12 @@ func (s *Service) Invoke(ctx context.Context, agentName string, opts InvokeOptio
 		system = *opts.SystemPrompt
 	}
 
-	actor, err := s.Actors.RequireByName(ctx, agentName)
-	if err != nil {
-		return nil, err
+	actor := actors.Actor{ID: agent.ActorID, Name: agent.Name}
+	if opts.AgentID == 0 {
+		actor, err = s.Actors.RequireByName(ctx, agentName)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if _, err := s.DB.Exec(ctx, "UPDATE actors SET active_since = NOW(), last_seen = NOW() WHERE id = $1", actor.ID); err != nil {
 		return nil, err
@@ -262,7 +315,7 @@ func (s *Service) Invoke(ctx context.Context, agentName string, opts InvokeOptio
 	start := s.now()
 	var result *providers.Result
 	if opts.Retry {
-		result, err = retryWithBackoff(ctx, s, agentName, callFn, nil)
+		result, err = retryWithBackoff(ctx, s, agentName, gatedAttempts(s, agentName, firstAdmission, gate, callFn), nil)
 	} else {
 		result, err = callFn(ctx)
 	}
@@ -290,11 +343,6 @@ func (s *Service) Invoke(ctx context.Context, agentName string, opts InvokeOptio
 		toolCalls = []providers.ToolCall{}
 	}
 
-	if !opts.SkipRateLimit {
-		if err := s.RecordCall(agentName, ""); err != nil {
-			return nil, err
-		}
-	}
 	cost, err := providers.CalculateCost(provider, model, result.Usage)
 	if err != nil {
 		return nil, err

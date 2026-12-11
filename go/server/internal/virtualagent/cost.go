@@ -91,6 +91,45 @@ func (s *Service) isOverCostLimit(ctx context.Context, a *Agent) (reason string,
 	return "", nil
 }
 
+// DreamBudgetContexts are the usage contexts of the dream job's writers,
+// whose spend dream_daily_budget bounds. The engine's /sim/soul calls also
+// record "soul", so they count toward the budget, though they do not
+// carry DreamBudget (they keep the soul agent's own limits).
+var DreamBudgetContexts = []string{"dream", "soul", "people", "learnings"}
+
+// overDreamBudget checks today's (UTC) spend of DreamBudgetContexts,
+// across every agent, against dream_daily_budget (LLM-1286). reason is
+// empty when it is under, or when the key is missing, empty or not a
+// number. Like the per-agent limit it reads usage recorded after each
+// call, so a call already running is not seen; the dream job makes its
+// calls one at a time, which keeps that overshoot to one call.
+func (s *Service) overDreamBudget(ctx context.Context) (reason string, err error) {
+	raw, err := s.Config.Get("dream_daily_budget")
+	if err != nil {
+		return "", nil
+	}
+	limit := parseFloatJS(raw)
+	if math.IsNaN(limit) {
+		return "", nil
+	}
+	var spent string
+	err = s.DB.QueryRow(ctx,
+		`SELECT COALESCE(SUM(cost), 0)::text
+         FROM virtual_agent_usage
+         WHERE context = ANY($1) AND created_at >= DATE_TRUNC('day', NOW() AT TIME ZONE 'UTC')`, DreamBudgetContexts).Scan(&spent)
+	if err != nil {
+		return "", err
+	}
+	spentToday := parseFloatJS(spent)
+	if spentToday < limit {
+		return "", nil
+	}
+	s.logVA("over-dream-budget", logger.Fields{
+		{Key: "costToday", Value: jsNumber(spentToday)}, {Key: "limit", Value: jsNumber(limit)},
+	})
+	return "Daily dream_daily_budget exceeded ($" + jsutil.ToFixed(spentToday, 4) + " / $" + jsutil.ToFixed(limit, 2) + ")", nil
+}
+
 // orZero is `v || 0` for a provider usage value.
 func orZero(v any) any {
 	if jsutil.Truthy(v) {

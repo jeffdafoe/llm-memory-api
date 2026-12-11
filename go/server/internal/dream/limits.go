@@ -1,0 +1,106 @@
+package dream
+
+import (
+	"math"
+	"sort"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+)
+
+// Spend limits of the dream job (LLM-1286). Its calls skip the per-agent
+// rate and cost limits, because one dream agent serves every dreaming
+// account and its own budget would stop all of them together. Before
+// these limits the spend had no bound: dream_mode is set per agent by its
+// owner, and a day's cost grew with the size of the logs and the number of
+// people in them.
+
+// Every dream-job call carries InvokeOptions.DreamBudget: Invoke refuses
+// it once today's spend of the dream, soul, people and learnings writers,
+// summed across all agents, has reached dream_daily_budget
+// (virtualagent.DreamBudgetContexts).
+
+// Defaults for a missing or unreadable config value.
+const (
+	defaultMaxLogChars       = 200000
+	defaultMaxPeoplePerChunk = 20
+	maxLogCharsConfigKey     = "dream_max_log_chars"
+	maxPeopleConfigKey       = "dream_max_people_per_chunk"
+)
+
+// configCap reads a cap from the config table: fallback when the key is
+// missing or not a number, 0 (no cap) for 0 or less.
+func (j *Job) configCap(key string, fallback int) int {
+	raw, err := j.Config.Get(key)
+	if err != nil {
+		return fallback
+	}
+	n := parseInt10(raw)
+	if math.IsNaN(n) {
+		return fallback
+	}
+	if n <= 0 {
+		return 0
+	}
+	return int(n)
+}
+
+// capLog cuts a day's log to maxChars characters, at the last line break
+// inside the limit when there is one, so a cut never splits a line.
+// maxChars 0 is no cap. cut says whether anything was dropped.
+func capLog(log string, maxChars int) (out string, cut bool) {
+	if maxChars <= 0 || utf8.RuneCountInString(log) <= maxChars {
+		return log, false
+	}
+	// Byte offset of the first character past the limit.
+	end, n := 0, 0
+	for i := range log {
+		if n == maxChars {
+			end = i
+			break
+		}
+		n++
+	}
+	head := log[:end]
+	if nl := strings.LastIndexByte(head, '\n'); nl > 0 {
+		head = head[:nl]
+	}
+	return head, true
+}
+
+// capPeople keeps the max people of a day with the most to write about
+// (ledger lines and speech together), in their first-seen order. Each
+// person is one call to the people writer, and a log can name any number
+// of speakers. max 0 is no cap.
+func capPeople(sections []*personSection, max int) []*personSection {
+	if max <= 0 || len(sections) <= max {
+		return sections
+	}
+	ranked := make([]int, len(sections))
+	for i := range ranked {
+		ranked[i] = i
+	}
+	weight := func(i int) int { return len(sections[i].ledger) + len(sections[i].said) }
+	// SliceStable keeps first-seen order among equal weights, so the
+	// choice is the same every run.
+	sort.SliceStable(ranked, func(a, b int) bool { return weight(ranked[a]) > weight(ranked[b]) })
+	keep := make([]bool, len(sections))
+	for _, i := range ranked[:max] {
+		keep[i] = true
+	}
+	out := make([]*personSection, 0, max)
+	for i, s := range sections {
+		if keep[i] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (j *Job) logCapped(action string, agent, chunkDate string, total, kept int) {
+	j.log(action, logger.Fields{
+		{Key: "agent", Value: agent}, {Key: "chunkDate", Value: chunkDate},
+		{Key: "total", Value: total}, {Key: "kept", Value: kept},
+	})
+}

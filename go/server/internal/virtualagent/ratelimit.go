@@ -26,6 +26,11 @@ type limiter struct {
 	history map[string]*callHistory
 	// scenes: agent -> sceneId -> when it was first counted.
 	scenes map[string]map[string]float64
+	// inFlight: agent -> provider calls admitted and not yet finished
+	// (LLM-1286). The cost limit sums usage recorded after each call, so
+	// calls running at once all see the same total; capping them bounds
+	// how far a burst can go past the budget.
+	inFlight map[string]int
 }
 
 type callHistory struct {
@@ -80,6 +85,8 @@ type RateLimit struct {
 // cooldown_seconds; nil is not set. A set value may be NaN.
 type rateOverrides struct {
 	limit, windowMs, cooldownMs *float64
+	// maxInFlight is the agent's max_in_flight (LLM-1286).
+	maxInFlight *float64
 }
 
 type overrideEntry struct {
@@ -192,10 +199,18 @@ func (s *Service) readRateLimitOverrides(ctx context.Context, agentName string) 
 		return jsutil.Undefined
 	}
 	limit, window, cooldown := member("rate_limit"), member("rate_window_seconds"), member("cooldown_seconds")
-	if isNullish(limit) && isNullish(window) && isNullish(cooldown) {
+	maxInFlight := member("max_in_flight")
+	if isNullish(limit) && isNullish(window) && isNullish(cooldown) && isNullish(maxInFlight) {
 		return nil, nil
 	}
 	o := &rateOverrides{}
+	if !isNullish(maxInFlight) {
+		n, err := parseIntValue(maxInFlight)
+		if err != nil {
+			return nil, err
+		}
+		o.maxInFlight = &n
+	}
 	if !isNullish(limit) {
 		n, err := parseIntValue(limit)
 		if err != nil {
@@ -252,8 +267,15 @@ func (s *Service) IsRateLimited(ctx context.Context, agentName, sceneID string) 
 	l := &s.limiter
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	limited, _ := s.checkLocked(agentName, sceneID, rl, s.nowMs())
+	return limited, nil
+}
 
-	now := s.nowMs()
+// checkLocked is IsRateLimited's check, run with l.mu held. continuing is
+// true when the call belongs to a scene already counted in the window,
+// which passes without a check.
+func (s *Service) checkLocked(agentName, sceneID string, rl RateLimit, now float64) (limited, continuing bool) {
+	l := &s.limiter
 	cutoff := now - rl.WindowMs
 	h := l.historyFor(agentName)
 	for len(h.calls) > 0 && h.calls[0] < cutoff {
@@ -263,7 +285,7 @@ func (s *Service) IsRateLimited(ctx context.Context, agentName, sceneID string) 
 
 	if sceneID != "" {
 		if _, ok := l.scenes[agentName][sceneID]; ok {
-			return false, nil
+			return false, true
 		}
 	}
 	if cooldownSet(h.cooldownUntil) && now < h.cooldownUntil {
@@ -272,7 +294,7 @@ func (s *Service) IsRateLimited(ctx context.Context, agentName, sceneID string) 
 			{Key: "reason", Value: "cooldown"},
 			{Key: "resumesIn", Value: jsutil.NumberString(math.Ceil((h.cooldownUntil-now)/1000)) + "s"},
 		})
-		return true, nil
+		return true, false
 	}
 	if cooldownSet(h.cooldownUntil) && now >= h.cooldownUntil {
 		h.cooldownUntil = 0
@@ -285,9 +307,9 @@ func (s *Service) IsRateLimited(ctx context.Context, agentName, sceneID string) 
 			{Key: "windowSeconds", Value: jsNumber(rl.WindowMs / 1000)},
 			{Key: "cooldownSeconds", Value: jsNumber(rl.CooldownMs / 1000)},
 		})
-		return true, nil
+		return true, false
 	}
-	return false, nil
+	return false, false
 }
 
 // RateLimitResumeSeconds is the seconds until the agent's cooldown lifts,
@@ -318,10 +340,17 @@ func (s *Service) RecordCall(agentName, sceneID string) error {
 	l := &s.limiter
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now := s.nowMs()
+	s.recordLocked(agentName, sceneID, s.nowMs(), window)
+	return nil
+}
+
+// recordLocked is RecordCall's count, run with l.mu held. counted is
+// false when the scene was already counted, so nothing was added.
+func (s *Service) recordLocked(agentName, sceneID string, now, sceneWindow float64) (counted bool) {
+	l := &s.limiter
 	h := l.historyFor(agentName)
 	if sceneID != "" {
-		l.pruneScenes(agentName, now-window)
+		l.pruneScenes(agentName, now-sceneWindow)
 		if l.scenes == nil {
 			l.scenes = map[string]map[string]float64{}
 		}
@@ -329,12 +358,198 @@ func (s *Service) RecordCall(agentName, sceneID string) error {
 			l.scenes[agentName] = map[string]float64{}
 		}
 		if _, ok := l.scenes[agentName][sceneID]; ok {
-			return nil
+			return false
 		}
 		l.scenes[agentName][sceneID] = now
 	}
 	h.calls = append(h.calls, now)
-	return nil
+	return true
+}
+
+// defaultMaxInFlight is the in-flight cap when virtual_agent_max_in_flight
+// is missing or unreadable.
+const defaultMaxInFlight = 4
+
+// maxInFlight is how many provider calls of one agent may run at once: the
+// agent's max_in_flight override, else virtual_agent_max_in_flight, else
+// defaultMaxInFlight. A value under 1 is 1, so a bad setting cannot stop
+// the agent outright.
+func (s *Service) maxInFlight(ctx context.Context, agentName string) float64 {
+	n := math.NaN()
+	if o := s.rateLimitOverrides(ctx, agentName); o != nil && o.maxInFlight != nil {
+		n = *o.maxInFlight
+	} else if v, err := s.configInt("virtual_agent_max_in_flight"); err == nil {
+		n = v
+	}
+	if math.IsNaN(n) {
+		return defaultMaxInFlight
+	}
+	return math.Max(1, n)
+}
+
+// admission is one provider call let through by admit: counted in the
+// rate window and holding one of the agent's in-flight slots until
+// release. Every admission must be released; release is safe to call
+// more than once.
+type admission struct {
+	s     *Service
+	agent string
+	// at is the time admit counted the call; counted is false for a call
+	// that rode on a scene already counted (it added nothing to refund).
+	at      float64
+	counted bool
+	// scene is the sceneId this admission counted first, "" otherwise.
+	scene    string
+	released bool
+}
+
+// admit is the rate check and the count under one lock (LLM-1286). The
+// check used to run before the provider call and the count after it, so
+// calls that started together all passed the check before any of them was
+// counted. It also takes an in-flight slot, refused (as rate-limited)
+// when the agent already has maxInFlight calls running. A call of a scene
+// already counted passes the limit, the cooldown and the in-flight cap, as
+// IsRateLimited lets it through: it is the next step of a tick already
+// running, and stopping it would cut the tick off mid tool-use.
+func (s *Service) admit(ctx context.Context, agentName, sceneID string) (*admission, error) {
+	rl, err := s.EffectiveRateLimit(ctx, agentName)
+	if err != nil {
+		return nil, err
+	}
+	maxInFlight := s.maxInFlight(ctx, agentName)
+
+	l := &s.limiter
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := s.nowMs()
+	limited, continuing := s.checkLocked(agentName, sceneID, rl, now)
+	if limited {
+		return nil, &RateLimitedError{Agent: agentName}
+	}
+	a := &admission{s: s, agent: agentName, at: now}
+	if !continuing {
+		if float64(l.inFlight[agentName]) >= maxInFlight {
+			s.logVA("in-flight-limited", logger.Fields{
+				{Key: "agent", Value: agentName}, {Key: "inFlight", Value: l.inFlight[agentName]},
+				{Key: "maxInFlight", Value: jsNumber(maxInFlight)},
+			})
+			return nil, &RateLimitedError{Agent: agentName}
+		}
+		a.counted = s.recordLocked(agentName, sceneID, now, rl.WindowMs)
+		if a.counted {
+			a.scene = sceneID
+		}
+	}
+	if l.inFlight == nil {
+		l.inFlight = map[string]int{}
+	}
+	l.inFlight[agentName]++
+	return a, nil
+}
+
+// release gives the in-flight slot back. The call stays counted.
+func (a *admission) release() {
+	l := &a.s.limiter
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a.releaseLocked()
+}
+
+func (a *admission) releaseLocked() {
+	if a.released {
+		return
+	}
+	a.released = true
+	l := &a.s.limiter
+	l.inFlight[a.agent]--
+	if l.inFlight[a.agent] <= 0 {
+		delete(l.inFlight, a.agent)
+	}
+}
+
+// refund takes the call back out of the window and releases the slot,
+// for a call that was admitted and then not made (over its cost limit, or
+// no provider could be built). The check used to come before the count, so
+// such a call was never counted; this keeps it that way.
+func (a *admission) refund() {
+	l := &a.s.limiter
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !a.released && a.counted {
+		if h := l.history[a.agent]; h != nil {
+			// Remove the last entry with our timestamp; entries are in time
+			// order, so it is ours or one made in the same millisecond,
+			// which counts the same.
+			for i := len(h.calls) - 1; i >= 0; i-- {
+				if h.calls[i] == a.at {
+					h.calls = append(h.calls[:i], h.calls[i+1:]...)
+					break
+				}
+			}
+		}
+		if a.scene != "" {
+			delete(l.scenes[a.agent], a.scene)
+		}
+		a.counted = false
+	}
+	a.releaseLocked()
+}
+
+// admitWithCost is admit followed by the cost check: an agent over its
+// cost limit gets its admission refunded and an *OverCostLimitError. The
+// cost check reads usage recorded after each call, so it cannot see calls
+// still running; the in-flight cap is what bounds that gap.
+func (s *Service) admitWithCost(ctx context.Context, agent *Agent, sceneID string) (*admission, error) {
+	a, err := s.admit(ctx, agent.Name, sceneID)
+	if err != nil {
+		return nil, err
+	}
+	reason, err := s.isOverCostLimit(ctx, agent)
+	if err != nil {
+		a.refund()
+		return nil, err
+	}
+	if reason != "" {
+		a.refund()
+		return nil, &OverCostLimitError{Agent: agent.Name, Reason: reason}
+	}
+	return a, nil
+}
+
+// gatedAttempts wraps a provider call for retryWithBackoff. The first
+// attempt runs under first, the admission the caller already holds (nil
+// when it holds none); every later attempt passes gate again, the same
+// limits the first one passed. A retry runs minutes to an hour after the
+// first try, so it is a new call that the limits must see; before
+// LLM-1286 retries went out unchecked and uncounted. Each attempt holds
+// its slot only while it runs, not through the backoff sleep. A refused
+// retry fails that attempt like any other error, and the backoff goes on.
+func gatedAttempts[T any](s *Service, agentName string, first *admission, gate func(context.Context) (*admission, error), fn func(context.Context) (T, error)) func(context.Context) (T, error) {
+	attempted := false
+	return func(ctx context.Context) (T, error) {
+		a := first
+		if attempted {
+			var err error
+			if a, err = gate(ctx); err != nil {
+				var zero T
+				s.logVA("retry-refused", logger.Fields{{Key: "agent", Value: agentName}, {Key: "error", Value: err.Error()}})
+				return zero, err
+			}
+		}
+		attempted = true
+		if a != nil {
+			defer a.release()
+		}
+		return fn(ctx)
+	}
+}
+
+// costGate is the gate of the chat and mail paths: admitWithCost for the
+// agent and scene.
+func (s *Service) costGate(agent *Agent, sceneID string) func(context.Context) (*admission, error) {
+	return func(ctx context.Context) (*admission, error) {
+		return s.admitWithCost(ctx, agent, sceneID)
+	}
 }
 
 // jsNumber is a number as JSON.stringify writes it: NaN and the

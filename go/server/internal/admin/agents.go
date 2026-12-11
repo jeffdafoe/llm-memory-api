@@ -17,6 +17,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsonutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/pgbind"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/pgjson"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/sanitize"
@@ -332,6 +333,10 @@ func (rt *Routes) agentsExpertiseSave(w http.ResponseWriter, r *http.Request) er
 		return err
 	}
 	ctx := r.Context()
+	// Owning the agent is not enough for a dream-* tag (LLM-1286).
+	if err := permissions.CheckExpertiseChange(ctx, rt.DB, rt.Admin, httpapi.StateOf(r).ActorID, actor.ID, cleaned); err != nil {
+		return err
+	}
 	var id int
 	err = rt.DB.QueryRow(ctx, "UPDATE actors SET expertise = $1 WHERE id = $2 RETURNING id", string(text), actor.ID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {

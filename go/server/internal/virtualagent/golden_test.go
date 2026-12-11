@@ -268,7 +268,7 @@ type recorder struct {
 // mail had none). They answer from a scenario's rows (no Node golden has
 // any) and stay out of the compared sequence; mail_images_test.go covers
 // them.
-var goOnlyKinds = map[string]bool{"mail-attachments": true}
+var goOnlyKinds = map[string]bool{"mail-attachments": true, "shared-budget": true}
 
 var kinds = []struct {
 	kind string
@@ -278,6 +278,8 @@ var kinds = []struct {
 	{"load-agent", regexp.MustCompile(`SELECT ac\.id AS actor_id, ac\.name AS agent`)},
 	{"rate-overrides", regexp.MustCompile(`SELECT ac\.configuration FROM agent_configuration`)},
 	{"cost-sums", regexp.MustCompile(`SUM\(CASE WHEN created_at`)},
+	// The dream job's daily budget (LLM-1286; Go only).
+	{"shared-budget", regexp.MustCompile(`WHERE context = ANY\(\$1\)`)},
 	{"usage-insert", regexp.MustCompile(`INSERT INTO virtual_agent_usage`)},
 	{"call-insert", regexp.MustCompile(`INSERT INTO virtual_agent_calls`)},
 	{"active-on", regexp.MustCompile(`UPDATE actors SET active_since = NOW\(\)`)},

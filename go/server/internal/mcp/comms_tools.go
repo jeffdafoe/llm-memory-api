@@ -15,6 +15,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsonutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/mail"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/sanitize"
 )
 
@@ -489,6 +490,9 @@ func (s *Server) updateExpertise(ctx context.Context, args *jsutil.Object, c cal
 	}
 	stored, err := jsonutil.Marshal(cleaned)
 	if err != nil {
+		return "", err
+	}
+	if err := permissions.CheckExpertiseChange(ctx, s.DB, s.Admin, c.actorID, c.actorID, cleaned); err != nil {
 		return "", err
 	}
 	if _, err := s.DB.Exec(ctx, "UPDATE actors SET expertise = $1 WHERE id = $2", string(stored), c.actorID); err != nil {
