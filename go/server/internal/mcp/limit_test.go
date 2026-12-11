@@ -144,10 +144,14 @@ func TestLegacyBatchToolCallsAreBounded(t *testing.T) {
 type blockingWriter struct {
 	*httptest.ResponseRecorder
 	gate chan struct{}
-	mu   sync.Mutex
+	// entered closes when the first write starts waiting.
+	entered chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
 }
 
 func (b *blockingWriter) Write(p []byte) (int, error) {
+	b.once.Do(func() { close(b.entered) })
 	<-b.gate
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -187,7 +191,7 @@ func TestLegacyBatchStallsWithASlowClient(t *testing.T) {
 	for k, v := range legacy {
 		r.Header.Set(k, v)
 	}
-	w := &blockingWriter{ResponseRecorder: httptest.NewRecorder(), gate: make(chan struct{})}
+	w := &blockingWriter{ResponseRecorder: httptest.NewRecorder(), gate: make(chan struct{}), entered: make(chan struct{})}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -199,7 +203,9 @@ func TestLegacyBatchStallsWithASlowClient(t *testing.T) {
 		httpapi.WithState(httpapi.ParseJSONBody(inner)).ServeHTTP(w, r)
 	}()
 
-	// Let the batch run as far as it can while the first write is blocked.
+	// Once the first answer is in the blocked write, give the other workers
+	// time to run as far as they can.
+	waitFor(t, w.entered, "the first write")
 	time.Sleep(200 * time.Millisecond)
 	mu.Lock()
 	stalled := finished
@@ -209,9 +215,65 @@ func TestLegacyBatchStallsWithASlowClient(t *testing.T) {
 	}
 
 	close(w.gate)
-	<-done
-	<-workersDone
+	waitFor(t, done, "the handler")
+	waitFor(t, workersDone, "the workers")
 	if n := strings.Count(w.Body.String(), `"text":"done"`); n != calls {
 		t.Fatalf("%d of %d calls answered", n, calls)
+	}
+}
+
+// waitFor fails the test instead of hanging the suite when ch never closes.
+func waitFor(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// Two calls with the same id: the loop ends at the first answer, with the
+// other call still running. That worker drops its answer when it finishes,
+// and every slot comes back (LLM-1284).
+func TestLegacyBatchEarlyExitReturnsTheSlots(t *testing.T) {
+	s, _, _ := testServer(t)
+	var first sync.Once
+	release := make(chan struct{})
+	saved := toolHandlers["read_instructions"]
+	toolHandlers["read_instructions"] = func(_ *Server, _ context.Context, _ *jsutil.Object, _ caller) (string, error) {
+		blocked := false
+		first.Do(func() { blocked = true })
+		if blocked {
+			<-release
+		}
+		return "done", nil
+	}
+	t.Cleanup(func() { toolHandlers["read_instructions"] = saved })
+	workersDone := make(chan struct{})
+	s.callsDone = func() { close(workersDone) }
+
+	call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_instructions"}}`
+	r := httptest.NewRequest("POST", "/mcp", strings.NewReader("["+call+","+call+"]"))
+	for k, v := range legacy {
+		r.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st := httpapi.StateOf(r)
+		st.MCPAgent, st.MCPPermissions = "agent-a", []string{"mcp_read_note"}
+		s.ServeHTTP(w, r)
+	})
+	httpapi.WithState(httpapi.ParseJSONBody(inner)).ServeHTTP(w, r)
+	if n := strings.Count(w.Body.String(), `"text":"done"`); n != 1 {
+		t.Fatalf("%d answers: %s", n, w.Body)
+	}
+
+	close(release)
+	waitFor(t, workersDone, "the workers")
+	s.toolSlots.mu.Lock()
+	left := len(s.toolSlots.agents)
+	s.toolSlots.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("slots still held: %d agents", left)
 	}
 }

@@ -1121,10 +1121,15 @@ func (s *Server) serveLegacy(w http.ResponseWriter, r *http.Request, c caller, b
 		go func(req *jsutil.Object) {
 			defer running.Done()
 			holder := &slotHolder{}
+			// Registered before dispatch, so the slot goes back however the
+			// worker ends; it runs before running.Done, so every slot is back
+			// when the batch's calls are counted finished.
+			defer func() {
+				if holder.release != nil {
+					holder.release()
+				}
+			}()
 			resp, _ := s.dispatch(context.WithValue(ctx, slotHolderKey{}, holder), req, c, false)
-			if holder.release != nil {
-				defer holder.release()
-			}
 			select {
 			case answers <- answer{idKey(req.Value("id")), resp}:
 			case <-abandoned:
