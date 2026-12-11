@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -60,41 +61,51 @@ type rowQuerier interface {
 // It is a plain read with no row lock, so it keeps the lock order at
 // notes.moveFolderLockClass: nothing comes before the folder-move lock.
 func RecheckAccess(ctx context.Context, q rowQuerier, w *Writer, namespace string, op Operation) error {
-	if w == nil {
+	return RecheckAll(ctx, q, w, namespace, op)
+}
+
+// RecheckAll is RecheckAccess for several operations, as RequireAll is for
+// RequireAccess: the refusal names the first op, in the order given, that
+// the writer no longer holds. All of them are decided by one statement, so
+// from one snapshot. One query per op would each see the grants as last
+// committed when it ran (READ COMMITTED), and a grant edit between them
+// could pass a set of flags that no single state of the grants gave. Each
+// op is a column with its own rule, as HasAccess has it per op: the
+// wildcard row or the namespace's row with the op's flag, or a covering
+// share with it.
+func RecheckAll(ctx context.Context, q rowQuerier, w *Writer, namespace string, ops ...Operation) error {
+	if w == nil || len(ops) == 0 {
 		return nil
 	}
 	if w.ActorName != "" && namespace == w.ActorName {
 		return nil
 	}
-	// op is one of three constants, so the column name is safe to build.
-	column := "can_" + string(op)
-	var allowed bool
-	err := q.QueryRow(ctx, `SELECT EXISTS (
+	columns := make([]string, len(ops))
+	allowed := make([]bool, len(ops))
+	dest := make([]any, len(ops))
+	for i, op := range ops {
+		// op is one of three constants, so the column name is safe to build.
+		column := "can_" + string(op)
+		columns[i] = `EXISTS (
             SELECT 1 FROM namespace_permissions
-             WHERE actor_id = $1 AND namespace IN ($2, '`+WildcardNamespace+`') AND `+column+` = true)
+             WHERE actor_id = $1 AND namespace IN ($2, '` + WildcardNamespace + `') AND ` + column + ` = true)
          OR ($3::text IS NOT NULL AND EXISTS (
             SELECT 1 FROM note_permissions
              WHERE owner_namespace = $2
-               AND `+ShareCovers("slug_pattern", "$3::text")+`
+               AND ` + ShareCovers("slug_pattern", "$3::text") + `
                AND (grantee_actor_id = $1 OR grantee_actor_id IS NULL)
                AND revoked_at IS NULL
-               AND `+column+` = true))`,
-		w.ActorID, namespace, w.ShareSlug).Scan(&allowed)
+               AND ` + column + ` = true))`
+		dest[i] = &allowed[i]
+	}
+	err := q.QueryRow(ctx, "SELECT "+strings.Join(columns, ",\n       "),
+		w.ActorID, namespace, w.ShareSlug).Scan(dest...)
 	if err != nil {
 		return err
 	}
-	if !allowed {
-		return AccessGoneError(w.ActorName, namespace, op)
-	}
-	return nil
-}
-
-// RecheckAll is RecheckAccess for each op in turn, as RequireAll is for
-// RequireAccess.
-func RecheckAll(ctx context.Context, q rowQuerier, w *Writer, namespace string, ops ...Operation) error {
-	for _, op := range ops {
-		if err := RecheckAccess(ctx, q, w, namespace, op); err != nil {
-			return err
+	for i, op := range ops {
+		if !allowed[i] {
+			return AccessGoneError(w.ActorName, namespace, op)
 		}
 	}
 	return nil

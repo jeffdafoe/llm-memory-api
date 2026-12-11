@@ -6,6 +6,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/nslock"
 )
 
 // Availability is checkNameAvailability's answer; Reason is set only when
@@ -77,13 +78,18 @@ func namespaceInUse(ctx context.Context, q rowQuerier, name string) (Availabilit
 // when the actor exists. lock_timeout bounds the wait, because every new note
 // write queues behind a waiting LOCK.
 //
-// The lock holds off notes only. A grant or a share written on the name
-// between the SELECT and the commit is not seen. Only an admin's grant or a
-// "/" writer's share can be written on a name no actor holds, and both can
-// already reach the namespace once it is registered, so that gap is
-// accepted.
+// Grants and shares on the name (LLM-1283) are held off by the name's
+// folder-move lock, taken exclusive first (nslock): the grant save and the
+// share create hold it shared, so one in flight commits before the SELECT
+// and is seen, and a later one waits until tx ends and then refuses the
+// name the new actor holds (memory.CheckNamespacesUnowned). The lock comes
+// before the documents lock, as every writer takes the folder-move lock
+// before its other locks; lock_timeout bounds this wait too.
 func ClaimNamespace(ctx context.Context, tx pgx.Tx, name string) (Availability, error) {
 	if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = '5s'"); err != nil {
+		return Availability{}, err
+	}
+	if err := nslock.LockNamespacesExclusive(ctx, tx, name); err != nil {
 		return Availability{}, err
 	}
 	if _, err := tx.Exec(ctx, "LOCK TABLE documents IN SHARE MODE"); err != nil {

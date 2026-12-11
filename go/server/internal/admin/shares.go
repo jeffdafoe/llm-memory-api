@@ -163,6 +163,12 @@ func (rt *ContentRoutes) sharesCreate(w http.ResponseWriter, r *http.Request) er
 	if err := memory.CheckNamespaceOwners(ctx, tx, owners); err != nil {
 		return err
 	}
+	// A name no actor held at the read must still be unowned: a share on
+	// it would otherwise apply to the account that registered it while
+	// this ran (memory.CheckNamespacesUnowned).
+	if err := memory.CheckNamespacesUnowned(ctx, tx, memory.Unowned(owners, owner)...); err != nil {
+		return err
+	}
 	// The caller's write access to the owner namespace, and each flag it
 	// grants, checked again in this transaction under the lock
 	// (permissions.RecheckAccess): a grant the delete removed after the

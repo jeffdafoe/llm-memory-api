@@ -16,6 +16,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/nslock"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
 )
 
@@ -153,10 +154,13 @@ func (rg *rig) expectPhase3(lockedID int, lockedUsed, wantEmail bool, realm *any
 	}
 }
 
-// expectClaim is actors.ClaimNamespace: the documents lock, then the
-// namespace check again; taken finds the namespace in use.
+// expectClaim is actors.ClaimNamespace: the name's folder-move lock
+// exclusive, the documents lock, then the namespace check again; taken
+// finds the namespace in use.
 func (rg *rig) expectClaim(taken bool) {
 	rg.mock.ExpectExec("SET LOCAL lock_timeout = '5s'").WillReturnResult(pgxmock.NewResult("SET", 0))
+	rg.mock.ExpectExec(`SELECT pg_advisory_xact_lock\(\$1, hashtext\(\$2\)\)`).WithArgs(nslock.MoveFolderLockClass, "newcomer").
+		WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	rg.mock.ExpectExec("LOCK TABLE documents IN SHARE MODE").WillReturnResult(pgxmock.NewResult("LOCK TABLE", 0))
 	rows := pgxmock.NewRows([]string{"?column?"}).AddRow(taken)
 	rg.mock.ExpectQuery(`SELECT EXISTS \(SELECT 1 FROM documents WHERE namespace`).WithArgs("newcomer").WillReturnRows(rows)

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/notes"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
@@ -115,9 +117,12 @@ var moveRoutes = []moveRoute{
 // "shared") needs read and delete there as well as write, on every path.
 func TestMoveNeedsReadAndDeleteOnTheSource(t *testing.T) {
 	ctx := context.Background()
-	bodies := map[string]string{
-		"out":    `{"namespace":"shared","slug":"notes/m-victim","new_slug":"notes/stolen","new_namespace":"grantee"}`,
-		"rename": `{"namespace":"shared","slug":"notes/m-victim","new_slug":"public/m-victim"}`,
+	moves := []struct {
+		kind, body           string
+		destination, newSlug string
+	}{
+		{"out", `{"namespace":"shared","slug":"notes/m-victim","new_slug":"notes/stolen","new_namespace":"grantee"}`, "grantee", "notes/stolen"},
+		{"rename", `{"namespace":"shared","slug":"notes/m-victim","new_slug":"public/m-victim"}`, "shared", "public/m-victim"},
 	}
 	grants := []struct {
 		name             string
@@ -130,22 +135,24 @@ func TestMoveNeedsReadAndDeleteOnTheSource(t *testing.T) {
 		{"read, write and delete", true, true, true, true},
 	}
 	for _, route := range moveRoutes {
-		for kind, body := range bodies {
+		for _, m := range moves {
 			for _, g := range grants {
-				t.Run(route.name+"/"+kind+"/"+g.name, func(t *testing.T) {
+				t.Run(route.name+"/"+m.kind+"/"+g.name, func(t *testing.T) {
 					fx := newFenceFixture(t)
 					scopeGrant(t, fx, "shared", g.read, g.write, g.del)
-					a := route.run(ctx, fx, body)
+					a := route.run(ctx, fx, m.body)
 					left := countFor(t, fx.pool, `SELECT count(*) FROM documents WHERE namespace = $1 AND slug = 'notes/m-victim' AND deleted_at IS NULL`, "shared")
+					landed := countFor(t, fx.pool, `SELECT count(*) FROM documents WHERE namespace = $1 AND slug = '`+m.newSlug+`'`, m.destination)
+					chunks := countFor(t, fx.pool, `SELECT count(*) FROM memory_chunks WHERE namespace = $1 AND source_file = '`+m.newSlug+`'`, m.destination)
 					if g.wantOK {
-						if a.status != http.StatusOK || left != 0 {
-							t.Fatalf("want the move: %d %s, %d left at the source", a.status, a.text, left)
+						if a.status != http.StatusOK || left != 0 || landed != 1 || chunks != 1 {
+							t.Fatalf("want the move: %d %s, %d left at the source, %d notes and %d chunks at the destination", a.status, a.text, left, landed, chunks)
 						}
 						return
 					}
 					forbidden(t, "move", a)
-					if left != 1 {
-						t.Fatalf("refused move took the note away: %d left", left)
+					if left != 1 || landed != 0 || chunks != 0 {
+						t.Fatalf("refused move changed something: %d left at the source, %d notes and %d chunks at the destination", left, landed, chunks)
 					}
 				})
 			}
@@ -199,6 +206,7 @@ func TestMovePrefixNeedsReadAndDelete(t *testing.T) {
 		mcpReal   = `{"namespace":"shared","from_prefix":"notes/","to_prefix":"public/"}`
 	)
 	underOld := `SELECT count(*) FROM documents WHERE namespace = $1 AND slug LIKE 'notes/%' AND deleted_at IS NULL`
+	underNew := `SELECT count(*) FROM documents WHERE namespace = $1 AND slug LIKE 'public/%' AND deleted_at IS NULL`
 	cases := []struct {
 		name             string
 		read, write, del bool
@@ -231,8 +239,41 @@ func TestMovePrefixNeedsReadAndDelete(t *testing.T) {
 			if strings.Contains(a.text, "m-victim") {
 				t.Fatalf("refusal names a slug: %s", a.text)
 			}
-			if left != 2 {
-				t.Fatalf("refused folder move moved notes: %d left under the prefix", left)
+			if landed := countFor(t, fx.pool, underNew, "shared"); left != 2 || landed != 0 {
+				t.Fatalf("refused folder move moved notes: %d left under the old prefix, %d under the new", left, landed)
+			}
+		})
+	}
+}
+
+// A folder move that would overwrite a note at its destination needs
+// delete: without it the move is refused and the destination stays live.
+func TestMovePrefixOverwriteNeedsDelete(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name   string
+		del    bool
+		wantOK bool
+	}{
+		{"no delete", false, false},
+		{"delete", true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fx := newFenceFixture(t)
+			seed(t, fx.pool, `INSERT INTO documents (namespace, slug, title, content) VALUES ('shared', 'public/m-victim', 'Old', 'old text')`)
+			scopeGrant(t, fx, "shared", true, true, c.del)
+			a := adminAnswer(ctx, fx, fx.content.Namespaces, func(c *ContentRoutes) func(http.ResponseWriter, *http.Request) error { return c.notesMovePrefix },
+				`{"namespace":"shared","old_prefix":"notes/","new_prefix":"public/","overwrite_slugs":["public/m-victim"]}`)
+			old := countFor(t, fx.pool, `SELECT count(*) FROM documents WHERE namespace = $1 AND slug = 'public/m-victim' AND content = 'old text' AND deleted_at IS NULL`, "shared")
+			if c.wantOK {
+				if a.status != http.StatusOK || old != 0 {
+					t.Fatalf("want the overwrite: %d %s, old note live %d", a.status, a.text, old)
+				}
+				return
+			}
+			forbidden(t, "overwrite", a)
+			if old != 1 {
+				t.Fatalf("refused overwrite took the destination: %d live", old)
 			}
 		})
 	}
@@ -271,5 +312,48 @@ func TestRealmChangeClearsOtherViewersVisibility(t *testing.T) {
 	}
 	if ok, err := fx.rt.Visibility.CanSee(ctx, granteeID, 5); err != nil || !ok {
 		t.Fatalf("after: grantee sees victim = %v, %v (stale cache)", ok, err)
+	}
+	// And back: the grantee's set, cached with the victim in it, loses the
+	// victim at once when the overlap goes.
+	r = requestAs(`{"agent":"victim","realms":["x"]}`, 2, "admin")
+	if err := runHandler(ctx, fx.rt.agentsUpdate, r); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := fx.rt.Visibility.CanSee(ctx, granteeID, 5); err != nil || ok {
+		t.Fatalf("back: grantee sees victim = %v, %v (stale cache)", ok, err)
+	}
+}
+
+// countingQuerier counts the statements RecheckAll runs.
+type countingQuerier struct {
+	pgx.Tx
+	n int
+}
+
+func (q *countingQuerier) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	q.n++
+	return q.Tx.QueryRow(ctx, sql, args...)
+}
+
+// RecheckAll decides every flag in one statement, so from one snapshot of
+// the grants, and names the first one missing.
+func TestRecheckAllIsOneStatement(t *testing.T) {
+	fx := newFenceFixture(t)
+	ctx := context.Background()
+	scopeGrant(t, fx, "shared", true, true, false)
+	tx, err := fx.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	q := &countingQuerier{Tx: tx}
+	w := &permissions.Writer{ActorID: granteeID, ActorName: granteeName}
+	err = permissions.RecheckAll(ctx, q, w, "shared", permissions.MoveSourceOps...)
+	if err == nil || !strings.Contains(err.Error(), "no longer has delete access") || q.n != 1 {
+		t.Fatalf("want one statement and a refusal for delete: %d statements, %v", q.n, err)
+	}
+	q.n = 0
+	if err := permissions.RecheckAll(ctx, q, w, "shared", permissions.Write, permissions.Read); err != nil || q.n != 1 {
+		t.Fatalf("want one statement and no refusal: %d statements, %v", q.n, err)
 	}
 }
