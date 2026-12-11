@@ -10,10 +10,12 @@ package mcp
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -55,6 +57,9 @@ type Server struct {
 	// Stdout takes the connect log lines (Node's console.log); nil is
 	// os.Stdout.
 	Stdout io.Writer
+
+	// toolSlots bounds each agent's concurrent tool calls (limit.go).
+	toolSlots agentSlots
 
 	// callsDone, for tests, runs once every tool call of a 2025-era POST has
 	// finished and its worker has exited.
@@ -147,6 +152,19 @@ func (s *Server) callTool(ctx context.Context, c caller, name string, args any) 
 	if !ok {
 		return errorResult("No handler for tool: " + name), nil
 	}
+
+	// Taken before the first query, so a call waiting for a slot holds no
+	// database connection. ctx is detached with toolTimeout, so a wait ends
+	// at the latest when the call would have timed out anyway.
+	release, err := s.toolSlots.acquire(ctx, c.agent)
+	if err != nil {
+		if errors.Is(err, errToolCallQueueFull) {
+			return errorResult("Error: " + err.Error()), nil
+		}
+		return errorResult("Error: timed out waiting for a free tool-call slot (at most " +
+			strconv.Itoa(maxAgentToolCalls) + " run at once per agent)"), nil
+	}
+	defer release()
 
 	// Signup funnel (LLM-734): a real tool call counts as use, stamped before
 	// the tool runs so one that fails still counts.

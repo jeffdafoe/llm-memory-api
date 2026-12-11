@@ -47,7 +47,17 @@ var imageTypes = map[string]string{"image/png": "png", "image/jpeg": "jpeg"}
 const (
 	MaxImageSide   = 4096
 	MaxImagePixels = 12_000_000
+	// MaxMessagePixels bounds the pixels of all of one message's images
+	// together (LLM-1284): eight images at the per-image limit would decode
+	// to several hundred MB.
+	MaxMessagePixels = 24_000_000
 )
+
+// decodeSlots bounds how many images the whole server decodes at once
+// (LLM-1284). A full decode of a 12 MP image allocates about 48 MB, so
+// parallel sends could otherwise exhaust the VPS's memory. It is a buffered
+// channel used as a semaphore: a send takes a slot, a receive frees it.
+var decodeSlots = make(chan struct{}, 2)
 
 // Attachment is one image a sender attaches.
 type Attachment struct {
@@ -92,12 +102,13 @@ func ParseAttachments(raw json.RawMessage) ([]Attachment, error) {
 }
 
 // validateAttachments checks the count, the total size, each filename and
-// that each one's bytes are the image type it says it is.
-func validateAttachments(list []Attachment) error {
+// that each one's bytes are the image type it says it is. Every header is
+// read, and the total pixels checked, before any image is decoded.
+func validateAttachments(ctx context.Context, list []Attachment) error {
 	if len(list) > MaxAttachments {
 		return badRequest(fmt.Sprintf("At most %d attachments per message", MaxAttachments))
 	}
-	total := 0
+	total, totalPixels := 0, 0
 	for i, a := range list {
 		if a.Filename == "" || len(a.Filename) > 255 || strings.ContainsAny(a.Filename, "/\\\x00") {
 			return badRequest(fmt.Sprintf("attachments[%d].filename must be a plain file name of at most 255 bytes", i))
@@ -113,29 +124,54 @@ func validateAttachments(list []Attachment) error {
 		if total > MaxAttachmentBytes {
 			return badRequest(fmt.Sprintf("Attachments total more than %d bytes", MaxAttachmentBytes))
 		}
-		if err := checkImage(a.Data, format); err != nil {
+		pixels, err := checkImageHeader(a.Data, format)
+		if err != nil {
+			return badRequest(fmt.Sprintf("attachments[%d] (%s): %s", i, a.Filename, err))
+		}
+		totalPixels += pixels
+		if totalPixels > MaxMessagePixels {
+			return badRequest(fmt.Sprintf("Attachments total more than %d pixels", MaxMessagePixels))
+		}
+	}
+	for i, a := range list {
+		if err := decodeImage(ctx, a.Data); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
 			return badRequest(fmt.Sprintf("attachments[%d] (%s): %s", i, a.Filename, err))
 		}
 	}
 	return nil
 }
 
-// checkImage proves the bytes are a whole image of the format: the header
-// first (the format, and dimensions within the limits), then a full decode,
-// which catches a file cut short after its header.
-func checkImage(data []byte, format string) error {
+// checkImageHeader reads the image's header only: the format, and
+// dimensions within the limits. It returns the pixel count.
+func checkImageHeader(data []byte, format string) (int, error) {
 	conf, got, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		return fmt.Errorf("not a readable image (%v)", err)
+		return 0, fmt.Errorf("not a readable image (%v)", err)
 	}
 	if got != format {
-		return fmt.Errorf("the data is %s, not %s", got, format)
+		return 0, fmt.Errorf("the data is %s, not %s", got, format)
 	}
 	if conf.Width <= 0 || conf.Height <= 0 || conf.Width > MaxImageSide || conf.Height > MaxImageSide ||
 		conf.Width*conf.Height > MaxImagePixels {
-		return fmt.Errorf("%dx%d is outside the limits (at most %d a side, %d pixels)",
+		return 0, fmt.Errorf("%dx%d is outside the limits (at most %d a side, %d pixels)",
 			conf.Width, conf.Height, MaxImageSide, MaxImagePixels)
 	}
+	return conf.Width * conf.Height, nil
+}
+
+// decodeImage decodes the whole image, which catches a file cut short after
+// its header, holding one of decodeSlots while it does. A wait for a slot
+// ends with ctx.
+func decodeImage(ctx context.Context, data []byte) error {
+	select {
+	case decodeSlots <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-decodeSlots }()
 	if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
 		return fmt.Errorf("the image does not decode (%v)", err)
 	}

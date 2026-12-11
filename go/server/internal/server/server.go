@@ -112,7 +112,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 	// answered through HandleDirectChat, which sends its reply as chat.
 	chatService := &chat.Service{
 		DB: conn, Actors: actorCache, Log: log, Events: bc, Agents: vaService,
-		Notifier: notifier,
+		Notifier: notifier, Superadmin: admin.IsSuperadmin,
 	}
 	vaService.Chat = chatService
 	discussions := &discussion.Service{DB: conn, Config: store, Actors: actorCache, Log: log, Notifier: notifier}
