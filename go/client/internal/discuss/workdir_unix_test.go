@@ -14,7 +14,7 @@ func TestEnsurePrivateDirNarrowsMode(t *testing.T) {
 	if err := os.Mkdir(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnsurePrivateDir(dir); err != nil {
+	if _, err := EnsurePrivateDir(dir); err != nil {
 		t.Fatal(err)
 	}
 	info, _ := os.Stat(dir)
@@ -48,7 +48,7 @@ func TestEnsurePrivateDirRefusesSymlinkToFile(t *testing.T) {
 	if err := os.Symlink(file, link); err != nil {
 		t.Skip("symlinks unavailable")
 	}
-	if err := EnsurePrivateDir(link); err == nil {
+	if _, err := EnsurePrivateDir(link); err == nil {
 		t.Fatal("symlink to a file accepted")
 	}
 }
@@ -57,7 +57,7 @@ func TestEnsurePrivateDirRefusesOtherWritableDir(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "discuss-4")
 	os.Mkdir(dir, 0700)
 	os.Chmod(dir, 0777) // Chmod: Mkdir's mode is cut by the umask
-	if err := EnsurePrivateDir(dir); err == nil {
+	if _, err := EnsurePrivateDir(dir); err == nil {
 		t.Fatal("a dir writable by others was accepted")
 	}
 }
@@ -68,14 +68,14 @@ func TestEnsurePrivateDirRefusesReplaceableAncestor(t *testing.T) {
 	shared := filepath.Join(t.TempDir(), "shared")
 	os.Mkdir(shared, 0700)
 	os.Chmod(shared, 0777)
-	err := EnsurePrivateDir(filepath.Join(shared, "llm", "discuss-5"))
+	_, err := EnsurePrivateDir(filepath.Join(shared, "llm", "discuss-5"))
 	if err == nil || !strings.Contains(err.Error(), "sticky") {
 		t.Fatalf("work dir under a replaceable parent accepted: %v", err)
 	}
 
 	// The same parent with the sticky bit (like /tmp) is fine
 	os.Chmod(shared, 0777|os.ModeSticky)
-	if err := EnsurePrivateDir(filepath.Join(shared, "llm2", "discuss-5")); err != nil {
+	if _, err := EnsurePrivateDir(filepath.Join(shared, "llm2", "discuss-5")); err != nil {
 		t.Fatalf("sticky parent refused: %v", err)
 	}
 }
@@ -101,5 +101,30 @@ func TestWritePollScriptReplacesPlantedSymlink(t *testing.T) {
 	info, err := os.Lstat(paths.PollScript)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0700 {
 		t.Fatalf("poll.sh not a fresh 0700 file: %v %v", info.Mode(), err)
+	}
+}
+
+// An alias under a parent anyone can write to (no sticky bit) could be
+// re-pointed after the check. EnsurePrivateDir must hand back the real
+// private dir it checked, not the alias.
+func TestEnsurePrivateDirReturnsRealPathNotAlias(t *testing.T) {
+	base := t.TempDir()
+	private := filepath.Join(base, "private")
+	os.Mkdir(private, 0700)
+	shared := filepath.Join(base, "shared")
+	os.Mkdir(shared, 0700)
+	os.Chmod(shared, 0777)
+	alias := filepath.Join(shared, "alias")
+	if err := os.Symlink(private, alias); err != nil {
+		t.Skip("symlinks unavailable")
+	}
+
+	got, err := EnsurePrivateDir(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := filepath.EvalSymlinks(private)
+	if got != want {
+		t.Fatalf("got %q, want the real path %q", got, want)
 	}
 }

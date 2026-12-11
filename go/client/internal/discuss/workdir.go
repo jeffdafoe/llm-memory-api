@@ -27,9 +27,14 @@ func DefaultWorkDirBase() string {
 // it was only readable by others. Anything else is refused, because
 // another user could replace the files the transport and subagent rely on.
 // The platform-specific checks live in workdir_unix.go / workdir_other.go.
-func EnsurePrivateDir(dir string) error {
+//
+// It returns the path that was checked: on Unix the absolute path with
+// every symlink resolved. Callers must use that path, not dir, so that a
+// symlink in dir that changes after the check can't redirect later reads
+// and writes.
+func EnsurePrivateDir(dir string) (string, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("create %s: %w", dir, err)
+		return "", fmt.Errorf("create %s: %w", dir, err)
 	}
 	return verifyPrivateDir(dir)
 }

@@ -8,7 +8,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -17,15 +20,30 @@ import (
 // status and JSON body for a path; calls records every path requested.
 type fakeAPI struct {
 	route func(path string) (int, string)
+	mu    sync.Mutex // the fake server's handler runs on its own goroutines
 	calls []string
+}
+
+// Calls returns a copy of the paths requested so far.
+func (f *fakeAPI) Calls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
 }
 
 // newTestProxy builds a proxy whose API client talks to a fake memory API.
 func newTestProxy(t *testing.T, route func(path string) (int, string)) (*ProxyServer, *fakeAPI) {
+	return newTestProxyIn(t, t.TempDir(), route)
+}
+
+// newTestProxyIn is newTestProxy with the work dir chosen by the caller.
+func newTestProxyIn(t *testing.T, workDir string, route func(path string) (int, string)) (*ProxyServer, *fakeAPI) {
 	t.Helper()
 	fake := &fakeAPI{route: route}
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fake.mu.Lock()
 		fake.calls = append(fake.calls, r.URL.Path)
+		fake.mu.Unlock()
 		status, body := fake.route(r.URL.Path)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
@@ -37,7 +55,7 @@ func newTestProxy(t *testing.T, route func(path string) (int, string)) (*ProxySe
 	client := NewAPIClient(api.URL, "home", "unused", logger)
 	client.token = "session" // skip Login: Post only needs a token set
 
-	paths := InitPaths(t.TempDir())
+	paths := InitPaths(workDir)
 	convergence := NewConvergence([]string{"home", "work"}, 20, logger, paths)
 	proxy, err := NewProxyServer(client, 7, "home", convergence, paths, logger, time.Now())
 	if err != nil {
@@ -88,8 +106,8 @@ func TestProxyRejectsMissingOrWrongToken(t *testing.T) {
 			t.Errorf("token %q: got %d, want 401", token, rec.Code)
 		}
 	}
-	if len(fake.calls) != 0 {
-		t.Errorf("API was called for unauthenticated requests: %v", fake.calls)
+	if calls := fake.Calls(); len(calls) != 0 {
+		t.Errorf("API was called for unauthenticated requests: %v", calls)
 	}
 }
 
@@ -108,7 +126,7 @@ func TestProxyRejectsOriginHeader(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("got %d, want 403", rec.Code)
 	}
-	if len(fake.calls) != 0 {
+	if len(fake.Calls()) != 0 {
 		t.Errorf("API was called for a request with an Origin header")
 	}
 }
@@ -120,7 +138,7 @@ func TestProxyRejectsLargeBody(t *testing.T) {
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("got %d, want 413", rec.Code)
 	}
-	if len(fake.calls) != 0 {
+	if len(fake.Calls()) != 0 {
 		t.Errorf("API was called for an oversized body")
 	}
 }
@@ -153,23 +171,52 @@ func TestProxyBodyReadDeadline(t *testing.T) {
 	}
 }
 
-// The prompt tells the subagent to send the token with `curl -H @file`.
-// Check that real curl does that against the proxy (skipped without curl).
-func TestProxyAcceptsCurlHeaderFile(t *testing.T) {
-	curl, err := exec.LookPath("curl")
-	if err != nil {
+// Render the real prompt template into a work dir whose path has a space,
+// take its /pending curl command, and run it with bash and real curl, with
+// HTTP(S)_PROXY pointing at a dead port. It must reach the proxy directly
+// (--noproxy) and authenticate with the header file. Skipped without
+// bash and curl.
+func TestPromptCurlCommandReachesProxy(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil || strings.Contains(strings.ToLower(bash), `\system32\`) {
+		t.Skip("no Unix-style bash (the System32 one is WSL's)")
+	}
+	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("curl not installed")
 	}
-	p, _ := newTestProxy(t, always(200))
-	p.Start()
-	out, err := exec.Command(curl, "-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", "POST",
-		p.URL()+"/status", "-H", "@"+p.paths.ProxyHeaderFile,
-		"-H", "Content-Type: application/json", "-d", "{}").Output()
+	tpl, err := os.ReadFile(filepath.Join("..", "..", "cmd", "discuss", "discussion-prompt.tpl"))
 	if err != nil {
-		t.Fatalf("curl: %v", err)
+		t.Fatal(err)
 	}
-	if string(out) != "200" {
-		t.Fatalf("curl got HTTP %s, want 200", out)
+
+	workDir := filepath.Join(t.TempDir(), "work dir")
+	os.Mkdir(workDir, 0700)
+	p, fake := newTestProxyIn(t, workDir, always(200))
+	p.Start()
+
+	cfg := DefaultConfig()
+	cfg.Agent = "home"
+	cfg.WorkDir = workDir
+	prompt, err := GeneratePrompt(cfg, p.paths, 1, p.URL(), NewLogger(""), string(tpl))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmdLine := regexp.MustCompile("`(curl [^`]*/pending [^`]*)`").FindStringSubmatch(prompt)
+	if cmdLine == nil {
+		t.Fatal("no /pending curl command in the rendered prompt")
+	}
+
+	cmd := exec.Command(bash, "-c", cmdLine[1])
+	cmd.Env = append(os.Environ(), "HTTP_PROXY=http://127.0.0.1:9", "http_proxy=http://127.0.0.1:9", "ALL_PROXY=http://127.0.0.1:9")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s\n%v: %s", cmdLine[1], err, out)
+	}
+	if !strings.Contains(string(out), "open_votes") {
+		t.Fatalf("%s\nunexpected output: %s", cmdLine[1], out)
+	}
+	if calls := fake.Calls(); len(calls) != 1 || calls[0] != "/discussion/pending" {
+		t.Fatalf("API calls %v, want one /discussion/pending", calls)
 	}
 }
 
@@ -205,12 +252,16 @@ func TestVoteActivityTrackedOnlyOnSuccess(t *testing.T) {
 			p.convergence.ExchangesSinceLastVote = 5
 			rec := serve(p, c.path, c.body, nil)
 
-			if fake.calls[len(fake.calls)-1] != c.wantCall {
-				t.Fatalf("%s: last API call %v, want %s", c.name, fake.calls, c.wantCall)
+			calls := fake.Calls()
+			if len(calls) == 0 || calls[len(calls)-1] != c.wantCall {
+				t.Fatalf("%s: API calls %v, want last %s", c.name, calls, c.wantCall)
 			}
-			want := 5
+			want, wantCode := 5, http.StatusBadGateway
 			if apiStatus == http.StatusOK {
-				want = 0
+				want, wantCode = 0, http.StatusOK
+			}
+			if rec.Code != wantCode {
+				t.Errorf("%s, API %d: proxy answered %d, want %d", c.name, apiStatus, rec.Code, wantCode)
 			}
 			if got := p.convergence.ExchangesSinceLastVote; got != want {
 				t.Errorf("%s, API %d (proxy %d): counter %d, want %d", c.name, apiStatus, rec.Code, got, want)

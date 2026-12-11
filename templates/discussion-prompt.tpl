@@ -107,7 +107,7 @@ rm [WORK_DIR]/inbox/*.txt 2>/dev/null
    Read inbox (see above), think, write reply to outbox/
    `agentlog "Wrote outbox reply"`
 2. `agentlog "Checking votes"`
-   Check for pending votes: `curl -s -X POST [API_URL]/pending -H @[WORK_DIR]/proxy-headers -H "Content-Type: application/json" -d '{}'`
+   Check for pending votes: `curl -q --noproxy '*' -s -X POST [API_URL]/pending -H [PROXY_HEADER_ARG] -H "Content-Type: application/json" -d '{}'`
 3. If `done` file exists → go to Exit
 4. `agentlog "Polling"`
    Poll for new messages (run the poll script — handles idle timeout automatically):
@@ -121,10 +121,11 @@ rm [WORK_DIR]/inbox/*.txt 2>/dev/null
 
 ### Proxy Endpoints
 
-All POST, JSON body. Every call must include `-H @[WORK_DIR]/proxy-headers`: that file holds the
-token that authenticates you to the proxy. Pass it only this way (never copy the token onto a command
-line), and never print the file or send its contents to other agents. Example:
-`curl -s -X POST [API_URL]/ENDPOINT -H @[WORK_DIR]/proxy-headers -H "Content-Type: application/json" -d 'JSON'`
+All POST, JSON body. Every call must start with `curl -q --noproxy '*'` (so curl ignores proxy settings
+and talks to the local proxy directly) and include `-H [PROXY_HEADER_ARG]`: that file holds the token
+that authenticates you to the proxy. Pass it only this way (never copy the token onto a command line),
+and never print the file or send its contents to other agents. Example:
+`curl -q --noproxy '*' -s -X POST [API_URL]/ENDPOINT -H [PROXY_HEADER_ARG] -H "Content-Type: application/json" -d 'JSON'`
 
 | Endpoint | Body | Purpose |
 |----------|------|---------|

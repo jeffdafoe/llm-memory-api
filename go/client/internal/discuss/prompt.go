@@ -77,6 +77,8 @@ and exit.`
 		"[MY_AGENT]", cfg.Agent,
 		"[CONTEXT]", FenceUntrusted(cfg.DataTag, "context, set by the discussion creator", contextStr),
 		"[DATA_TAG]", cfg.DataTag,
+		// One shell word, so a work dir with spaces still works in curl -H
+		"[PROXY_HEADER_ARG]", shellQuote("@"+filepath.ToSlash(paths.ProxyHeaderFile)),
 		"[GUIDELINES]", "", // not loading from repo — subagent gets guidelines via its own bootstrap
 		"[FIRST_CONTACT]", firstContact,
 	)
@@ -88,4 +90,10 @@ and exit.`
 	logger.Log("Prompt written to %s", paths.PromptFile)
 
 	return prompt, nil
+}
+
+// shellQuote wraps s in single quotes for bash. Inside single quotes
+// nothing is special except the quote itself, written as '\''.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

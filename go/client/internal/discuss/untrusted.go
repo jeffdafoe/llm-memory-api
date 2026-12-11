@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"unicode"
 )
 
 // The subagent that runs a discussion has the Bash tool, and any registered
@@ -21,13 +22,15 @@ import (
 // make its own text look like it came from the transport. The prompt
 // template tells the subagent how to treat these blocks.
 
-// SingleLine replaces control characters (newlines included) with spaces.
+// SingleLine replaces control characters (newlines included, and the
+// Unicode line and paragraph separators) with spaces.
 // It is for server-supplied values printed outside a fenced block, such as
 // the sender name in an inbox file's "From:" line: a sender name with a
 // line break could otherwise add lines that look like transport text.
 func SingleLine(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		// IsControl covers C0, DEL and C1 (so U+0085 NEL too)
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
 			return ' '
 		}
 		return r

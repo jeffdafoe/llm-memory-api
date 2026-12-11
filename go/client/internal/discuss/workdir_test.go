@@ -27,7 +27,7 @@ func TestSetWorkDirUsesConfiguredBase(t *testing.T) {
 
 func TestEnsurePrivateDirCreatesNested(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "a", "discuss-3")
-	if err := EnsurePrivateDir(dir); err != nil {
+	if _, err := EnsurePrivateDir(dir); err != nil {
 		t.Fatal(err)
 	}
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
@@ -40,7 +40,7 @@ func TestEnsurePrivateDirRefusesFile(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnsurePrivateDir(file); err == nil {
+	if _, err := EnsurePrivateDir(file); err == nil {
 		t.Fatal("a plain file was accepted as a work dir")
 	}
 }

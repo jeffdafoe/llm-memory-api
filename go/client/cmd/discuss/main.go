@@ -207,18 +207,22 @@ func runTransport(cfg *discuss.Config, command string, discussionID int) {
 
 	// Set workDir now that we have the discussion ID
 	cfg.SetWorkDir(discussionID)
-	paths := discuss.InitPaths(cfg.WorkDir)
 
 	// Check the base dir and discuss-N before writing anything into them:
 	// both must be ours (see EnsurePrivateDir), or another user could swap
-	// poll.sh, which the subagent runs.
-	for _, dir := range []string{filepath.Dir(cfg.WorkDir), cfg.WorkDir} {
-		if err := discuss.EnsurePrivateDir(dir); err != nil {
-			fmt.Fprintf(os.Stderr, "Work dir: %s\n", err)
-			client.Logout()
-			os.Exit(1)
-		}
+	// poll.sh, which the subagent runs. EnsurePrivateDir returns the real
+	// (symlink-free) path it checked, and only that path is used from here
+	// on, so a symlink changed after the check can't redirect anything.
+	base, err := discuss.EnsurePrivateDir(filepath.Dir(cfg.WorkDir))
+	if err == nil {
+		cfg.WorkDir, err = discuss.EnsurePrivateDir(filepath.Join(base, filepath.Base(cfg.WorkDir)))
 	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Work dir: %s\n", err)
+		client.Logout()
+		os.Exit(1)
+	}
+	paths := discuss.InitPaths(cfg.WorkDir)
 	logger.SetLogFile(paths.LogFile)
 
 	dataTag, err := discuss.NewDataTag()
@@ -338,7 +342,9 @@ func runLauncher(cfg *discuss.Config, command string, opts *options) {
 	if workDir == "" {
 		workDir = discuss.DefaultWorkDirBase()
 	}
-	if err := discuss.EnsurePrivateDir(workDir); err != nil {
+	// Use the checked real path from here on (see runTransport)
+	workDir, err := discuss.EnsurePrivateDir(workDir)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "Work dir: %s\n", err)
 		os.Exit(1)
 	}
