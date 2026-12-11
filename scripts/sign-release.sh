@@ -215,9 +215,14 @@ toolchain=$(awk '$1 == "toolchain" { print $2 }' "$src/go/client/go.mod")
 export GOENV=off GOWORK=off
 
 # release-archive checks an archive's members and takes the binary out the
-# way the self-update does. It is built from this checkout, not the tag.
+# way the self-update does. It is built from this checkout, not the tag,
+# with exactly the toolchain its own go.mod names (LLM-1305): a toolchain
+# line alone is only a minimum, and GOTOOLCHAIN=local would build it with
+# whatever Go is installed.
+checker_toolchain=$(awk '$1 == "toolchain" { print $2 }' "$script_dir/release-archive/go.mod")
+[[ $checker_toolchain =~ ^go[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "scripts/release-archive/go.mod has no toolchain line (go1.X.Y)"
 mkdir "$work/archives" "$work/ci" "$work/local"
-(cd "$script_dir/release-archive" && env -u GOFLAGS go build -o "$work/release-archive.exe" . </dev/null) || die "could not build scripts/release-archive"
+(cd "$script_dir/release-archive" && env -u GOFLAGS GOTOOLCHAIN="$checker_toolchain" go build -o "$work/release-archive.exe" . </dev/null) || die "could not build scripts/release-archive with $checker_toolchain"
 
 # The archives goreleaser makes (.goreleaser.yml: builds goos x goarch,
 # archives name_template), .zip for Windows and .tar.gz otherwise. The
