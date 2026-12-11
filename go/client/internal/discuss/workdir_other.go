@@ -8,6 +8,11 @@ import (
 	"path/filepath"
 )
 
+// checkLinks does nothing on Windows; see verifyPrivateDir.
+func checkLinks(dir string) error {
+	return nil
+}
+
 // verifyPrivateDir only checks that the path is a directory and returns
 // it as an absolute path. On Windows the default per-user cache dir
 // (%LocalAppData%) is already private through its ACL, and Unix owner and

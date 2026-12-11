@@ -70,7 +70,8 @@ and exit.`
 	replacer := strings.NewReplacer(
 		"[OTHER_AGENTS]", otherAgentsStr,
 		"[TOPIC]", FenceUntrusted(cfg.DataTag, "topic, set by the discussion creator", cfg.Topic),
-		"[WORK_DIR]", workDir,
+		"[WORK_DIR]", workDir, // for display only; shell snippets use [WORK_DIR_SH]
+		"[WORK_DIR_SH]", shellQuote(workDir),
 		"[DISCUSSION_ID]", fmt.Sprintf("%d", discussionID),
 		"[API_URL]", proxyURL,
 		"[API_KEY]", "", // proxy handles auth

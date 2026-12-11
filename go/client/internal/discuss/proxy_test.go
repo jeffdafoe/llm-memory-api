@@ -2,6 +2,7 @@ package discuss
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -171,11 +172,34 @@ func TestProxyBodyReadDeadline(t *testing.T) {
 	}
 }
 
-// Render the real prompt template into a work dir whose path has a space,
-// take its /pending curl command, and run it with bash and real curl, with
-// HTTP(S)_PROXY pointing at a dead port. It must reach the proxy directly
-// (--noproxy) and authenticate with the header file. Skipped without
-// bash and curl.
+// runBash runs a rendered prompt snippet with bash, with a deadline and
+// with proxy variables set to a dead port and NO_PROXY cleared, so only
+// curl's own --noproxy can make a request go direct.
+func runBash(t *testing.T, bash, script string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bash, "-c", script)
+	for _, kv := range os.Environ() {
+		name := strings.ToUpper(strings.SplitN(kv, "=", 2)[0])
+		if name == "NO_PROXY" || name == "HTTP_PROXY" || name == "HTTPS_PROXY" || name == "ALL_PROXY" {
+			continue
+		}
+		cmd.Env = append(cmd.Env, kv)
+	}
+	cmd.Env = append(cmd.Env, "HTTP_PROXY=http://127.0.0.1:9", "http_proxy=http://127.0.0.1:9", "ALL_PROXY=http://127.0.0.1:9")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s\n%v: %s", script, err, out)
+	}
+	return string(out)
+}
+
+// Render the real prompt template into a work dir whose path has a space
+// and an apostrophe, and run its shell snippets with bash: the /pending
+// curl command (with real curl, proxy variables pointing at a dead port:
+// it must go direct via --noproxy and authenticate with the header file),
+// the inbox read-and-delete block, and poll.sh. Skipped without bash/curl.
 func TestPromptCurlCommandReachesProxy(t *testing.T) {
 	bash, err := exec.LookPath("bash")
 	if err != nil || strings.Contains(strings.ToLower(bash), `\system32\`) {
@@ -189,7 +213,7 @@ func TestPromptCurlCommandReachesProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	workDir := filepath.Join(t.TempDir(), "work dir")
+	workDir := filepath.Join(t.TempDir(), "work dir's")
 	os.Mkdir(workDir, 0700)
 	p, fake := newTestProxyIn(t, workDir, always(200))
 	p.Start()
@@ -206,17 +230,38 @@ func TestPromptCurlCommandReachesProxy(t *testing.T) {
 		t.Fatal("no /pending curl command in the rendered prompt")
 	}
 
-	cmd := exec.Command(bash, "-c", cmdLine[1])
-	cmd.Env = append(os.Environ(), "HTTP_PROXY=http://127.0.0.1:9", "http_proxy=http://127.0.0.1:9", "ALL_PROXY=http://127.0.0.1:9")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("%s\n%v: %s", cmdLine[1], err, out)
-	}
-	if !strings.Contains(string(out), "open_votes") {
+	if out := runBash(t, bash, cmdLine[1]); !strings.Contains(out, "open_votes") {
 		t.Fatalf("%s\nunexpected output: %s", cmdLine[1], out)
 	}
 	if calls := fake.Calls(); len(calls) != 1 || calls[0] != "/discussion/pending" {
 		t.Fatalf("API calls %v, want one /discussion/pending", calls)
+	}
+
+	// Inbox read-and-delete block
+	inboxBlock := regexp.MustCompile("(?s)```bash\n(for f in [^\n]*/inbox/[^\n]*\nrm [^\n]*)\n```").FindStringSubmatch(prompt)
+	if inboxBlock == nil {
+		t.Fatal("no inbox block in the rendered prompt")
+	}
+	os.MkdirAll(p.paths.Inbox, 0700)
+	os.WriteFile(filepath.Join(p.paths.Inbox, "5.txt"), []byte("From: work\nhello"), 0600)
+	if out := runBash(t, bash, inboxBlock[1]); !strings.Contains(out, "hello") {
+		t.Fatalf("%s\ninbox not read: %s", inboxBlock[1], out)
+	}
+	if files := p.paths.ReadInboxFiles(); len(files) != 0 {
+		t.Fatalf("inbox not cleared: %v", files)
+	}
+
+	// poll.sh, run the way the prompt says, sees the done file
+	pollCmd := regexp.MustCompile("bash ('[^`\\n]*/poll\\.sh)").FindStringSubmatch(prompt)
+	if pollCmd == nil {
+		t.Fatal("no poll command in the rendered prompt")
+	}
+	if err := p.paths.WritePollScript(workDir); err != nil {
+		t.Fatal(err)
+	}
+	p.paths.WriteDone("concluded")
+	if out := runBash(t, bash, "bash "+pollCmd[1]); !strings.Contains(out, "DONE") {
+		t.Fatalf("poll.sh output %q, want DONE", out)
 	}
 }
 

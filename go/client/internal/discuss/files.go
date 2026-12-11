@@ -162,8 +162,9 @@ func (p *Paths) CheckOutbox() (string, bool) {
 // uses to wait for new inbox messages or control signals. The subagent
 // runs this file, so it is written with WritePrivateFile.
 func (p *Paths) WritePollScript(workDir string) error {
-	// Use forward slashes for bash compatibility on Windows
-	wd := filepath.ToSlash(workDir)
+	// Forward slashes for bash on Windows; quoted so a path with spaces or
+	// quotes stays one word (the globs after it stay unquoted on purpose)
+	wd := shellQuote(filepath.ToSlash(workDir))
 	script := fmt.Sprintf(`#!/bin/bash
 # Poll for new inbox messages, done file, or idle timeout.
 # Outputs: NEW_MESSAGES, DONE, or IDLE_TIMEOUT

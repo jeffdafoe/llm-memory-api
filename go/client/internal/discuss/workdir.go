@@ -33,10 +33,40 @@ func DefaultWorkDirBase() string {
 // symlink in dir that changes after the check can't redirect later reads
 // and writes.
 func EnsurePrivateDir(dir string) (string, error) {
+	// Check the symlinks in dir before MkdirAll too, so nothing is created
+	// through a link that someone else chose, then again for links that
+	// appeared in between.
+	if err := checkLinks(dir); err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", fmt.Errorf("create %s: %w", dir, err)
 	}
+	if err := checkLinks(dir); err != nil {
+		return "", err
+	}
 	return verifyPrivateDir(dir)
+}
+
+// EnsurePrivateSubdir creates name directly inside base, which must be a
+// path EnsurePrivateDir returned, and checks it the same way. The child
+// must be a plain directory: a symlink there (say discuss-N pointing at
+// another of the user's directories) is refused, not followed, so the
+// transport never chmods or writes into a directory it didn't create.
+func EnsurePrivateSubdir(base, name string) (string, error) {
+	path := filepath.Join(base, name)
+	// Mkdir doesn't follow an existing symlink: it just reports "exists"
+	if err := os.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
+		return "", fmt.Errorf("create %s: %w", path, err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("stat %s: %w", path, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%s is not a plain directory (a symlink?); refusing to use it", path)
+	}
+	return EnsurePrivateDir(path)
 }
 
 // WritePrivateFile replaces path with a new file holding data. It removes

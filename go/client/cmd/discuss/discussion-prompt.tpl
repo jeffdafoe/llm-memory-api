@@ -81,7 +81,7 @@ Proxy URL: [API_URL]
 
 Define this helper at the start of your session:
 ```bash
-agentlog() { echo "[$(date +%H:%M:%S)] $*" >> [WORK_DIR]/subagent.log; }
+agentlog() { echo "[$(date +%H:%M:%S)] $*" >> [WORK_DIR_SH]/subagent.log; }
 ```
 
 Use `agentlog` to log your activity — the transport monitors this file for diagnostics.
@@ -95,8 +95,8 @@ A transport process relays messages via files. The proxy handles auth with the A
 
 Read and delete inbox in one call:
 ```bash
-for f in [WORK_DIR]/inbox/*.txt; do [ -f "$f" ] && echo "=== $f ===" && cat "$f"; done
-rm [WORK_DIR]/inbox/*.txt 2>/dev/null
+for f in [WORK_DIR_SH]/inbox/*.txt; do [ -f "$f" ] && echo "=== $f ===" && cat "$f"; done
+rm -f [WORK_DIR_SH]/inbox/*.txt
 ```
 
 ### Your Loop
@@ -112,11 +112,11 @@ rm [WORK_DIR]/inbox/*.txt 2>/dev/null
 4. `agentlog "Polling"`
    Poll for new messages (run the poll script — handles idle timeout automatically):
    ```bash
-   bash [WORK_DIR]/poll.sh
+   bash [WORK_DIR_SH]/poll.sh
    ```
    - `NEW_MESSAGES` → go to step 1
    - `DONE` → go to Exit
-   - `IDLE_TIMEOUT` → `echo "idle" > [WORK_DIR]/idle-timeout` → go to Exit
+   - `IDLE_TIMEOUT` → `echo "idle" > [WORK_DIR_SH]/idle-timeout` → go to Exit
 5. Go to step 1
 
 ### Proxy Endpoints
@@ -143,7 +143,7 @@ When discussion reaches a natural conclusion:
 1. Write final summary message to outbox (conclusions, action items, open items)
 2. Propose conclude vote: `type: "conclude"`
 3. Cast your own yes vote, wait for others
-4. When passed: call `/conclude`, then `echo "concluded" > [WORK_DIR]/done` → Exit
+4. When passed: call `/conclude`, then `echo "concluded" > [WORK_DIR_SH]/done` → Exit
 
 If another participant proposes conclude: cast yes if you agree, no if not.
 

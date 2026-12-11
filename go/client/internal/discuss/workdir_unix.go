@@ -6,8 +6,68 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
+
+// checkLinks walks dir's components from the root. A component that is a
+// symlink decides where the work dir really is, so it must be owned by us
+// or root, and the directory holding it must be one that nobody else can
+// change (checkChain); otherwise whoever could plant or replace the link
+// could steer the transport into another directory, even one of ours that
+// passes every later check. Components that don't exist yet end the walk.
+func checkLinks(dir string) error {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("resolve %s: %w", dir, err)
+	}
+	uid := os.Getuid()
+	cur := "/"
+	for _, comp := range strings.Split(abs, "/") {
+		if comp == "" {
+			continue
+		}
+		cur = filepath.Join(cur, comp)
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", cur, err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return fmt.Errorf("cannot read the owner of %s", cur)
+		}
+		if int(st.Uid) != uid && st.Uid != 0 {
+			return fmt.Errorf("%s is a symlink owned by uid %d; refusing to follow it", cur, st.Uid)
+		}
+		parent, err := filepath.EvalSymlinks(filepath.Dir(cur))
+		if err != nil {
+			return fmt.Errorf("resolve %s: %w", filepath.Dir(cur), err)
+		}
+		if err := checkChain(parent, uid); err != nil {
+			return fmt.Errorf("%s is a symlink in a directory other users could change: %w", cur, err)
+		}
+	}
+	return nil
+}
+
+// checkChain runs checkAncestor on path and on each of its parents up to
+// the root. path must have no symlinks in it.
+func checkChain(path string, uid int) error {
+	for p := path; ; p = filepath.Dir(p) {
+		if err := checkAncestor(p, uid); err != nil {
+			return err
+		}
+		if p == filepath.Dir(p) {
+			return nil // reached "/"
+		}
+	}
+}
 
 // verifyPrivateDir resolves dir to its real path (absolute, no symlinks)
 // and checks that nobody but the current user can change that path or
@@ -49,13 +109,8 @@ func verifyPrivateDir(dir string) (string, error) {
 		return "", fmt.Errorf("%s is writable by other users (mode %v); remove it or run chmod 700 on it after checking its contents", real, info.Mode().Perm())
 	}
 
-	for parent := filepath.Dir(real); ; parent = filepath.Dir(parent) {
-		if err := checkAncestor(parent, uid); err != nil {
-			return "", err
-		}
-		if parent == filepath.Dir(parent) {
-			break // reached "/"
-		}
+	if err := checkChain(filepath.Dir(real), uid); err != nil {
+		return "", err
 	}
 
 	if info.Mode().Perm()&0077 != 0 {

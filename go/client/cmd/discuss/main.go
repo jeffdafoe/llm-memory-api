@@ -210,12 +210,13 @@ func runTransport(cfg *discuss.Config, command string, discussionID int) {
 
 	// Check the base dir and discuss-N before writing anything into them:
 	// both must be ours (see EnsurePrivateDir), or another user could swap
-	// poll.sh, which the subagent runs. EnsurePrivateDir returns the real
-	// (symlink-free) path it checked, and only that path is used from here
-	// on, so a symlink changed after the check can't redirect anything.
+	// poll.sh, which the subagent runs. On Unix, EnsurePrivateDir returns
+	// the real (symlink-free) path it checked and only that path is used
+	// from here on, and discuss-N must be a plain directory, not a link.
+	// (Windows: the path is only made absolute; see workdir_other.go.)
 	base, err := discuss.EnsurePrivateDir(filepath.Dir(cfg.WorkDir))
 	if err == nil {
-		cfg.WorkDir, err = discuss.EnsurePrivateDir(filepath.Join(base, filepath.Base(cfg.WorkDir)))
+		cfg.WorkDir, err = discuss.EnsurePrivateSubdir(base, filepath.Base(cfg.WorkDir))
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Work dir: %s\n", err)
@@ -342,7 +343,7 @@ func runLauncher(cfg *discuss.Config, command string, opts *options) {
 	if workDir == "" {
 		workDir = discuss.DefaultWorkDirBase()
 	}
-	// Use the checked real path from here on (see runTransport)
+	// Use the checked path from here on (see runTransport)
 	workDir, err := discuss.EnsurePrivateDir(workDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Work dir: %s\n", err)
