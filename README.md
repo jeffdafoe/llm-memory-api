@@ -235,11 +235,11 @@ Package registries, npm above all, are a routine supply-chain attack path. The p
 
 These checks watch the code and its dependencies:
 
-- **[Aikido Security](https://www.aikido.dev)** is connected to the repository through GitHub and scans the code and its dependencies.
-- **[CodeQL](https://codeql.github.com)** analyzes the Go server and client tools, the admin UI's JavaScript and the GitHub Actions workflows, on each pull request, each push to `main` and once a week (`.github/workflows/codeql.yml`).
-- **[govulncheck](https://go.dev/doc/security/vuln/)** runs in CI for the server and the client tools. It checks the Go standard library and the module dependencies for known vulnerabilities, and fails when the code reaches one. A finding in the standard library means raising the toolchain line in `go.mod`.
+- **[Aikido Security](https://www.aikido.dev)** scans the repository through its GitHub connection.
+- **[CodeQL](https://codeql.github.com)** analyzes the Go server and client tools, the admin UI's JavaScript and the GitHub Actions workflows, on pull requests to `main`, each push to `main` and once a week (`.github/workflows/codeql.yml`).
+- **[govulncheck](https://go.dev/doc/security/vuln/)** runs in CI for the server and the client tools. It checks the Go standard library and the module dependencies for known vulnerabilities, and fails when the code reaches one. A finding in the standard library means raising the toolchain line in `go.mod`, which sets the Go version CI uses.
 - **[Socket](https://socket.dev)**'s GitHub app flags malicious and risky packages in the dependency changes of a pull request.
-- **[Dependabot](https://docs.github.com/en/code-security/dependabot)** opens updates for the npm packages, the Go modules and the GitHub Actions, which are pinned to commit SHAs. A weekly workflow (`.github/workflows/stale-pins.yml`) also checks the Go toolchain version, PostgreSQL and Node.js major lines near end of life, Go modules with a newer major version, Dependabot pull requests that wait for a person, and client tool changes on `main` that no release ships yet.
+- **[Dependabot](https://docs.github.com/en/code-security/dependabot)** opens updates for the npm packages, the Go modules and the GitHub Actions, which are pinned to commit SHAs. A weekly workflow (`.github/workflows/stale-pins.yml`) also checks the Go toolchain version, PostgreSQL and Node.js major lines near end of life, Go modules whose next major version exists, Dependabot pull requests that wait for a person, and client tool changes on `main` that no release ships yet.
 
 ## Questions
 
