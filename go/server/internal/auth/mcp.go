@@ -112,8 +112,10 @@ func (m *MCPAuth) verifyHMAC(ctx context.Context, token string) (actors.OAuthHol
 	if err != nil {
 		return actors.OAuthHolder{}, hmacNo, err
 	}
-	// A token of any other shape cannot match, so it costs no query.
-	if len(provided) != hmacHexLen {
+	// A token of any other shape cannot match, so it costs no query. With no
+	// secret, anyone can compute every account's token, so none is valid
+	// (LLM-1288).
+	if len(provided) != hmacHexLen || secret == "" {
 		return actors.OAuthHolder{}, hmacNo, nil
 	}
 	holder, found, err := actors.OAuthHolderByName(ctx, m.DB, agent)

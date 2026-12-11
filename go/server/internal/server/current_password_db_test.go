@@ -33,7 +33,8 @@ func newProofFixture(t *testing.T) *accountFixture {
 	// root may share everyone's notes, and bob reads norma's.
 	fx.exec(`INSERT INTO namespace_permissions (actor_id, namespace, can_read, can_write, can_delete) VALUES
 	    (1, '/', true, true, true), (3, 'norma', true, false, false)`)
-	fx.exec(`INSERT INTO config (key, value) VALUES ('mcp_oauth_bearer_secret', 'test-secret'), ('open_registration', 'false')
+	fx.exec(`INSERT INTO config (key, value) VALUES ('mcp_oauth_bearer_secret', 'test-secret'), ('open_registration', 'false'),
+	    ('virtual_agent_encryption_key', 'test-key')
 	    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
 	fx.addSession(4, auth.SessionKindAPI, "boss-agent")
 	return fx
@@ -49,7 +50,7 @@ func (fx *accountFixture) stored() string {
 	    (SELECT string_agg(concat_ws(':', actor_id, namespace, can_read, can_write, can_delete), ',' ORDER BY actor_id, namespace) FROM namespace_permissions),
 	    (SELECT string_agg(concat_ws(':', owner_namespace, slug_pattern, grantee_actor_id), ',' ORDER BY id) FROM note_permissions),
 	    (SELECT string_agg(id::text, ',' ORDER BY id) FROM sessions),
-	    (SELECT value FROM config WHERE key = 'mcp_oauth_bearer_secret'))`).Scan(&text); err != nil {
+	    (SELECT string_agg(value, ',' ORDER BY key) FROM config WHERE key IN ('mcp_oauth_bearer_secret', 'virtual_agent_encryption_key')))`).Scan(&text); err != nil {
 		fx.t.Fatal(err)
 	}
 	return text
@@ -82,6 +83,13 @@ func TestCurrentPasswordNeededDB(t *testing.T) {
 		{"superadmin shares another account's notes", "root-token", rootPassword, "/admin/shares/create",
 			`"owner_namespace":"norma","slug_pattern":"notes/","grantee_actor_id":3`},
 		{"superadmin changes the signing secret", "root-token", rootPassword, "/admin/config/update", `"key":"mcp_oauth_bearer_secret","value":"known"`},
+		// LLM-1288: an overwrite of the encryption key loses every stored
+		// provider key, and any new admin permission outlives the session.
+		{"superadmin changes the encryption key", "root-token", rootPassword, "/admin/config/update", `"key":"virtual_agent_encryption_key","value":"known"`},
+		{"superadmin gives a normal account a permission", "root-token", rootPassword, "/admin/actors/admin-permissions/save",
+			`"actor_id":3,"permissions":[{"resource":"notes","action":"read"}]`},
+		{"superadmin adds one permission to those an account has", "root-token", rootPassword, "/admin/actors/admin-permissions/save",
+			`"actor_id":2,"permissions":[{"resource":"notes","action":"delete"},{"resource":"comms","action":"delete"},{"resource":"config","action":"write"},{"resource":"agents","action":"write"},{"resource":"actors","action":"write"}]`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fx := newProofFixture(t)
@@ -111,7 +119,11 @@ func TestCurrentPasswordNotNeededDB(t *testing.T) {
 		{"root-token", "/admin/agents/reset-passphrase", `{"agent":"roots-agent"}`},
 		{"root-token", "/admin/agents/reset-passphrase", `{"agent":"bob"}`},
 		{"root-token", "/admin/actors/password", `{"actor_id":3,"password":"a brand new password"}`},
-		{"root-token", "/admin/actors/admin-permissions/save", `{"actor_id":3,"permissions":[{"resource":"notes","action":"read"}]}`},
+		// The same permissions again, or fewer, add nothing.
+		{"root-token", "/admin/actors/admin-permissions/save",
+			`{"actor_id":2,"permissions":[{"resource":"config","action":"write"},{"resource":"notes","action":"delete"},{"resource":"comms","action":"delete"},{"resource":"agents","action":"write"}]}`},
+		{"root-token", "/admin/actors/admin-permissions/save",
+			`{"actor_id":2,"permissions":[{"resource":"notes","action":"delete"},{"resource":"config","action":"write"},{"resource":"agents","action":"write"}]}`},
 		{"root-token", "/admin/actors/permissions/save", `{"actor_id":3,"permissions":[{"namespace":"norma","can_read":true}]}`},
 		{"root-token", "/admin/actors/permissions/save", `{"actor_id":3,"permissions":[]}`},
 		{"root-token", "/admin/shares/create", `{"owner_namespace":"root","slug_pattern":"notes/","grantee_actor_id":3}`},
@@ -130,12 +142,18 @@ func TestCurrentPasswordNotNeededDB(t *testing.T) {
 func TestCurrentPasswordGivesNoPermissionDB(t *testing.T) {
 	fx := newProofFixture(t)
 	before := fx.stored()
-	for _, c := range []struct{ path, body string }{
-		{"/admin/actors/admin-permissions/save", `"actor_id":2,"permissions":[{"resource":"*","action":"*"}]`},
-		{"/admin/actors/password", `"actor_id":4,"password":"a brand new password"`},
-		{"/admin/config/update", `"key":"mcp_oauth_bearer_secret","value":"known"`},
+	for _, c := range []struct {
+		path, body string
+		status     int
+	}{
+		{"/admin/actors/admin-permissions/save", `"actor_id":2,"permissions":[{"resource":"*","action":"*"}]`, 403},
+		// boss is hidden from norma, so it reads as missing (LLM-1288).
+		{"/admin/actors/password", `"actor_id":4,"password":"a brand new password"`, 404},
+		{"/admin/config/update", `"key":"mcp_oauth_bearer_secret","value":"known"`, 403},
+		// norma holds config:write, which is not enough for a secret (LLM-1288).
+		{"/admin/config/update", `"key":"virtual_agent_encryption_key","value":"known"`, 403},
 	} {
-		fx.want("norma-token", c.path, `{`+c.body+`,"current_password":"`+oldPassword+`"}`, 403)
+		fx.want("norma-token", c.path, `{`+c.body+`,"current_password":"`+oldPassword+`"}`, c.status)
 		fx.want("boss-agent", c.path, `{`+c.body+`,"current_password":"anything"}`, 401)
 	}
 	fx.want("norma-token", "/admin/agents/reset-passphrase", `{"agent":"boss","current_password":"`+oldPassword+`"}`, 404)

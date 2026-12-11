@@ -187,10 +187,12 @@ func (rt *Routes) actorsAdminPermissionsSave(w http.ResponseWriter, r *http.Requ
 	}
 	// Also when the account is a superadmin already: one that is losing the
 	// permission right now would get it back.
-	if seen["*:*"] {
+	proven := false
+	if seen["*:*"] || f.Truthy("current_password") {
 		if ok, err := rt.requirePassword(w, r, f); !ok {
 			return err
 		}
+		proven = true
 	}
 
 	// One transaction, where Node ran the delete and each insert on their
@@ -202,8 +204,23 @@ func (rt *Routes) actorsAdminPermissionsSave(w http.ResponseWriter, r *http.Requ
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, "DELETE FROM admin_permissions WHERE actor_id = $1", actorID); err != nil {
+	if ok, err := lockActorRow(ctx, w, tx, actorID); !ok {
 		return err
+	}
+	rows, err := tx.Query(ctx, "DELETE FROM admin_permissions WHERE actor_id = $1 RETURNING resource, action", actorID)
+	if err != nil {
+		return err
+	}
+	before, err := pgx.CollectRows(rows, pgx.RowToStructByPos[adminPermission])
+	if err != nil {
+		return err
+	}
+	// Any permission the account did not have needs the password, not only
+	// *:*: config:write or actors:write given from a stolen session would
+	// outlive it (LLM-1288). What the account had is known only here, in the
+	// transaction; the deferred Rollback undoes the delete.
+	if !proven && addsAdminPermission(before, validated) {
+		return passwordNeeded(w)
 	}
 	for _, p := range validated {
 		if _, err := tx.Exec(ctx, "INSERT INTO admin_permissions (actor_id, resource, action) VALUES ($1, $2, $3)", actorID, p.Resource, p.Action); err != nil {
@@ -233,6 +250,38 @@ func (rt *Routes) actorsAdminPermissionsSave(w http.ResponseWriter, r *http.Requ
 		resp.UpdatedPermissions = &perms
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, resp)
+}
+
+// lockActorRow locks the actor's row for the rest of the transaction, so that
+// two saves that replace one actor's set of rows run one after the other.
+// Without it, a save whose DELETE waits on another save's delete skips the
+// rows that save inserts: in READ COMMITTED a waiting DELETE re-checks only
+// the rows it saw, and answers success with the other save's rows still there
+// (LLM-1288). The lock is its own statement, so the DELETE after it takes its
+// snapshot once the other save has committed. NO KEY UPDATE, not UPDATE: it
+// does not block rows that only reference the actor. An actor deleted since
+// the handler found it answers 404.
+func lockActorRow(ctx context.Context, w http.ResponseWriter, tx pgx.Tx, actorID int) (bool, error) {
+	err := tx.QueryRow(ctx, "SELECT id FROM actors WHERE id = $1 FOR NO KEY UPDATE", actorID).Scan(new(int))
+	if errors.Is(err, pgx.ErrNoRows) {
+		httpapi.WriteError(w, http.StatusNotFound, "NOT_FOUND", "Actor not found")
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// addsAdminPermission reports whether after holds a pair that before lacks.
+func addsAdminPermission(before, after []adminPermission) bool {
+	held := map[adminPermission]bool{}
+	for _, p := range before {
+		held[p] = true
+	}
+	for _, p := range after {
+		if !held[p] {
+			return true
+		}
+	}
+	return false
 }
 
 // actorDeleteSteps are the per-actor statements of actors/delete, in
@@ -398,12 +447,21 @@ func (rt *Routes) actorsDelete(w http.ResponseWriter, r *http.Request) error {
 	}
 	var name string
 	err := rt.DB.QueryRow(r.Context(), "SELECT id, name FROM actors WHERE id = $1", actorID).Scan(new(int), &name)
-	if errors.Is(err, pgx.ErrNoRows) {
+	found := err == nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	// A hidden actor answers the same 404 as a missing one, not the 403
+	// below (LLM-1288).
+	if found {
+		found, err = rt.Visibility.CanSee(r.Context(), httpapi.StateOf(r).ActorID, actorID)
+		if err != nil {
+			return err
+		}
+	}
+	if !found {
 		httpapi.WriteError(w, http.StatusNotFound, "NOT_FOUND", "Actor not found")
 		return nil
-	}
-	if err != nil {
-		return err
 	}
 	if ok, err := rt.RequireOwnershipID(w, r, actorID); !ok {
 		return err
