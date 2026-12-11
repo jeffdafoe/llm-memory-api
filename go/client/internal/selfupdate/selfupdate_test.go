@@ -62,6 +62,7 @@ type fakeGitHub struct {
     out             bytes.Buffer
     replaced        *replaceCall
     archiveRequests atomic.Int32
+    latestRequests  atomic.Int32
 }
 
 // startFakeGitHub serves release under archiveName and points the package
@@ -86,6 +87,7 @@ func startFakeGitHub(t *testing.T, archiveName string, release fakeRelease) *fak
         tagName = "v" + testNewVersion
     }
     mux.HandleFunc("/repos/"+owner+"/"+repo+"/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+        fake.latestRequests.Add(1)
         json.NewEncoder(w).Encode(releaseResponse{TagName: tagName, Assets: assets})
     })
     mux.HandleFunc("/download/"+archiveName, func(w http.ResponseWriter, r *http.Request) {
@@ -337,6 +339,51 @@ func TestCheckSameVersionIsQuiet(t *testing.T) {
     assertNoArchiveRequest(t, fake)
 }
 
+// Build metadata does not change the version's precedence, so a release
+// that differs only in it is the same version: quiet, no download.
+func TestCheckBuildMetadataOnlyIsQuiet(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, "1.2.3+build.2")
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+        tagName:   "v1.2.3+build.2",
+    })
+    Version = "1.2.3+build.1"
+
+    Check(testBinary)
+
+    if fake.replaced != nil || fake.out.Len() != 0 {
+        t.Fatalf("replaced=%v, output %q; want no update and no output", fake.replaced != nil, &fake.out)
+    }
+    assertNoArchiveRequest(t, fake)
+}
+
+// A running version that is not a semantic version (a custom -X stamp)
+// skips the check before asking GitHub anything.
+func TestCheckSkipsWhenRunningVersionIsNotAVersion(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, testNewVersion)
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+    })
+    Version = "custom"
+
+    Check(testBinary)
+
+    if fake.replaced != nil {
+        t.Fatalf("binary was replaced; output:\n%s", &fake.out)
+    }
+    if !strings.Contains(fake.out.String(), "running version vcustom is not a semantic version") {
+        t.Fatalf("output does not say why the check was skipped:\n%s", &fake.out)
+    }
+    if n := fake.latestRequests.Load(); n != 0 {
+        t.Fatalf("latest release was requested %d times; want 0", n)
+    }
+    assertNoArchiveRequest(t, fake)
+}
+
 // A tag that is not a semantic version cannot be ordered, so it is not
 // installed.
 func TestCheckRefusesTagThatIsNotAVersion(t *testing.T) {
@@ -353,34 +400,36 @@ func TestCheckRefusesTagThatIsNotAVersion(t *testing.T) {
     assertNoArchiveRequest(t, fake)
 }
 
-func TestIsNewer(t *testing.T) {
+func TestCompareVersions(t *testing.T) {
     cases := []struct {
         candidate, current string
-        want               bool
+        want               int
         wantErr            bool
     }{
-        {"1.1.0", "1.0.0", true, false},
-        {"1.0.0", "1.0.0", false, false},
-        {"0.9.0", "1.0.0", false, false},
+        {"1.1.0", "1.0.0", 1, false},
+        {"1.0.0", "1.0.0", 0, false},
+        {"0.9.0", "1.0.0", -1, false},
         // Numeric, not string, order.
-        {"1.10.0", "1.9.0", true, false},
-        {"1.9.0", "1.10.0", false, false},
+        {"1.10.0", "1.9.0", 1, false},
+        {"1.9.0", "1.10.0", -1, false},
         // A pre-release comes before its release.
-        {"1.7.0", "1.7.0-rc1", true, false},
-        {"1.7.0-rc1", "1.7.0", false, false},
-        {"1.7.0-rc2", "1.7.0-rc1", true, false},
-        {"nightly", "1.0.0", false, true},
-        {"1.1.0", "custom", false, true},
-        {"", "1.0.0", false, true},
+        {"1.7.0", "1.7.0-rc1", 1, false},
+        {"1.7.0-rc1", "1.7.0", -1, false},
+        {"1.7.0-rc2", "1.7.0-rc1", 1, false},
+        // Build metadata does not count.
+        {"1.2.3+build.2", "1.2.3+build.1", 0, false},
+        {"nightly", "1.0.0", 0, true},
+        {"1.1.0", "custom", 0, true},
+        {"", "1.0.0", 0, true},
     }
     for _, c := range cases {
-        got, err := isNewer(c.candidate, c.current)
+        got, err := compareVersions(c.candidate, c.current)
         if (err != nil) != c.wantErr {
-            t.Errorf("isNewer(%q, %q) error = %v, want error %v", c.candidate, c.current, err, c.wantErr)
+            t.Errorf("compareVersions(%q, %q) error = %v, want error %v", c.candidate, c.current, err, c.wantErr)
             continue
         }
         if got != c.want {
-            t.Errorf("isNewer(%q, %q) = %v, want %v", c.candidate, c.current, got, c.want)
+            t.Errorf("compareVersions(%q, %q) = %d, want %d", c.candidate, c.current, got, c.want)
         }
     }
 }

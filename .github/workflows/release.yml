@@ -61,6 +61,10 @@ jobs:
       # becomes "latest", which every client installs by self-update, so a
       # v* tag on a side branch or an unmerged commit must not publish.
       # fetch-depth: 0 above fetched every branch, origin/main included.
+      # This is a second line of defense, not the control: a tag push runs
+      # release.yml as it is at the tagged commit, so a commit without this
+      # step skips it. Who may create a v* tag is set by the "release tags"
+      # repository ruleset, not by this workflow.
       - name: The tagged commit is on main
         if: steps.existing.outputs.published != 'true'
         run: |
