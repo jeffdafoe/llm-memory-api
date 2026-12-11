@@ -23,7 +23,14 @@ type userStore interface {
 // credentials. Its message is already printed, so the caller adds nothing.
 var errAgentOnly = errors.New("agent-only actor")
 
-// createUserCommand is `memory-api create-user <username> <password>`: it
+// createUserPasswordEnv carries the password when the command line has none.
+// create-admin.yml passes it this way, because a command line can be read by
+// any user on the server (ps, /proc/<pid>/cmdline) and the environment of a
+// process cannot.
+const createUserPasswordEnv = "MEMORY_API_USER_PASSWORD"
+
+// createUserCommand is `memory-api create-user <username> [<password>]`, with
+// the password taken from MEMORY_API_USER_PASSWORD when it is not given: it
 // creates an admin web user, or sets a new password on one that exists, which
 // also ends that user's web sessions and connected apps. It replaces
 // scripts/create-user.js, which infrastructure/tasks/create-admin.yml
@@ -31,8 +38,10 @@ var errAgentOnly = errors.New("agent-only actor")
 // without a password_hash is an agent with no web login, and the command
 // refuses to add one, because that would open the dashboard to it.
 func createUserCommand(args []string) int {
-	if len(args) < 2 || args[0] == "" || args[1] == "" {
-		fmt.Fprintln(os.Stderr, "Usage: memory-api create-user <username> <password>")
+	username, password := createUserArgs(args, os.Getenv(createUserPasswordEnv))
+	if username == "" || password == "" {
+		fmt.Fprintln(os.Stderr, "Usage: memory-api create-user <username> [<password>]")
+		fmt.Fprintln(os.Stderr, "Without <password>, the password is read from "+createUserPasswordEnv+".")
 		return 1
 	}
 	ctx := context.Background()
@@ -46,7 +55,7 @@ func createUserCommand(args []string) int {
 			return err
 		}
 		defer pool.Close()
-		return createUser(ctx, pool, args[0], args[1], os.Stdout, os.Stderr)
+		return createUser(ctx, pool, username, password, os.Stdout, os.Stderr)
 	}()
 	if err != nil {
 		if !errors.Is(err, errAgentOnly) {
@@ -55,6 +64,20 @@ func createUserCommand(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// createUserArgs takes the username and password from the arguments, and the
+// password from envPassword when the arguments have none. An empty result
+// means a usage error.
+func createUserArgs(args []string, envPassword string) (username, password string) {
+	password = envPassword
+	if len(args) > 0 {
+		username = args[0]
+	}
+	if len(args) > 1 {
+		password = args[1]
+	}
+	return username, password
 }
 
 func createUser(ctx context.Context, store userStore, username, password string, stdout, stderr io.Writer) error {

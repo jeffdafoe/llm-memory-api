@@ -189,9 +189,13 @@ jobs:
           $PSQL -d memory_api -c "UPDATE config SET value = encode(sha256((gen_random_uuid()::text || gen_random_uuid()::text)::bytea), 'hex') WHERE key IN ('mcp_oauth_bearer_secret', 'virtual_agent_encryption_key') AND coalesce(value, '') = ''"
           $PSQL -d memory_api -c "GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO memory_api; GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO memory_api;"
 
+      # The password in the environment, as infrastructure/tasks/create-admin.yml
+      # passes it.
       - name: Create the admin user
+        env:
+          MEMORY_API_USER_PASSWORD: ci-admin-password
         run: |
-          "$RUNNER_TEMP/memory-api" create-user ci-admin ci-admin-password
+          "$RUNNER_TEMP/memory-api" create-user ci-admin
           $PSQL -d memory_api -c "INSERT INTO admin_permissions (actor_id, resource, action) SELECT id, '*', '*' FROM actors WHERE name = 'ci-admin'"
 
       # The process keeps running for the later steps of this job.
