@@ -279,7 +279,9 @@ func (t *Transport) processReceivedMessages(messages []ChatMessage) (allIDs, new
 		t.seenIDs[msg.ID] = true
 		newIDs = append(newIDs, msg.ID)
 
-		content := fmt.Sprintf("From: %s\nSent: %s\n\n%s", msg.FromAgent, msg.SentAt, msg.Message)
+		// The message body is another agent's text: fence it (untrusted.go)
+		content := fmt.Sprintf("From: %s\nSent: %s\n\n%s", SingleLine(msg.FromAgent), SingleLine(msg.SentAt),
+			FenceUntrusted(t.cfg.DataTag, "message from "+msg.FromAgent, msg.Message))
 		t.paths.WriteInboxFile(fmt.Sprintf("%d.txt", msg.ID), content)
 		t.paths.AppendTranscript(msg.FromAgent, msg.Message)
 		t.convergence.TrackMessage(msg.FromAgent)
@@ -353,8 +355,10 @@ func (t *Transport) checkPendingVotes() {
 		}
 		t.proxy.MarkVoteSeen(vote.ID)
 
-		notice := fmt.Sprintf("[VOTE PENDING] Vote #%d (%s, %s): %s",
-			vote.ID, vote.Type, vote.Threshold, vote.Question)
+		// The question is written by whoever proposed the vote: fence it
+		notice := fmt.Sprintf("[VOTE PENDING] Vote #%d (%s, %s):\n%s",
+			vote.ID, vote.Type, vote.Threshold,
+			FenceUntrusted(t.cfg.DataTag, "vote question", vote.Question))
 		t.paths.WriteInboxFile(fmt.Sprintf("vote-pending-%d.txt", vote.ID), notice)
 		t.logger.Log("VOTE NOTIFICATION: vote #%d", vote.ID)
 	}

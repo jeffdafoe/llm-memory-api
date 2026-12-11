@@ -75,10 +75,12 @@ func (rt *Routes) configUpdate(w http.ResponseWriter, r *http.Request) error {
 	if secretConfigKeys[key] && (strings.TrimSpace(value) == "" || strings.ContainsAny(value, redactedValue)) {
 		return httpapi.BadRequest(w, "Enter a new value for this secret")
 	}
-	// Whoever knows the signing secret can make login tokens for other accounts,
-	// so config:write is not enough to choose it.
-	if key == "mcp_oauth_bearer_secret" {
-		if ok, err := rt.requireSuperadmin(w, r, "Changing the signing secret requires superadmin"); !ok {
+	// config:write is not enough to choose a secret. Whoever knows the signing
+	// secret can make login tokens for other accounts. The encryption key
+	// cannot be read back, so an overwrite loses it, and every stored provider
+	// API key with it (LLM-1288).
+	if secretConfigKeys[key] {
+		if ok, err := rt.requireSuperadmin(w, r, "Changing a secret requires superadmin"); !ok {
 			return err
 		}
 		if ok, err := rt.requirePassword(w, r, f); !ok {

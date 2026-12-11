@@ -160,12 +160,15 @@ func TestAccessRequestReview(t *testing.T) {
 }
 
 func TestInviteCodes(t *testing.T) {
-	rt, mock, _ := newRoutes(t, nil)
+	rt, mock, _ := newRoutes(t, map[string]string{"hosted_realms": "r, home"})
 	insert := func(days any, realm string) {
 		mock.ExpectExec(regexp.QuoteMeta("INSERT INTO invite_codes (code, created_by, expires_at, realm)")).
 			WithArgs(pgxmock.AnyArg(), "admin", days, realm).WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	}
 	// count is clamped to 1..50; a count that is not a safe integer is 1.
+	grants(mock, 2, "access", "write")
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT realms FROM actors WHERE id = $1")).WithArgs(2).
+		WillReturnRows(pgxmock.NewRows([]string{"realms"}).AddRow([]string{"r"}))
 	mock.ExpectBegin()
 	issuerLock(mock)
 	insert(int64(7), "r")
@@ -208,6 +211,61 @@ func TestInviteCodes(t *testing.T) {
 	check(t, "used", rec, 400, errorBody("BAD_REQUEST", "Cannot delete a used invite code"))
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A named realm must be hosted here, and one of the caller's own unless the
+// caller is superadmin (LLM-1288). Nothing is written for a refused one.
+func TestInviteRealm(t *testing.T) {
+	realms := regexp.QuoteMeta("SELECT realms FROM actors WHERE id = $1")
+	cases := []struct {
+		name   string
+		grants []string
+		own    []string
+		realm  string
+		status int
+		body   string
+	}{
+		{"not hosted", nil, nil, "elsewhere", 400, errorBody("BAD_REQUEST", "Unknown realm: elsewhere")},
+		{"not hosted, superadmin", []string{"*", "*"}, nil, "elsewhere", 400, errorBody("BAD_REQUEST", "Unknown realm: elsewhere")},
+		{"hosted, not the caller's", []string{"access", "write"}, []string{"home"}, "other", 403,
+			errorBody("FORBIDDEN", "You can only create invites in your own realms")},
+		{"no realms of its own is llm-memory", []string{"access", "write"}, []string{}, "other", 403,
+			errorBody("FORBIDDEN", "You can only create invites in your own realms")},
+		{"the caller's own", []string{"access", "write"}, []string{"home", "other"}, "other", 200, ""},
+		{"no realms of its own, llm-memory", []string{"access", "write"}, nil, "llm-memory", 200, ""},
+		{"superadmin, any hosted realm", []string{"*", "*"}, nil, "other", 200, ""},
+	}
+	for _, c := range cases {
+		rt, mock, _ := newRoutes(t, map[string]string{"hosted_realms": "home, other,llm-memory"})
+		if c.status != 400 {
+			grants(mock, 2, c.grants...)
+		}
+		if c.own != nil || c.realm == "llm-memory" {
+			mock.ExpectQuery(realms).WithArgs(2).WillReturnRows(pgxmock.NewRows([]string{"realms"}).AddRow(c.own))
+		}
+		if c.status == 200 {
+			mock.ExpectBegin()
+			issuerLock(mock)
+			mock.ExpectExec(regexp.QuoteMeta("INSERT INTO invite_codes (code, created_by, expires_at, realm)")).
+				WithArgs(pgxmock.AnyArg(), "admin", nil, c.realm).WillReturnResult(pgxmock.NewResult("INSERT", 1))
+			mock.ExpectCommit()
+			mock.ExpectRollback()
+		}
+		rec := httptest.NewRecorder()
+		if err := rt.inviteCodesGenerate(rec, request(`{"realm":"`+c.realm+`"}`)); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if c.status == 200 {
+			if rec.Code != 200 {
+				t.Errorf("%s: %d %s", c.name, rec.Code, rec.Body.String())
+			}
+		} else {
+			check(t, c.name, rec, c.status, c.body)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Errorf("%s: %v", c.name, err)
+		}
 	}
 }
 
