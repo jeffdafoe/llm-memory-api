@@ -220,7 +220,7 @@ func TestMailNotesNameTheSender(t *testing.T) {
 	if err := s.HandleDirectMail(context.Background(), c.Agent, c.From, c.MailID); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(200 * time.Millisecond)
+	waitForNotes(t, r, 1)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.notes) != 1 || !strings.HasPrefix(r.notes[0].Slug, "learnings/") {

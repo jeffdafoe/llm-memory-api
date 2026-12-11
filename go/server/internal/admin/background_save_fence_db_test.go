@@ -171,6 +171,29 @@ func TestDreamSaveAfterActorDeleteDB(t *testing.T) {
 	victimRows(t, fx)
 }
 
+// A background save holds the actor id its caller read before the model
+// call (a virtual agent's learning, the dream). When the account is deleted
+// and a new account takes the name before the save, the stale id refuses
+// the save, so the erased account's note does not land in the new
+// account's namespace.
+func TestBackgroundSaveAfterNameReusedDB(t *testing.T) {
+	fx := newBackgroundFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), testDeadline)
+	defer cancel()
+
+	deleteActor(t, fx, "5")
+	seed(t, fx.pool, `INSERT INTO actors (id, name) VALUES (11, 'victim')`)
+
+	_, err := fx.notes.Save(ctx, notes.SaveInput{
+		Namespace: "victim", Slug: "learnings/20261211-000000", Title: "Learning", Content: "text", NamespaceActorID: 5,
+	})
+	status, code := apierr.StatusAndCode(err)
+	if err == nil || status != http.StatusConflict || code != "NAMESPACE_DELETED" {
+		t.Errorf("save with the deleted account's id: %v (%d %s), want 409 NAMESPACE_DELETED", err, status, code)
+	}
+	victimRows(t, fx)
+}
+
 // restSave posts body to /v1/documents/save as the session of actor id
 // named name, the way the auth middleware leaves the request state.
 func restSave(t *testing.T, fx *fenceFixture, id int, name, body string) *httptest.ResponseRecorder {
