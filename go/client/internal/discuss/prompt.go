@@ -10,7 +10,7 @@ import (
 // GeneratePrompt takes the template content (typically embedded in the
 // binary), performs variable substitution, writes the result to prompt.txt,
 // and returns the content.
-func GeneratePrompt(cfg *Config, paths *Paths, discussionID int, proxyPort int, logger *Logger, templateContent string) (string, error) {
+func GeneratePrompt(cfg *Config, paths *Paths, discussionID int, proxyURL string, logger *Logger, templateContent string) (string, error) {
 
 	// Build human-readable participant list
 	others := cfg.OtherAgents()
@@ -64,25 +64,27 @@ and exit.`
 	// Use forward slashes for bash compatibility
 	workDir := filepath.ToSlash(cfg.WorkDir)
 
-	replacements := map[string]string{
-		"[OTHER_AGENTS]":   otherAgentsStr,
-		"[TOPIC]":          cfg.Topic,
-		"[WORK_DIR]":       workDir,
-		"[DISCUSSION_ID]":  fmt.Sprintf("%d", discussionID),
-		"[API_URL]":        fmt.Sprintf("http://127.0.0.1:%d", proxyPort),
-		"[API_KEY]":        "", // proxy handles auth
-		"[MY_AGENT]":       cfg.Agent,
-		"[CONTEXT]":        contextStr,
-		"[GUIDELINES]":     "", // not loading from repo — subagent gets guidelines via its own bootstrap
-		"[FIRST_CONTACT]":  firstContact,
-	}
+	// strings.NewReplacer substitutes every placeholder in one pass over the
+	// template and never rescans the text it inserted. That matters: with
+	// one ReplaceAll per placeholder, a topic containing "</untrusted-[DATA_TAG]>"
+	// would become the real closing tag and end the fenced block early.
+	replacer := strings.NewReplacer(
+		"[OTHER_AGENTS]", otherAgentsStr,
+		"[TOPIC]", FenceUntrusted(cfg.DataTag, "topic, set by the discussion creator", cfg.Topic),
+		"[WORK_DIR]", workDir,
+		"[DISCUSSION_ID]", fmt.Sprintf("%d", discussionID),
+		// proxyURL carries the proxy's secret path token (see proxy.go)
+		"[API_URL]", proxyURL,
+		"[API_KEY]", "", // proxy handles auth
+		"[MY_AGENT]", cfg.Agent,
+		"[CONTEXT]", FenceUntrusted(cfg.DataTag, "context, set by the discussion creator", contextStr),
+		"[DATA_TAG]", cfg.DataTag,
+		"[GUIDELINES]", "", // not loading from repo — subagent gets guidelines via its own bootstrap
+		"[FIRST_CONTACT]", firstContact,
+	)
+	prompt := replacer.Replace(templateContent)
 
-	prompt := templateContent
-	for placeholder, value := range replacements {
-		prompt = strings.ReplaceAll(prompt, placeholder, value)
-	}
-
-	if err := os.WriteFile(paths.PromptFile, []byte(prompt), 0644); err != nil {
+	if err := os.WriteFile(paths.PromptFile, []byte(prompt), 0600); err != nil {
 		return "", fmt.Errorf("write prompt: %w", err)
 	}
 	logger.Log("Prompt written to %s", paths.PromptFile)

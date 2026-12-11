@@ -42,6 +42,14 @@ import (
 //go:embed discussion-prompt.tpl
 var embeddedTemplate string
 
+// passphraseEnv carries a --passphrase value from the launcher to the
+// transport child it spawns. An environment variable is used instead of
+// the child's command line because any local user can read another
+// process's command line (ps, /proc/PID/cmdline); its environment is
+// readable only by the same user. The child reads it only in --transport
+// mode, so a shell that happens to export it doesn't override --config.
+const passphraseEnv = "LLM_MEMORY_DISCUSS_PASSPHRASE"
+
 func main() {
 	// Check for --version flag before anything else
 	if len(os.Args) == 2 && os.Args[1] == "--version" {
@@ -66,6 +74,10 @@ func main() {
 	// Parse flags from os.Args[2:]
 	args := os.Args[2:]
 	opts := parseArgs(args, command)
+	if opts.transportMode && opts.passphrase == "" {
+		opts.passphrase = os.Getenv(passphraseEnv)
+	}
+	os.Unsetenv(passphraseEnv)
 
 	// Load config from .agent.json
 	cfg := discuss.DefaultConfig()
@@ -196,13 +208,26 @@ func runTransport(cfg *discuss.Config, command string, discussionID int) {
 	// Set workDir now that we have the discussion ID
 	cfg.SetWorkDir(discussionID)
 	paths := discuss.InitPaths(cfg.WorkDir)
+
+	// Check the base dir and discuss-N before writing anything into them:
+	// both must be ours (see EnsurePrivateDir), or another user could swap
+	// poll.sh, which the subagent runs.
+	for _, dir := range []string{filepath.Dir(cfg.WorkDir), cfg.WorkDir} {
+		if err := discuss.EnsurePrivateDir(dir); err != nil {
+			fmt.Fprintf(os.Stderr, "Work dir: %s\n", err)
+			client.Logout()
+			os.Exit(1)
+		}
+	}
 	logger.SetLogFile(paths.LogFile)
 
-	if err := os.MkdirAll(cfg.WorkDir, 0755); err != nil {
-		fmt.Fprintf(os.Stderr, "Create work dir: %s\n", err)
+	dataTag, err := discuss.NewDataTag()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s\n", err)
 		client.Logout()
 		os.Exit(1)
 	}
+	cfg.DataTag = dataTag
 	if err := paths.EnsureDirectories(); err != nil {
 		fmt.Fprintf(os.Stderr, "%s\n", err)
 		client.Logout()
@@ -238,6 +263,7 @@ func runTransport(cfg *discuss.Config, command string, discussionID int) {
 		append([]string{cfg.Agent}, others...),
 		cfg.MaxRounds, logger, paths,
 	)
+	convergence.DataTag = cfg.DataTag
 	proxy, err := discuss.NewProxyServer(client, discussionID, cfg.Agent,
 		convergence, paths, logger, startTime)
 	if err != nil {
@@ -249,7 +275,7 @@ func runTransport(cfg *discuss.Config, command string, discussionID int) {
 	proxy.Start()
 
 	// Generate prompt
-	discuss.GeneratePrompt(cfg, paths, discussionID, proxy.Port(), logger, embeddedTemplate)
+	discuss.GeneratePrompt(cfg, paths, discussionID, proxy.URL(), logger, embeddedTemplate)
 
 	// Log summary
 	logger.Log("Discussion #%d ready", discussionID)
@@ -296,10 +322,10 @@ func runTransport(cfg *discuss.Config, command string, discussionID int) {
 func runLauncher(cfg *discuss.Config, command string, opts *options) {
 	workDir := cfg.WorkDirBase
 	if workDir == "" {
-		workDir = filepath.Join(os.TempDir(), "llm")
+		workDir = discuss.DefaultWorkDirBase()
 	}
-	if err := os.MkdirAll(workDir, 0755); err != nil {
-		fmt.Fprintf(os.Stderr, "Create work dir: %s\n", err)
+	if err := discuss.EnsurePrivateDir(workDir); err != nil {
+		fmt.Fprintf(os.Stderr, "Work dir: %s\n", err)
 		os.Exit(1)
 	}
 
@@ -320,7 +346,7 @@ func runLauncher(cfg *discuss.Config, command string, opts *options) {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "WARNING: Could not copy context file: %s\n", err)
 		} else {
-			os.WriteFile(uniquePath, data, 0644)
+			os.WriteFile(uniquePath, data, 0600)
 			// Replace context-file in child args
 			for i, a := range childArgs {
 				if a == "--context-file" && i+1 < len(childArgs) {
@@ -339,13 +365,14 @@ func runLauncher(cfg *discuss.Config, command string, opts *options) {
 	exe, _ := os.Executable()
 	transportArgs := append(childArgs, "--transport")
 
-	logFd, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY, 0644)
+	logFd, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Open log file: %s\n", err)
 		os.Exit(1)
 	}
 
 	cmd := exec.Command(exe, transportArgs...)
+	cmd.Env = childEnv(os.Environ(), opts.passphrase)
 	cmd.Stdout = logFd
 	cmd.Stderr = logFd
 	// On Windows, we can't use SysProcAttr for detaching the same way,
@@ -507,7 +534,8 @@ func parseArgs(args []string, command string) *options {
 }
 
 // buildChildArgs reconstructs the CLI arguments for the child transport
-// process, preserving all flags from the original invocation.
+// process, preserving all flags from the original invocation except
+// --passphrase, which goes through childEnv instead.
 func buildChildArgs(command string, opts *options) []string {
 	args := []string{command}
 	if opts.configPath != "" {
@@ -546,9 +574,6 @@ func buildChildArgs(command string, opts *options) []string {
 	if opts.agent != "" {
 		args = append(args, "--agent", opts.agent)
 	}
-	if opts.passphrase != "" {
-		args = append(args, "--passphrase", opts.passphrase)
-	}
 	if opts.apiURL != "" {
 		args = append(args, "--api-url", opts.apiURL)
 	}
@@ -556,6 +581,22 @@ func buildChildArgs(command string, opts *options) []string {
 		args = append(args, strconv.Itoa(opts.discussionID))
 	}
 	return args
+}
+
+// childEnv returns the environment for the transport child: the parent's
+// environment without any inherited passphraseEnv, plus passphraseEnv set
+// to the --passphrase value when one was given.
+func childEnv(parent []string, passphrase string) []string {
+	env := make([]string, 0, len(parent)+1)
+	for _, kv := range parent {
+		if !strings.HasPrefix(kv, passphraseEnv+"=") {
+			env = append(env, kv)
+		}
+	}
+	if passphrase != "" {
+		env = append(env, passphraseEnv+"="+passphrase)
+	}
+	return env
 }
 
 func printUsage() {
@@ -578,7 +619,8 @@ Options:
   --timeout <minutes>   Max duration in minutes (default: 120)
   --join-timeout <sec>  Seconds to wait for invitation (default: 300)
   --agent <name>        Override agent name from config
-  --passphrase <text>   Override passphrase from config
+  --passphrase <text>   Override passphrase from config (visible to other
+                        local users in the process list; prefer --config)
   --api-url <url>       Override API URL from config
 `)
 }

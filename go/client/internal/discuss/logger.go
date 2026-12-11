@@ -27,7 +27,7 @@ func (l *Logger) Log(format string, args ...interface{}) {
 	fmt.Fprint(os.Stderr, line)
 
 	if l.logFile != "" {
-		f, err := os.OpenFile(l.logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		f, err := os.OpenFile(l.logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 		if err == nil {
 			f.WriteString(line)
 			f.Close()

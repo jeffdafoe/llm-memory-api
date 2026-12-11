@@ -48,10 +48,10 @@ func InitPaths(workDir string) *Paths {
 
 // EnsureDirectories creates the inbox and outbox directories.
 func (p *Paths) EnsureDirectories() error {
-	if err := os.MkdirAll(p.Inbox, 0755); err != nil {
+	if err := os.MkdirAll(p.Inbox, 0700); err != nil {
 		return fmt.Errorf("create inbox: %w", err)
 	}
-	if err := os.MkdirAll(p.Outbox, 0755); err != nil {
+	if err := os.MkdirAll(p.Outbox, 0700); err != nil {
 		return fmt.Errorf("create outbox: %w", err)
 	}
 	return nil
@@ -93,12 +93,12 @@ func (p *Paths) IsIdleTimeout() bool {
 
 // WriteDone creates the done file with the given reason.
 func (p *Paths) WriteDone(reason string) error {
-	return os.WriteFile(p.DoneFile, []byte(reason), 0644)
+	return os.WriteFile(p.DoneFile, []byte(reason), 0600)
 }
 
 // WriteInboxFile writes a message file to the inbox directory.
 func (p *Paths) WriteInboxFile(filename, content string) error {
-	return os.WriteFile(filepath.Join(p.Inbox, filename), []byte(content), 0644)
+	return os.WriteFile(filepath.Join(p.Inbox, filename), []byte(content), 0600)
 }
 
 // ReadInboxFiles returns the list of .txt files in the inbox directory.
@@ -174,7 +174,7 @@ while true; do
   sleep 5
 done
 `, wd, wd)
-	os.WriteFile(p.PollScript, []byte(script), 0755)
+	os.WriteFile(p.PollScript, []byte(script), 0700)
 }
 
 // --- State file ---
@@ -210,7 +210,7 @@ func (p *Paths) WriteState(state *TransportState) {
 		return
 	}
 	tmp := p.StateFile + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
 		return
 	}
 	os.Rename(tmp, p.StateFile)
@@ -243,7 +243,7 @@ const lockStaleMs = 30000
 // AcquireLock prevents two transport instances from running for the
 // same discussion. Uses a PID lockfile inside a lock directory.
 func (p *Paths) AcquireLock() error {
-	err := os.Mkdir(p.LockDir, 0755)
+	err := os.Mkdir(p.LockDir, 0700)
 	if err == nil {
 		// Successfully created — write lock info
 		return p.writeLockInfo()
@@ -269,7 +269,7 @@ func (p *Paths) AcquireLock() error {
 	// Stale lock — clean up and recreate
 	os.Remove(p.LockInfoFile)
 	os.Remove(p.LockDir)
-	if err := os.Mkdir(p.LockDir, 0755); err != nil {
+	if err := os.Mkdir(p.LockDir, 0700); err != nil {
 		return fmt.Errorf("recreate lock dir: %w", err)
 	}
 	return p.writeLockInfo()
@@ -278,7 +278,7 @@ func (p *Paths) AcquireLock() error {
 func (p *Paths) writeLockInfo() error {
 	li := lockInfo{PID: os.Getpid(), Started: time.Now().UnixMilli()}
 	data, _ := json.Marshal(li)
-	return os.WriteFile(p.LockInfoFile, data, 0644)
+	return os.WriteFile(p.LockInfoFile, data, 0600)
 }
 
 // TouchLock updates the mtime on the lock info file so it doesn't
@@ -303,14 +303,14 @@ func (p *Paths) InitTranscript(agent string, others []string) {
 		strings.Join(others, ", "),
 		time.Now().UTC().Format("2006-01-02 15:04:05"),
 	)
-	os.WriteFile(p.TranscriptFile, []byte(header), 0644)
+	os.WriteFile(p.TranscriptFile, []byte(header), 0600)
 }
 
 // AppendTranscript adds a timestamped speaker entry to the transcript.
 func (p *Paths) AppendTranscript(speaker, message string) {
 	ts := time.Now().Format("15:04:05")
 	entry := fmt.Sprintf("**%s** (%s):\n%s\n\n", speaker, ts, message)
-	f, err := os.OpenFile(p.TranscriptFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	f, err := os.OpenFile(p.TranscriptFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		return
 	}

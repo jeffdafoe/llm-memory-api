@@ -1,7 +1,11 @@
 package discuss
 
 import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -10,14 +14,26 @@ import (
 	"time"
 )
 
+// maxProxyBodyBytes caps a request body. The largest legitimate body is a
+// vote question or ballot reason, far below this.
+const maxProxyBodyBytes = 64 << 10
+
 // ProxyServer is a local HTTP server that proxies discussion-related
 // API calls from the Claude subagent to the remote memory API. This
 // lets the subagent call endpoints like /vote/propose without needing
 // credentials — the proxy handles authentication.
+//
+// Because the proxy acts as the agent, every request must start its path
+// with a random per-run token (http://127.0.0.1:PORT/TOKEN/vote/cast).
+// The token is only in the subagent's prompt (prompt.txt, mode 0600), so
+// another local process or user cannot use the port. Requests with an
+// Origin header are refused, so a web page in the user's browser cannot
+// post to it either.
 type ProxyServer struct {
 	server       *http.Server
 	listener     net.Listener
 	port         int
+	token        string
 	client       *APIClient
 	discussionID int
 	agent        string
@@ -32,7 +48,13 @@ type ProxyServer struct {
 func NewProxyServer(client *APIClient, discussionID int, agent string,
 	convergence *Convergence, paths *Paths, logger *Logger, startTime time.Time) (*ProxyServer, error) {
 
+	tokenBytes := make([]byte, 16)
+	if _, err := rand.Read(tokenBytes); err != nil {
+		return nil, fmt.Errorf("generate proxy token: %w", err)
+	}
+
 	p := &ProxyServer{
+		token:        hex.EncodeToString(tokenBytes),
 		client:       client,
 		discussionID: discussionID,
 		agent:        agent,
@@ -58,7 +80,10 @@ func NewProxyServer(client *APIClient, discussionID int, agent string,
 
 	p.port = listener.Addr().(*net.TCPAddr).Port
 	p.listener = listener
-	p.server = &http.Server{Handler: mux}
+	p.server = &http.Server{
+		Handler:           p.guard(mux),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 
 	return p, nil
 }
@@ -72,6 +97,42 @@ func (p *ProxyServer) Start() {
 // Port returns the port the server is listening on.
 func (p *ProxyServer) Port() int {
 	return p.port
+}
+
+// URL returns the base URL the subagent calls, including the secret path
+// token. Don't log it: the transport log is not the place for the token.
+func (p *ProxyServer) URL() string {
+	return fmt.Sprintf("http://127.0.0.1:%d/%s", p.port, p.token)
+}
+
+// guard wraps the endpoint mux. It is the only place the token, the
+// Origin header and the body limit are checked.
+func (p *ProxyServer) guard(next http.Handler) http.Handler {
+	// http.StripPrefix removes "/TOKEN" so the mux still sees "/vote/cast"
+	stripped := http.StripPrefix("/"+p.token, next)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Browsers add Origin to cross-site POSTs (and to fetch calls);
+		// curl from the subagent never does.
+		if r.Header.Get("Origin") != "" {
+			p.writeError(w, http.StatusForbidden, "requests with an Origin header are not accepted")
+			return
+		}
+
+		// First path segment must be the token. ConstantTimeCompare takes
+		// the same time however many leading bytes match, so response
+		// timing doesn't reveal the token one byte at a time.
+		segment, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+		if subtle.ConstantTimeCompare([]byte(segment), []byte(p.token)) != 1 {
+			p.writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+
+		// MaxBytesReader makes reads past the limit fail, so readBody
+		// can't be made to buffer an unbounded body.
+		r.Body = http.MaxBytesReader(w, r.Body, maxProxyBodyBytes)
+		stripped.ServeHTTP(w, r)
+	})
 }
 
 // Close shuts down the proxy server.
@@ -103,11 +164,9 @@ func (p *ProxyServer) handleVotePropose(w http.ResponseWriter, r *http.Request) 
 		Threshold string `json:"threshold"`
 	}
 	if err := p.readBody(r, &req); err != nil {
-		p.writeError(w, 400, err.Error())
+		p.writeError(w, bodyErrorStatus(err), err.Error())
 		return
 	}
-
-	p.convergence.TrackVoteActivity()
 
 	voteType := req.Type
 	if voteType == "" {
@@ -139,6 +198,9 @@ func (p *ProxyServer) handleVotePropose(w http.ResponseWriter, r *http.Request) 
 						p.writeError(w, 502, err.Error())
 						return
 					}
+					// Vote activity counts only once the API accepted it, so a
+					// failed call doesn't reset the convergence silence counter
+					p.convergence.TrackVoteActivity()
 					p.seenVoteIDs[v.ID] = true
 					p.writeJSON(w, result)
 					return
@@ -159,6 +221,7 @@ func (p *ProxyServer) handleVotePropose(w http.ResponseWriter, r *http.Request) 
 		p.writeError(w, 502, err.Error())
 		return
 	}
+	p.convergence.TrackVoteActivity()
 	p.writeJSON(w, result)
 }
 
@@ -174,11 +237,9 @@ func (p *ProxyServer) handleVoteCast(w http.ResponseWriter, r *http.Request) {
 		Reason string `json:"reason"`
 	}
 	if err := p.readBody(r, &req); err != nil {
-		p.writeError(w, 400, err.Error())
+		p.writeError(w, bodyErrorStatus(err), err.Error())
 		return
 	}
-
-	p.convergence.TrackVoteActivity()
 
 	body := map[string]interface{}{
 		"vote_id": req.VoteID,
@@ -195,6 +256,7 @@ func (p *ProxyServer) handleVoteCast(w http.ResponseWriter, r *http.Request) {
 		p.writeError(w, 502, err.Error())
 		return
 	}
+	p.convergence.TrackVoteActivity()
 
 	// Append to transcript
 	reasonText := ""
@@ -217,7 +279,7 @@ func (p *ProxyServer) handleVoteStatus(w http.ResponseWriter, r *http.Request) {
 		VoteID int `json:"vote_id"`
 	}
 	if err := p.readBody(r, &req); err != nil {
-		p.writeError(w, 400, err.Error())
+		p.writeError(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 
@@ -324,6 +386,16 @@ func (p *ProxyServer) readBody(r *http.Request, v interface{}) error {
 		return nil
 	}
 	return json.Unmarshal(body, v)
+}
+
+// bodyErrorStatus maps a readBody error to an HTTP status: 413 when the
+// body went past maxProxyBodyBytes, 400 for anything else (bad JSON).
+func bodyErrorStatus(err error) int {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusBadRequest
 }
 
 func (p *ProxyServer) writeJSON(w http.ResponseWriter, v interface{}) {

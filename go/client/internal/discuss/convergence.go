@@ -35,6 +35,10 @@ type Convergence struct {
 	ForcedVoteID           *int            // vote ID of transport-proposed conclude
 	ProcessedImpasseVotes  map[int]bool    // vote IDs already surfaced as impasses
 
+	// DataTag fences other agents' ballot reasons in injected messages
+	// (see untrusted.go). Set by the caller from Config.DataTag.
+	DataTag string
+
 	maxRounds    int
 	participants []string // all participant names
 	logger       *Logger
@@ -117,6 +121,7 @@ func (c *Convergence) CheckForImpasse(voteResult *VoteStatusResponse) {
 		lines = append(lines, fmt.Sprintf("  - %s voted %d%s", b.Agent, b.Choice, reason))
 	}
 
+	// Ballot reasons are other agents' text, so the list goes in a fenced block
 	message := fmt.Sprintf("[SYSTEM] Impasse detected: Vote #%d split — no unanimous agreement.\n%s\n\n"+
 		"This disagreement will be surfaced to the user for their decision. "+
 		"Before concluding, write a structured summary with:\n"+
@@ -125,7 +130,7 @@ func (c *Convergence) CheckForImpasse(voteResult *VoteStatusResponse) {
 		"3. The specific point of disagreement\n"+
 		"4. Your recommendation (if any) with reasoning\n\n"+
 		"Then propose a conclude vote.",
-		voteResult.Vote.ID, strings.Join(lines, "\n"))
+		voteResult.Vote.ID, FenceUntrusted(c.DataTag, "ballots", strings.Join(lines, "\n")))
 
 	c.InjectSystemMessage(message)
 }
