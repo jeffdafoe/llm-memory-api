@@ -44,6 +44,9 @@ type fakeRelease struct {
     // truncateArchive declares the full archive length but sends only half
     // of it, like a connection that drops mid-download.
     truncateArchive bool
+    // tagName, when set, is the release's tag; the default is
+    // "v" + testNewVersion.
+    tagName string
 }
 
 // replaceCall records what the update tried to install.
@@ -78,8 +81,12 @@ func startFakeGitHub(t *testing.T, archiveName string, release fakeRelease) *fak
         assets = append(assets, asset{Name: checksumsAssetName, BrowserDownloadURL: server.URL + "/download/" + checksumsAssetName})
     }
 
+    tagName := release.tagName
+    if tagName == "" {
+        tagName = "v" + testNewVersion
+    }
     mux.HandleFunc("/repos/"+owner+"/"+repo+"/releases/latest", func(w http.ResponseWriter, r *http.Request) {
-        json.NewEncoder(w).Encode(releaseResponse{TagName: "v" + testNewVersion, Assets: assets})
+        json.NewEncoder(w).Encode(releaseResponse{TagName: tagName, Assets: assets})
     })
     mux.HandleFunc("/download/"+archiveName, func(w http.ResponseWriter, r *http.Request) {
         fake.archiveRequests.Add(1)
@@ -287,6 +294,99 @@ func TestCheckRejectsOversizedChecksumsFile(t *testing.T) {
     Check(testBinary)
 
     assertNotReplaced(t, fake, "checksums.txt is larger than")
+    if n := fake.archiveRequests.Load(); n != 0 {
+        t.Fatalf("archive was requested %d times; want 0", n)
+    }
+}
+
+// --- Check against a latest release that is not newer ---
+
+// A "latest" release older than the running version (someone marked an old
+// release latest, or published one with a low tag) is never downloaded.
+func TestCheckRefusesDowngrade(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, "0.9.0")
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+        tagName:   "v0.9.0",
+    })
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "latest release v0.9.0 is older than v"+testOldVersion)
+    assertNoArchiveRequest(t, fake)
+}
+
+// The usual case: already on the latest version. Nothing is downloaded
+// and nothing is printed.
+func TestCheckSameVersionIsQuiet(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, testOldVersion)
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+        tagName:   "v" + testOldVersion,
+    })
+
+    Check(testBinary)
+
+    if fake.replaced != nil || fake.out.Len() != 0 {
+        t.Fatalf("replaced=%v, output %q; want no update and no output", fake.replaced != nil, &fake.out)
+    }
+    assertNoArchiveRequest(t, fake)
+}
+
+// A tag that is not a semantic version cannot be ordered, so it is not
+// installed.
+func TestCheckRefusesTagThatIsNotAVersion(t *testing.T) {
+    archiveName := buildAssetName(testBinary, "nightly")
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   buildArchive(t, hostFormat(), testBinaryBytes),
+        checksums: checksumsFile(nil),
+        tagName:   "vnightly",
+    })
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "latest release tag vnightly is not a semantic version")
+    assertNoArchiveRequest(t, fake)
+}
+
+func TestIsNewer(t *testing.T) {
+    cases := []struct {
+        candidate, current string
+        want               bool
+        wantErr            bool
+    }{
+        {"1.1.0", "1.0.0", true, false},
+        {"1.0.0", "1.0.0", false, false},
+        {"0.9.0", "1.0.0", false, false},
+        // Numeric, not string, order.
+        {"1.10.0", "1.9.0", true, false},
+        {"1.9.0", "1.10.0", false, false},
+        // A pre-release comes before its release.
+        {"1.7.0", "1.7.0-rc1", true, false},
+        {"1.7.0-rc1", "1.7.0", false, false},
+        {"1.7.0-rc2", "1.7.0-rc1", true, false},
+        {"nightly", "1.0.0", false, true},
+        {"1.1.0", "custom", false, true},
+        {"", "1.0.0", false, true},
+    }
+    for _, c := range cases {
+        got, err := isNewer(c.candidate, c.current)
+        if (err != nil) != c.wantErr {
+            t.Errorf("isNewer(%q, %q) error = %v, want error %v", c.candidate, c.current, err, c.wantErr)
+            continue
+        }
+        if got != c.want {
+            t.Errorf("isNewer(%q, %q) = %v, want %v", c.candidate, c.current, got, c.want)
+        }
+    }
+}
+
+func assertNoArchiveRequest(t *testing.T, fake *fakeGitHub) {
+    t.Helper()
     if n := fake.archiveRequests.Load(); n != 0 {
         t.Fatalf("archive was requested %d times; want 0", n)
     }

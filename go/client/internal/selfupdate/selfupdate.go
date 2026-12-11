@@ -11,6 +11,9 @@
 // GoReleaser, see .goreleaser.yml). A release with no checksums.txt, no
 // entry for the archive, or a different digest is not applied: the error
 // is printed and the current binary keeps running.
+//
+// Only a newer version is installed. When "latest" points to an older
+// release than the running one, nothing is downloaded.
 package selfupdate
 
 import (
@@ -29,6 +32,8 @@ import (
     "runtime"
     "strings"
     "time"
+
+    "golang.org/x/mod/semver"
 )
 
 // Version is set at build time via ldflags:
@@ -95,7 +100,17 @@ func Check(binaryName string) {
     }
 
     latestVersion := strings.TrimPrefix(latest.TagName, "v")
-    if latestVersion == Version {
+    newer, err := isNewer(latestVersion, Version)
+    if err != nil {
+        fmt.Fprintf(output, "  Update check failed: %s; keeping v%s\n", err, Version)
+        return
+    }
+    if !newer {
+        // Equal is the usual case and prints nothing. An older "latest"
+        // is never installed: a downgrade could bring back a fixed bug.
+        if latestVersion != Version {
+            fmt.Fprintf(output, "  Update: latest release v%s is older than v%s; keeping v%s\n", latestVersion, Version, Version)
+        }
         return
     }
 
@@ -123,6 +138,22 @@ func Check(binaryName string) {
     }
 
     fmt.Fprintf(output, "  Updated to v%s\n", latestVersion)
+}
+
+// isNewer reports whether candidate is a later version than current, by
+// semantic version order (1.10.0 is after 1.9.0, and 1.7.0-rc1 is before
+// 1.7.0). Both are tag names without the leading "v". A version that is not
+// a valid semantic version is an error, so the update is not applied.
+func isNewer(candidate, current string) (bool, error) {
+    // The semver package wants the "v" prefix.
+    c, cur := "v"+candidate, "v"+current
+    if !semver.IsValid(c) {
+        return false, fmt.Errorf("latest release tag v%s is not a semantic version", candidate)
+    }
+    if !semver.IsValid(cur) {
+        return false, fmt.Errorf("running version v%s is not a semantic version", current)
+    }
+    return semver.Compare(c, cur) > 0, nil
 }
 
 // findAssetURL returns the download URL of the release asset with the
