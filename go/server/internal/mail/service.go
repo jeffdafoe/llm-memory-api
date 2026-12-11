@@ -281,6 +281,9 @@ func (s *Service) Receive(ctx context.Context, agent string, ids json.RawMessage
 		return nil, err
 	}
 	list, isArray := elements(ids)
+	if isArray && len(list) > MaxReceiveIDs {
+		return nil, badRequest(fmt.Sprintf("At most %d ids per receive", MaxReceiveIDs))
+	}
 	if !isArray || len(list) == 0 {
 		return nil, badRequest("Required field: ids (array of mail UUIDs). " +
 			"Use mail_check first to list unread mail with IDs, " +
@@ -500,6 +503,10 @@ type Unread struct {
 	InReplyTo   *string `json:"in_reply_to"`
 	BodyPreview string  `json:"body_preview"`
 }
+
+// MaxReceiveIDs is the most messages one receive reads (LLM-1284): with
+// bodies of up to MaxBodyBytes, it bounds the answer at 20 MiB.
+const MaxReceiveIDs = 20
 
 // CheckLimit is the most messages one check lists (LLM-1284): the oldest,
 // so reading and acking them brings up the next ones.

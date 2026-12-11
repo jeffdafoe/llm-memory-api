@@ -94,6 +94,23 @@ func TestSizeLimits(t *testing.T) {
 	}
 }
 
+// Receive reads at most MaxReceiveIDs messages (LLM-1284).
+func TestReceiveIDLimit(t *testing.T) {
+	s, mock := newService(t)
+	ids := make([]string, MaxReceiveIDs+1)
+	for i := range ids {
+		ids[i] = `"` + mailID + `"`
+	}
+	expectActor(mock, "agent-a", 11)
+	_, err := s.Receive(context.Background(), "agent-a", json.RawMessage("["+strings.Join(ids, ",")+"]"))
+	if status(err) != 400 || err.Error() != "At most 20 ids per receive" {
+		t.Fatalf("%v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
 // Check lists at most CheckLimit messages (LLM-1284).
 func TestCheckIsLimited(t *testing.T) {
 	s, mock := newService(t)

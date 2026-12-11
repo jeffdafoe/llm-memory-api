@@ -172,6 +172,43 @@ func TestDecodeWaitsForASlot(t *testing.T) {
 	}
 }
 
+// With every slot taken and the waiting room full, a decode is refused at
+// once with 503 instead of queueing (LLM-1284).
+func TestDecodeRefusedWhenTheQueueIsFull(t *testing.T) {
+	for i := 0; i < cap(decodeSlots); i++ {
+		decodeSlots <- struct{}{}
+	}
+	decodeWaiters.Add(maxDecodeWaiters)
+	start := time.Now()
+	err := decodeImage(context.Background(), pngData)
+	decodeWaiters.Add(-maxDecodeWaiters)
+	for i := 0; i < cap(decodeSlots); i++ {
+		<-decodeSlots
+	}
+	if err != errDecodeBusy || status(err) != 503 {
+		t.Fatalf("err %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Errorf("refused only after %v", time.Since(start))
+	}
+	if decodeWaiters.Load() != 0 {
+		t.Errorf("waiters left: %d", decodeWaiters.Load())
+	}
+	// Through validateAttachments the refusal stays a 503, not a 400.
+	for i := 0; i < cap(decodeSlots); i++ {
+		decodeSlots <- struct{}{}
+	}
+	decodeWaiters.Add(maxDecodeWaiters)
+	err = validateAttachments(context.Background(), []Attachment{{Filename: "a.png", MediaType: "image/png", Data: pngData}})
+	decodeWaiters.Add(-maxDecodeWaiters)
+	for i := 0; i < cap(decodeSlots); i++ {
+		<-decodeSlots
+	}
+	if status(err) != 503 {
+		t.Fatalf("through validate: %v", err)
+	}
+}
+
 // A refused attachment stops the send before any query.
 func TestSendRefusesABadAttachmentBeforeWriting(t *testing.T) {
 	s, mock := newService(t)

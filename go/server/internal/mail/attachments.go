@@ -14,6 +14,8 @@ import (
 	_ "image/png"
 	"net/http"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -58,6 +60,19 @@ const (
 // parallel sends could otherwise exhaust the VPS's memory. It is a buffered
 // channel used as a semaphore: a send takes a slot, a receive frees it.
 var decodeSlots = make(chan struct{}, 2)
+
+// decodeWaiters counts the decodes taking or waiting for a slot. Each holds
+// its request's attachments (up to 3 MiB) while it waits, so past
+// maxDecodeWaiters a send is refused at once (503) instead of queueing, and
+// a wait longer than decodeWaitTimeout is refused too.
+var decodeWaiters atomic.Int32
+
+const (
+	maxDecodeWaiters  = 8
+	decodeWaitTimeout = 30 * time.Second
+)
+
+var errDecodeBusy = apierr.New(http.StatusServiceUnavailable, "The server is busy reading other images; try again shortly")
 
 // Attachment is one image a sender attaches.
 type Attachment struct {
@@ -135,7 +150,7 @@ func validateAttachments(ctx context.Context, list []Attachment) error {
 	}
 	for i, a := range list {
 		if err := decodeImage(ctx, a.Data); err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, errDecodeBusy) {
 				return err
 			}
 			return badRequest(fmt.Sprintf("attachments[%d] (%s): %s", i, a.Filename, err))
@@ -164,12 +179,24 @@ func checkImageHeader(data []byte, format string) (int, error) {
 
 // decodeImage decodes the whole image, which catches a file cut short after
 // its header, holding one of decodeSlots while it does. A wait for a slot
-// ends with ctx.
+// ends with ctx, or after decodeWaitTimeout with errDecodeBusy; with too
+// many waiting already it is errDecodeBusy at once.
 func decodeImage(ctx context.Context, data []byte) error {
+	if decodeWaiters.Add(1) > maxDecodeWaiters {
+		decodeWaiters.Add(-1)
+		return errDecodeBusy
+	}
+	timer := time.NewTimer(decodeWaitTimeout)
+	defer timer.Stop()
 	select {
 	case decodeSlots <- struct{}{}:
+		decodeWaiters.Add(-1)
 	case <-ctx.Done():
+		decodeWaiters.Add(-1)
 		return ctx.Err()
+	case <-timer.C:
+		decodeWaiters.Add(-1)
+		return errDecodeBusy
 	}
 	defer func() { <-decodeSlots }()
 	if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {

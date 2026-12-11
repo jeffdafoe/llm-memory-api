@@ -104,12 +104,19 @@ const (
 	// each is a text row plus a delivery row per recipient, written one by
 	// one in a single transaction. An NPC turn sends a handful.
 	MaxToolCallResults = 64
+	// MaxRecipients bounds the named to_agents of one send. Every text row
+	// gets a delivery row per recipient, so this and MaxToolCallResults
+	// together bound the rows one send writes. Real sends name one or two.
+	MaxRecipients = 16
 )
 
 // ValidateClientSend checks the limits a client's send must meet. The REST
 // route and the MCP tool call it; the server's own sends (virtual-agent
 // replies, notices) do not go through it.
 func ValidateClientSend(in SendInput) error {
+	if len(in.ToAgents.Names) > MaxRecipients {
+		return badRequest(fmt.Sprintf("to_agents may name at most %d agents", MaxRecipients))
+	}
 	if len(in.ToolCallResults) > MaxToolCallResults {
 		return badRequest(fmt.Sprintf("tool_call_results may hold at most %d entries", MaxToolCallResults))
 	}
@@ -749,6 +756,12 @@ type Received struct {
 // that acks what it got and receives again reads the whole backlog.
 const ReceiveLimit = 200
 
+// receiveByteBudget bounds the message text one receive returns. The server's
+// own sends (virtual-agent replies) are not held to MaxMessageChars, so 200
+// rows alone do not bound the answer. A page always holds at least one
+// message, so one larger than the budget can still be read and acked.
+const receiveByteBudget = 2 * 1024 * 1024
+
 // Receive lists the agent's unacked messages, oldest first, at most
 // ReceiveLimit of them: in one discussion, or outside every discussion when
 // discussionID is 0. fromAgent "" is any sender; afterID nil is no lower
@@ -800,12 +813,18 @@ func (s *Service) Receive(ctx context.Context, agent string, discussionID int64,
 	defer rows.Close()
 	out := []Message{}
 	ids := []int{}
+	size, overBudget := 0, false
 	for rows.Next() {
 		var m Message
 		var sentAt time.Time
 		var calls []byte
 		if err := rows.Scan(&m.ID, &m.FromAgent, &m.ToAgent, &m.Message, &sentAt, &calls, &m.ToolCallID); err != nil {
 			return nil, err
+		}
+		size += len(m.Message) + len(calls)
+		if len(out) > 0 && size > receiveByteBudget {
+			overBudget = true
+			break
 		}
 		m.SentAt, m.ToolCalls = jsTime(&sentAt), calls
 		out = append(out, m)
@@ -818,13 +837,18 @@ func (s *Service) Receive(ctx context.Context, agent string, discussionID int64,
 	// rows are closed, and the deferred Close runs only at return.
 	rows.Close()
 	pending := len(out)
-	if len(out) > ReceiveLimit {
-		out, ids = out[:ReceiveLimit], ids[:ReceiveLimit]
+	if overBudget || len(out) > ReceiveLimit {
+		if len(out) > ReceiveLimit {
+			out, ids = out[:ReceiveLimit], ids[:ReceiveLimit]
+		}
 		var total int64
 		if err := s.DB.QueryRow(ctx, "SELECT COUNT(*)"+filter, params...).Scan(&total); err != nil {
 			return nil, err
 		}
-		pending = int(total)
+		// The count runs on its own snapshot, so acks in between can make it
+		// smaller than what this page saw. The page is known to be cut short
+		// (a row was left out), so the count is at least one more than it.
+		pending = max(int(total), len(out)+1)
 	}
 
 	var logDiscussion, logAfter any

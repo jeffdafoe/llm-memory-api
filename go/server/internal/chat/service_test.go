@@ -396,11 +396,13 @@ func TestValidateClientSend(t *testing.T) {
 		in   SendInput
 		want string
 	}{
-		"message at the cap":  {SendInput{Message: str(long[1:])}, ""},
-		"message over":        {SendInput{Message: str(long)}, "message exceeds 65536 chars"},
-		"results at the cap":  {SendInput{ToolCallResults: results(MaxToolCallResults, "x")}, ""},
-		"too many results":    {SendInput{ToolCallResults: results(MaxToolCallResults+1, "x")}, "tool_call_results may hold at most 64 entries"},
-		"result content over": {SendInput{ToolCallResults: results(2, long)}, "tool_call_results[0].content exceeds 65536 chars"},
+		"message at the cap":    {SendInput{Message: str(long[1:])}, ""},
+		"message over":          {SendInput{Message: str(long)}, "message exceeds 65536 chars"},
+		"results at the cap":    {SendInput{ToolCallResults: results(MaxToolCallResults, "x")}, ""},
+		"too many results":      {SendInput{ToolCallResults: results(MaxToolCallResults+1, "x")}, "tool_call_results may hold at most 64 entries"},
+		"result content over":   {SendInput{ToolCallResults: results(2, long)}, "tool_call_results[0].content exceeds 65536 chars"},
+		"recipients at the cap": {SendInput{Message: str("m"), ToAgents: To(make([]string, MaxRecipients)...)}, ""},
+		"too many recipients":   {SendInput{Message: str("m"), ToAgents: To(make([]string, MaxRecipients+1)...)}, "to_agents may name at most 16 agents"},
 	} {
 		err := ValidateClientSend(tc.in)
 		if tc.want == "" && err != nil || tc.want != "" && (err == nil || err.Error() != tc.want || status(err) != 400) {
@@ -837,6 +839,31 @@ func TestReceiveLimit(t *testing.T) {
 	}
 	if len(got.Messages) != ReceiveLimit || got.Messages[ReceiveLimit-1].ID != ReceiveLimit || got.PendingCount != 571 {
 		t.Errorf("%d messages, last %d, pending %d", len(got.Messages), got.Messages[len(got.Messages)-1].ID, got.PendingCount)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+// A page stops at receiveByteBudget, but always holds one message, so one
+// larger than the budget is still delivered. The count of a cut page is never
+// below the page plus the row left out, even when acks in between made the
+// count smaller.
+func TestReceiveByteBudget(t *testing.T) {
+	s, mock, _, _ := newService(t)
+	expectActor(mock, "agent-a", 11)
+	big := strings.Repeat("x", receiveByteBudget+1)
+	mock.ExpectQuery(`LIMIT 201$`).WithArgs(11).WillReturnRows(
+		pgxmock.NewRows([]string{"id", "from_agent", "to_agent", "message", "sent_at", "tool_calls", "tool_call_id"}).
+			AddRow(1, "agent-b", "agent-a", big, sentAt, []byte(nil), (*string)(nil)).
+			AddRow(2, "agent-b", "agent-a", "small", sentAt, []byte(nil), (*string)(nil)))
+	mock.ExpectQuery(`^SELECT COUNT`).WithArgs(11).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int64(0)))
+	got, err := s.Receive(context.Background(), "agent-a", 0, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != 1 || got.Messages[0].ID != 1 || got.PendingCount != 2 {
+		t.Errorf("%d messages, pending %d", len(got.Messages), got.PendingCount)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Error(err)
