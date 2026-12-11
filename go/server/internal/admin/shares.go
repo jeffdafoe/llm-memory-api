@@ -170,9 +170,10 @@ func (rt *ContentRoutes) sharesCreate(w http.ResponseWriter, r *http.Request) er
 		return err
 	}
 	// The caller's write access to the owner namespace, and each flag it
-	// grants, checked again in this transaction under the lock
-	// (permissions.RecheckAccess): a grant the delete removed after the
-	// access check above refuses the share.
+	// grants, checked again in this transaction under the lock, together
+	// in one statement (permissions.RecheckAll): a grant the delete removed
+	// after the access check above refuses the share, and the flags come
+	// from one state of the caller's grants.
 	ops := append([]permissions.Operation{permissions.Write}, granted...)
 	if err := permissions.RecheckAll(ctx, tx, &permissions.Writer{ActorID: id, ActorName: name}, owner, ops...); err != nil {
 		return err

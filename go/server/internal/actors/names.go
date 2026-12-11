@@ -83,8 +83,11 @@ func namespaceInUse(ctx context.Context, q rowQuerier, name string) (Availabilit
 // share create hold it shared, so one in flight commits before the SELECT
 // and is seen, and a later one waits until tx ends and then refuses the
 // name the new actor holds (memory.CheckNamespacesUnowned). The lock comes
-// before the documents lock, as every writer takes the folder-move lock
-// before its other locks; lock_timeout bounds this wait too.
+// before the documents lock, because a note writer holds the folder-move
+// lock shared while it waits for documents. It is not the first lock of
+// the registration transaction (that locks its invite row first); no
+// writer of this name's key waits for an invite row, and lock_timeout
+// bounds this wait too.
 func ClaimNamespace(ctx context.Context, tx pgx.Tx, name string) (Availability, error) {
 	if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = '5s'"); err != nil {
 		return Availability{}, err

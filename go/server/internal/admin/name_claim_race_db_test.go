@@ -2,10 +2,12 @@ package admin
 
 import (
 	"context"
-	"strings"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
 )
 
@@ -37,19 +39,37 @@ func TestGrantOrShareWaitingOnANameClaimIsRefusedDB(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			// The writer runs on its own context, so that a failure below
+			// can stop it: the deferred cleanup releases the claim, cancels
+			// the writer and waits for it, with a bound, before the
+			// fixture's database goes away.
+			writeCtx, cancel := context.WithCancel(ctx)
 			done := make(chan struct{})
 			var writeErr error
 			go func() {
 				defer close(done)
-				writeErr = w.write(ctx, fx, "newcomer", 0)
+				writeErr = w.write(writeCtx, fx, "newcomer", 0)
+			}()
+			defer func() {
+				tx.Rollback(ctx)
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(testDeadline):
+					t.Errorf("the %s did not end after its cancel", w.name)
+				}
 			}()
 			testutil.WaitBlocked(t, fx.pool, done, "the "+w.name)
 			if err := tx.Commit(ctx); err != nil {
 				t.Fatal(err)
 			}
-			<-done
-			if writeErr == nil || !strings.Contains(writeErr.Error(), `Namespace "newcomer" was registered during this write`) {
-				t.Fatalf("want the write refused, got %v", writeErr)
+			select {
+			case <-done:
+			case <-time.After(testDeadline):
+				t.Fatalf("the %s did not end after the registration committed", w.name)
+			}
+			if status, code := apierr.StatusAndCode(writeErr); status != http.StatusConflict || code != "NAMESPACE_REGISTERED" {
+				t.Fatalf("want 409 NAMESPACE_REGISTERED, got %d %s: %v", status, code, writeErr)
 			}
 			for _, sql := range w.rows {
 				if n := countFor(t, fx.pool, sql, "newcomer"); n != 0 {

@@ -5,9 +5,11 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/notes"
@@ -355,5 +357,58 @@ func TestRecheckAllIsOneStatement(t *testing.T) {
 	q.n = 0
 	if err := permissions.RecheckAll(ctx, q, w, "shared", permissions.Write, permissions.Read); err != nil || q.n != 1 {
 		t.Fatalf("want one statement and no refusal: %d statements, %v", q.n, err)
+	}
+}
+
+// statementTracer records the SQL of every statement run through a pool.
+type statementTracer struct {
+	mu  sync.Mutex
+	sql []string
+}
+
+func (s *statementTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	s.mu.Lock()
+	s.sql = append(s.sql, data.SQL)
+	s.mu.Unlock()
+	return ctx
+}
+
+func (s *statementTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// The share create rechecks write and every flag it grants in one
+// statement (permissions.RecheckAll), so a share's flags come from one
+// state of the caller's grants.
+func TestShareCreateRechecksItsFlagsInOneStatement(t *testing.T) {
+	fx := newFenceFixture(t)
+	ctx := context.Background()
+	scopeGrant(t, fx, "victim", true, true, true)
+	cfg := fx.pool.Config()
+	tracer := &statementTracer{}
+	cfg.ConnConfig.Tracer = tracer
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(traced.Close)
+	// Only the handler's own statements go through the traced pool; the
+	// route's grant checks read through fx.pool.
+	content := &ContentRoutes{Common: dbRoutes(traced).Common, Namespaces: &permissions.Namespaces{DB: fx.pool}}
+	r := requestAs(`{"owner_namespace":"victim","slug_pattern":"notes/","grantee_actor_id":8,"can_delete":true,`+fencePassword+`}`, granteeID, granteeName)
+	if err := runHandler(ctx, content.sharesCreate, r); err != nil {
+		t.Fatal(err)
+	}
+	var rechecks []string
+	for _, sql := range tracer.sql {
+		if strings.Contains(sql, "FROM namespace_permissions") && strings.Contains(sql, "= true") {
+			rechecks = append(rechecks, sql)
+		}
+	}
+	if len(rechecks) != 1 {
+		t.Fatalf("want one recheck statement, got %d: %q", len(rechecks), rechecks)
+	}
+	for _, column := range []string{"can_write", "can_read", "can_delete"} {
+		if !strings.Contains(rechecks[0], column) {
+			t.Fatalf("the recheck does not check %s: %s", column, rechecks[0])
+		}
 	}
 }
