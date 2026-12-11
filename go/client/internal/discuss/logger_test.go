@@ -37,7 +37,10 @@ func TestSanitizeLogMessage(t *testing.T) {
 		"esc\x1b[31mred":           `esc\x1b[31mred`,
 		"nul\x00del\x7f":           `nul\x00del\x7f`,
 		"c1\u0085next":             `c1\x85next`,
-		"line\u2028sep\u2029para":  `line\x2028sep\x2029para`,
+		"line\u2028sep\u2029para":  `line\u2028sep\u2029para`,
+		"bidi\u202eoverride\u2066": `bidi\u202eoverride\u2066`,
+		"raw c1 \x9b[2J byte":      `raw c1 \x9b[2J byte`,
+		"bad\xffutf8\xc3":          `bad\xffutf8\xc3`,
 		"unicode é 日本 stays as is": "unicode é 日本 stays as is",
 	}
 	for in, want := range cases {

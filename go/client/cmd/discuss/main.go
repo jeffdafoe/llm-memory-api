@@ -19,7 +19,9 @@ package main
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -251,8 +253,16 @@ func runTransport(cfg *discuss.Config, command string, discussionID int, readyFi
 	}
 	proxy.Start()
 
-	// Generate prompt
-	discuss.GeneratePrompt(cfg, paths, discussionID, proxy.Port(), logger, embeddedTemplate)
+	// Generate prompt. Stop if the write fails: prompt.txt may still hold
+	// an earlier run's prompt, and the launcher must never be told to print
+	// that one.
+	if _, err := discuss.GeneratePrompt(cfg, paths, discussionID, proxy.Port(), logger, embeddedTemplate); err != nil {
+		logger.Log("Generate prompt: %s", err)
+		paths.ReleaseLock()
+		client.Logout()
+		proxy.Close()
+		os.Exit(1)
+	}
 	if readyFile != "" {
 		if err := writeReadyFile(readyFile, paths.PromptFile); err != nil {
 			logger.Log("Could not write ready file %s: %s", readyFile, err)
@@ -343,10 +353,18 @@ func runLauncher(cfg *discuss.Config, command string, opts *options) {
 	logFile := filepath.Join(workDir, "discuss-transport.log")
 	os.Remove(logFile) // clear old log
 
-	// The transport tells us where it wrote the prompt through this file.
-	// The name is unique to this launch, so two launchers in the same
-	// work dir do not read each other's file.
-	readyFile := filepath.Join(workDir, fmt.Sprintf("discuss-ready-%d.path", time.Now().UnixNano()))
+	// The transport tells us where it wrote the prompt through a file in a
+	// directory made for this launch only. MkdirTemp picks a name no other
+	// launcher has, so two launchers in the same work dir never read each
+	// other's file. We remove the directory when we stop waiting, so a
+	// transport that finishes after that fails to write instead of leaving
+	// a file behind.
+	readyDir, err := os.MkdirTemp(workDir, "discuss-ready-")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Create ready dir: %s\n", err)
+		os.Exit(1)
+	}
+	readyFile := filepath.Join(readyDir, "prompt-path")
 
 	// Spawn self as background transport process
 	exe, _ := os.Executable()
@@ -354,6 +372,7 @@ func runLauncher(cfg *discuss.Config, command string, opts *options) {
 
 	logFd, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
+		os.RemoveAll(readyDir)
 		fmt.Fprintf(os.Stderr, "Open log file: %s\n", err)
 		os.Exit(1)
 	}
@@ -365,6 +384,7 @@ func runLauncher(cfg *discuss.Config, command string, opts *options) {
 	// but the process will outlive us since we exit after reading the prompt.
 	if err := cmd.Start(); err != nil {
 		logFd.Close()
+		os.RemoveAll(readyDir)
 		fmt.Fprintf(os.Stderr, "Start transport: %s\n", err)
 		os.Exit(1)
 	}
@@ -376,10 +396,10 @@ func runLauncher(cfg *discuss.Config, command string, opts *options) {
 	cmd.Process.Release()
 
 	// Wait for the transport to name its prompt file, then print it.
-	// os.Exit skips deferred calls, so remove the ready file by hand.
+	// os.Exit skips deferred calls, so remove the ready dir by hand.
 	timeout := 600 * time.Second
 	prompt, err := waitForPrompt(workDir, readyFile, opts.discussionID, timeout, 2*time.Second)
-	os.Remove(readyFile)
+	os.RemoveAll(readyDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: %s\n", err)
 		data, _ := os.ReadFile(logFile)
@@ -408,18 +428,31 @@ func waitForPrompt(workDir, readyFile string, discussionID int, timeout, interva
 		time.Sleep(interval)
 
 		data, err := os.ReadFile(readyFile)
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			// Not written yet.
 			continue
 		}
+		if err != nil {
+			return "", fmt.Errorf("read ready file: %w", err)
+		}
 
-		promptPath := strings.TrimSpace(string(data))
-		if err := checkPromptPath(workDir, promptPath, discussionID); err != nil {
+		discussDir, err := checkPromptPath(workDir, string(data), discussionID)
+		if err != nil {
 			return "", err
 		}
-		prompt, err := os.ReadFile(promptPath)
+
+		// Read through an os.Root opened on the work dir, with a path we
+		// build ourselves from the checked directory name. os.Root refuses
+		// any path, symlink included, that leads outside workDir, so even
+		// a link placed under the work dir cannot redirect the read.
+		root, err := os.OpenRoot(workDir)
 		if err != nil {
-			return "", fmt.Errorf("read prompt at %s: %w", promptPath, err)
+			return "", fmt.Errorf("open work dir: %w", err)
+		}
+		prompt, err := root.ReadFile(filepath.Join(discussDir, "prompt.txt"))
+		root.Close()
+		if err != nil {
+			return "", fmt.Errorf("read prompt in %s: %w", discussDir, err)
 		}
 		return string(prompt), nil
 	}
@@ -431,32 +464,36 @@ func waitForPrompt(workDir, readyFile string, discussionID int, timeout, interva
 var discussDirRe = regexp.MustCompile(`^discuss-[0-9]+$`)
 
 // checkPromptPath accepts only <workDir>/discuss-<id>/prompt.txt, the
-// path the transport builds with Config.SetWorkDir and InitPaths. When the
-// discussion ID is known (join with an explicit ID), the ID must match too.
-// filepath.Clean removes ".." parts before the compare, so a path such as
-// <workDir>/discuss-1/../../secret is refused.
-func checkPromptPath(workDir, promptPath string, discussionID int) error {
-	if promptPath == "" {
-		return fmt.Errorf("transport gave an empty prompt path")
-	}
-	clean := filepath.Clean(promptPath)
-	discussDir := filepath.Dir(clean)
-	ok := filepath.Base(clean) == "prompt.txt" &&
+// path the transport builds with Config.SetWorkDir and InitPaths, and
+// returns the "discuss-<id>" directory name. When the discussion ID is
+// known (join with an explicit ID), the ID must match too.
+//
+// The path must already be in clean form (filepath.Clean leaves it as is),
+// so "..", doubled separators and the like are refused, not repaired. The
+// compare is on strings: it works because the launcher and the transport
+// build workDir from the same config value.
+func checkPromptPath(workDir, promptPath string, discussionID int) (string, error) {
+	discussDir := filepath.Dir(promptPath)
+	name := filepath.Base(discussDir)
+	ok := promptPath != "" &&
+		filepath.Clean(promptPath) == promptPath &&
+		filepath.Base(promptPath) == "prompt.txt" &&
 		filepath.Dir(discussDir) == filepath.Clean(workDir) &&
-		discussDirRe.MatchString(filepath.Base(discussDir))
+		discussDirRe.MatchString(name)
 	if ok && discussionID > 0 {
-		ok = filepath.Base(discussDir) == fmt.Sprintf("discuss-%d", discussionID)
+		ok = name == fmt.Sprintf("discuss-%d", discussionID)
 	}
 	if !ok {
-		return fmt.Errorf("refusing prompt path %q: not %s", promptPath,
+		return "", fmt.Errorf("refusing prompt path %q: not %s", promptPath,
 			filepath.Join(workDir, "discuss-<id>", "prompt.txt"))
 	}
-	return nil
+	return name, nil
 }
 
 // writeReadyFile writes the prompt path into readyFile for the launcher.
-// It writes a temporary file and renames it, so the launcher never reads
-// a half-written path.
+// It writes a temporary file and renames it, so the launcher sees either
+// no file or the whole path (rename replaces the name in one step on the
+// file systems we run on; Go does not promise this on every platform).
 func writeReadyFile(readyFile, promptPath string) error {
 	tmp := readyFile + ".tmp"
 	if err := os.WriteFile(tmp, []byte(promptPath), 0600); err != nil {

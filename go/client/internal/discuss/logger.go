@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Logger writes timestamped messages to both stderr and a log file.
@@ -45,42 +46,55 @@ func (l *Logger) Log(format string, args ...interface{}) {
 	}
 }
 
-// sanitizeLogMessage replaces every control character (newline, carriage
-// return, escape, DEL, the C1 range, and so on) with a visible escape
-// such as \n or \x1b. Tab is kept. Escaping instead of deleting keeps the
-// log readable and shows that the text held a control character. This
-// also stops ANSI escape sequences in server text from acting on the
-// terminal that shows stderr.
+// sanitizeLogMessage replaces every character that could break the log
+// into extra lines or act on a terminal with a visible escape: newline
+// and carriage return become \n and \r, other control characters (escape,
+// DEL, the C1 range), Unicode line separators and bidi controls become
+// \xNN or \uNNNN, and each byte that is not valid UTF-8 becomes \xNN.
+// Tab is kept. Escaping instead of deleting keeps the log readable and
+// shows that the text held such a character.
+//
+// Invalid bytes matter because a lone byte 0x9b is the C1 "CSI" code on
+// some terminals, and a range loop would hide it as U+FFFD.
 func sanitizeLogMessage(s string) string {
-	// Fast path: most messages have no control characters.
-	if strings.IndexFunc(s, isUnsafeLogRune) < 0 {
+	// Fast path: most messages are valid UTF-8 with nothing to escape.
+	if utf8.ValidString(s) && strings.IndexFunc(s, isUnsafeLogRune) < 0 {
 		return s
 	}
 	var b strings.Builder
 	b.Grow(len(s) + 8)
-	for _, r := range s {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
 		switch {
+		case r == utf8.RuneError && size == 1:
+			fmt.Fprintf(&b, `\x%02x`, s[i])
 		case r == '\n':
 			b.WriteString(`\n`)
 		case r == '\r':
 			b.WriteString(`\r`)
-		case isUnsafeLogRune(r):
+		case isUnsafeLogRune(r) && r <= 0xff:
 			fmt.Fprintf(&b, `\x%02x`, r)
+		case isUnsafeLogRune(r):
+			fmt.Fprintf(&b, `\u%04x`, r)
 		default:
-			b.WriteRune(r)
+			b.WriteString(s[i : i+size])
 		}
+		i += size
 	}
 	return b.String()
 }
 
-// isUnsafeLogRune reports whether r is a control character other than tab.
-// Unicode line and paragraph separators (U+2028, U+2029) are included
-// because some readers treat them as line breaks.
+// isUnsafeLogRune reports whether r must be escaped in a log line: a
+// control character other than tab, a Unicode line or paragraph separator
+// (U+2028, U+2029; some readers break lines there), or a bidi control
+// (U+202A..U+202E, U+2066..U+2069 and the like), which can make a line
+// display in a different order than it is stored.
 func isUnsafeLogRune(r rune) bool {
 	if r == '\t' {
 		return false
 	}
-	return unicode.IsControl(r) || r == ' ' || r == ' '
+	return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' ||
+		unicode.Is(unicode.Bidi_Control, r)
 }
 
 // SetLogFile updates the log file path. Called after workDir is known.
