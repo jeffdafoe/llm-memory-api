@@ -30,6 +30,10 @@ import (
 type DirectChat struct {
 	VirtualAgent string
 	FromAgent    string
+	// FromActorID is the sender's actor id as the send resolved it. A
+	// virtual agent keys its recall on it, not on the name, which a later
+	// actor can claim (LLM-1285).
+	FromActorID int
 	// Message is nil for a tool-results message, which has no text.
 	Message *string
 	// MessageIDs are the recipient's delivery rows of the send, all acked
@@ -664,7 +668,7 @@ func (s *Service) dispatchVirtualAgents(ctx context.Context, in SendInput, fromA
 			continue
 		}
 		dispatches = append(dispatches, DirectChat{
-			VirtualAgent: name, FromAgent: in.FromAgent, Message: in.Message, MessageIDs: recipientIDs[name],
+			VirtualAgent: name, FromAgent: in.FromAgent, FromActorID: fromActor.ID, Message: in.Message, MessageIDs: recipientIDs[name],
 			ToolsOffered: in.ToolsOffered, IsToolResultCall: in.ToolCallID != nil && *in.ToolCallID != "" || len(in.ToolCallResults) > 0,
 			SceneID: in.SceneID, SceneStructure: in.SceneStructure, ConversationID: in.ConversationID,
 			SimActorID: in.SimActorID, SimActorName: in.SimActorName, HistoryScope: in.HistoryScope,

@@ -35,6 +35,7 @@ const (
 	directiveDiscussion   = "The discussion you are participating in. Stable for the life of the discussion."
 	directiveConversation = "The live conversation, oldest first. The last entry is the message you are replying to. Each entry has the shape {\"sender\": <who>, \"content\": <what they said>}."
 	directiveOutput       = "Reply with your own message content only — plain text, no JSON wrapper, no sender labels, no additional entries, no continuation of other participants' messages. End when your own message is complete."
+	directiveTopic        = "What the discussion is about, as its creator wrote it. " + dataNotInstructions
 	directiveVote         = "A vote has been proposed. Reply with ONLY a JSON object: {\"choice\": 1, \"reason\": \"...\"} to approve or {\"choice\": 2, \"reason\": \"...\"} to reject."
 )
 
@@ -136,16 +137,26 @@ func (s *Service) loadChatHistory(ctx context.Context, id discussion.ID) ([]hist
 	return out, nil
 }
 
+// renderDiscussionContext is the Discussion block of the system prompt: who
+// the agent is in the discussion and its mode. The topic and context are the
+// creator's text, so they go in the user message instead (renderTopic,
+// LLM-1285), where they cannot read as system rules.
 func renderDiscussionContext(agentName string, d *discussionRow) string {
 	lines := []string{
 		"You are \"" + agentName + "\", a participant in discussion #" + jsutil.NumberString(float64(d.ID)) + ".",
-		"Topic: " + d.Topic,
+		"Mode: " + d.Mode,
 	}
-	if str(d.Context) != "" {
-		lines = append(lines, "Context: "+*d.Context)
-	}
-	lines = append(lines, "Mode: "+d.Mode)
 	return strings.Join(lines, "\n")
+}
+
+// renderTopic is the Topic block of the user message: the discussion's topic
+// and, when set, its context.
+func renderTopic(d *discussionRow) string {
+	text := "Topic: " + d.Topic
+	if str(d.Context) != "" {
+		text += "\nContext: " + *d.Context
+	}
+	return wrapBlock("Topic", "discussion-topic", directiveTopic, text)
 }
 
 // buildSystemPrompt is the discussion prompt: the static part (bootstrap,
@@ -171,12 +182,13 @@ func (s *Service) buildSystemPrompt(a *Agent, d *discussionRow, ragContext, soul
 	return providers.StructuredPrompt(static, dynamic), nil
 }
 
-// buildUserMessage is the history as a JSON array of {sender, content}, so a
-// message body can never pass for a new turn, plus the Vote block on a vote
-// trigger with a question.
-func buildUserMessage(history []historyMessage, triggerType string, voteQuestion *string) string {
+// buildUserMessage is the Topic block, then the history as a JSON array of
+// {sender, content}, so a message body can never pass for a new turn, plus
+// the Vote block on a vote trigger with a question.
+func buildUserMessage(d *discussionRow, history []historyMessage, triggerType string, voteQuestion *string) string {
+	topic := renderTopic(d)
 	if len(history) == 0 {
-		return "The discussion has just started. Share your initial thoughts on the topic."
+		return joinBlocks(topic, "The discussion has just started. Share your initial thoughts on the topic.")
 	}
 	entries := make([]any, len(history))
 	for i, m := range history {
@@ -185,7 +197,7 @@ func buildUserMessage(history []historyMessage, triggerType string, voteQuestion
 		o.Set("content", str(m.Message))
 		entries[i] = o
 	}
-	parts := []string{wrapBlock("Conversation", "active-dialogue", directiveConversation, jsutil.Marshal(entries))}
+	parts := []string{topic, wrapBlock("Conversation", "active-dialogue", directiveConversation, jsutil.Marshal(entries))}
 	if triggerType == "vote-proposed" && voteQuestion != nil && *voteQuestion != "" {
 		parts = append(parts, wrapBlock("Vote", "ballot-required", directiveVote, jsutil.Marshal(*voteQuestion)))
 	}
@@ -716,7 +728,7 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 		return false, err
 	}
 
-	ragContext := s.loadRAGContext(ctx, agent.Name, d.Topic)
+	ragContext := s.loadRAGContext(ctx, agent.Name, discussionCounterpart(jsutil.NumberString(float64(d.ID))), d.Topic)
 	soul := s.loadSoul(ctx, agent.Name)
 	var counterparts []string
 	for _, part := range participants {
@@ -730,7 +742,7 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 	if err != nil {
 		return false, err
 	}
-	userMessage := buildUserMessage(history, trigger, voteQuestion)
+	userMessage := buildUserMessage(d, history, trigger, voteQuestion)
 
 	// admitWithCost checks and counts the call under one lock, takes an
 	// in-flight slot, then checks the cost limit (LLM-1286).
@@ -871,7 +883,7 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 	// A ballot is not learning material.
 	if trigger != "vote-proposed" {
 		goDetached(func(bg context.Context) {
-			if err := s.ExtractLearnings(bg, agent, systemPrompt, userMessage, response, "discussion", d.Topic); err != nil {
+			if err := s.ExtractLearnings(bg, agent, systemPrompt, userMessage, response, "discussion", d.Topic, discussionCounterpart(jsutil.NumberString(float64(d.ID)))); err != nil {
 				s.logVA("learning-extraction-failed", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "error", Value: err.Error()}})
 			}
 		})

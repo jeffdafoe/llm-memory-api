@@ -265,20 +265,30 @@ type recorder struct {
 	reads    []readRec
 	searches []searchRec
 	errors   []logRec
+	// noteMeta is each saved note's metadata, beside notes (which the Node
+	// goldens compare and which had none): mail_unsent_test.go checks the
+	// counterpart (LLM-1285).
+	noteMeta []string
 }
 
 // goOnlyKinds are queries the Go service makes that Node never did, so no
 // golden recording has them: the mail's image attachments (LLM-1040; Node
-// mail had none). They answer from a scenario's rows (no Node golden has
-// any) and stay out of the compared sequence; mail_images_test.go covers
-// them.
-var goOnlyKinds = map[string]bool{"mail-attachments": true, "shared-budget": true}
+// mail had none), the shared spend budget (LLM-1286) and the check that a
+// mail was not unsent (LLM-1285). They answer from a scenario's rows, else
+// goOnlyDefaults, and stay out of the compared sequence; mail_images_test.go
+// and mail_unsent_test.go cover them.
+var goOnlyKinds = map[string]bool{"mail-attachments": true, "shared-budget": true, "mail-live": true}
+
+// goOnlyDefaults answer a Go-only kind a scenario has no rows for: every
+// Node golden's mail was live.
+var goOnlyDefaults = map[string]string{"mail-live": `[{"live": true}]`}
 
 var kinds = []struct {
 	kind string
 	re   *regexp.Regexp
 }{
 	{"mail-attachments", regexp.MustCompile(`FROM mail_attachment`)},
+	{"mail-live", regexp.MustCompile(`SELECT deleted_at IS NULL AS live FROM mail`)},
 	{"load-agent", regexp.MustCompile(`SELECT ac\.id AS actor_id, ac\.name AS agent`)},
 	{"rate-overrides", regexp.MustCompile(`SELECT ac\.configuration FROM agent_configuration`)},
 	{"cost-sums", regexp.MustCompile(`SUM\(CASE WHEN created_at`)},
@@ -365,6 +375,9 @@ func (r *recorder) query(ctx context.Context, sql string, args []any) (string, [
 		// in the Node goldens), never recorded.
 		raw := r.sc.Rows[kind]
 		if len(raw) == 0 {
+			raw = json.RawMessage(goOnlyDefaults[kind])
+		}
+		if len(raw) == 0 {
 			return kind, nil, nil
 		}
 		v, err := jsutil.Parse(raw)
@@ -372,6 +385,17 @@ func (r *recorder) query(ctx context.Context, sql string, args []any) (string, [
 			r.t.Fatal(err)
 		}
 		rows, _ := v.([]any)
+		// A list of row lists answers one list per query, the last repeating,
+		// as record's queue does.
+		if len(rows) > 0 {
+			if _, queue := rows[0].([]any); queue {
+				r.mu.Lock()
+				r.counts[kind]++
+				n := min(r.counts[kind], len(rows))
+				r.mu.Unlock()
+				rows, _ = rows[n-1].([]any)
+			}
+		}
 		return kind, rows, nil
 	}
 	if r.block[kind] {
@@ -629,6 +653,7 @@ func (r *recorder) Save(ctx context.Context, in notes.SaveInput) (notes.SavedNot
 	}
 	r.mu.Lock()
 	r.notes = append(r.notes, noteRec{in.Namespace, in.Title, content, slugSuffix.ReplaceAllString(in.Slug, "-XXXX"), in.CreatedBy})
+	r.noteMeta = append(r.noteMeta, string(in.Metadata))
 	r.mu.Unlock()
 	return notes.SavedNote{ID: 1}, nil
 }
@@ -1151,7 +1176,7 @@ func TestLearningMatchesNode(t *testing.T) {
 			json.Unmarshal(args[2], &user)
 			json.Unmarshal(args[4], &typ)
 			json.Unmarshal(args[5], &hint)
-			err := s.ExtractLearnings(context.Background(), a, systemFrom(sys), user, resp, typ, hint)
+			err := s.ExtractLearnings(context.Background(), a, systemFrom(sys), user, resp, typ, hint, "")
 			got := outcome{}
 			if err != nil {
 				got = errText(err)

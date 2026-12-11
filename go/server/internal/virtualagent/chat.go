@@ -249,7 +249,7 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 		if len(jsutil.SplitSpace(jsutil.Trim(*d.Message))) < 5 && len(history) >= 2 {
 			ragQuery = history[len(history)-2].messageText() + " " + *d.Message
 		}
-		ragContext = s.loadRAGContext(ctx, agent.Name, ragQuery)
+		ragContext = s.loadRAGContext(ctx, agent.Name, actorCounterpart(d.FromActorID), ragQuery)
 		peopleContext = s.loadPeopleContext(ctx, agent.Name, []string{d.FromAgent})
 	}
 	soul := s.loadSoul(ctx, agent.Name)
@@ -502,7 +502,7 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 	// Perceptions and tool results are not learning material.
 	if !d.isToolUse {
 		goDetached(func(bg context.Context) {
-			if err := s.ExtractLearnings(bg, agent, systemPrompt, userMessage, response, "chat", d.FromAgent); err != nil {
+			if err := s.ExtractLearnings(bg, agent, systemPrompt, userMessage, response, "chat", d.FromAgent, actorCounterpart(d.FromActorID)); err != nil {
 				s.logVA("learning-extraction-failed", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "error", Value: err.Error()}})
 			}
 		})

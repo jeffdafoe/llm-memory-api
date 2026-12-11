@@ -80,10 +80,11 @@ type discussionGoldens struct {
 		Dynamic      string          `json:"dynamic"`
 	} `json:"prompts"`
 	User []struct {
-		History  []historyShape `json:"history"`
-		Trigger  string         `json:"trigger"`
-		Question *string        `json:"question"`
-		Out      string         `json:"out"`
+		Discussion discussionShape `json:"discussion"`
+		History    []historyShape  `json:"history"`
+		Trigger    string          `json:"trigger"`
+		Question   *string         `json:"question"`
+		Out        string          `json:"out"`
 	} `json:"user"`
 	ParseVote []struct {
 		Text string  `json:"text"`
@@ -135,7 +136,7 @@ func TestDiscussionPureFunctionsMatchNode(t *testing.T) {
 		}
 	}
 	for i, c := range g.User {
-		if got := buildUserMessage(historyFrom(c.History), c.Trigger, c.Question); got != c.Out {
+		if got := buildUserMessage(c.Discussion.row(), historyFrom(c.History), c.Trigger, c.Question); got != c.Out {
 			t.Errorf("user message %d:\n got %q\nwant %q", i, got, c.Out)
 		}
 	}

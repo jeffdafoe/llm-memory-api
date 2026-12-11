@@ -263,7 +263,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND COALESCE(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
+     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND LEAST(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
      "params": [
       "31"
      ]
@@ -845,7 +845,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND COALESCE(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
+     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND LEAST(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
      "params": [
       "31"
      ]
@@ -1362,7 +1362,7 @@
    "unused": 0,
    "queries": [
     {
-     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND COALESCE(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
+     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND LEAST(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
      "params": [
       "31"
      ]
@@ -2052,7 +2052,7 @@
    "unused": 0,
    "queries": [
     {
-     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND COALESCE(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
+     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND LEAST(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
      "params": [
       "1"
      ]
@@ -3857,7 +3857,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND COALESCE(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
+     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND LEAST(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
      "params": [
       "1e+21"
      ]
@@ -3962,7 +3962,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND COALESCE(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
+     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND LEAST(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
      "params": [
       "1"
      ]
@@ -4067,7 +4067,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND COALESCE(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
+     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND LEAST(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
      "params": [
       "8"
      ]
@@ -4172,7 +4172,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND COALESCE(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
+     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND LEAST(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
      "params": [
       "17"
      ]
@@ -4410,7 +4410,7 @@
      ]
     },
     {
-     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND COALESCE(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
+     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND LEAST(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
      "params": [
       "101"
      ]
@@ -4498,7 +4498,7 @@
    "unused": 0,
    "queries": [
     {
-     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND COALESCE(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
+     "sql": "UPDATE documents\n         SET deleted_at = NOW()\n         WHERE kind = 'conversation' AND deleted_at IS NULL\n           AND LEAST(\n                   CASE WHEN pg_input_is_valid(metadata->>'session_date', 'date')\n                        THEN (metadata->>'session_date')::date END,\n                   created_at::date\n               ) < (NOW() - INTERVAL '1 day' * $1)::date\n         RETURNING namespace, slug, octet_length(content) AS content_length",
      "params": [
       "8"
      ]
