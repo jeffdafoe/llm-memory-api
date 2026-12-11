@@ -5,18 +5,30 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    # Wait 7 days after a release before an update is proposed (LLM-1287).
+    # Non-major updates auto-merge with no human review, so this wait is the
+    # time a bad release has to be found and withdrawn. Security updates do
+    # not wait.
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: gomod
     directory: /go/client
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # The same 7-day wait as npm above.
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: gomod
     directory: /go/server
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # The same 7-day wait as npm above.
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: github-actions
     directory: /
