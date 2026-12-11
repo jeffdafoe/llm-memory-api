@@ -83,7 +83,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 	hub := events.NewHub(nil, log.Errorf)
 	bc := events.Broadcaster(hub)
 	sessions := &auth.Sessions{DB: conn}
-	keys := &auth.APIKeys{DB: conn, Warnf: func(format string, args ...any) { log.Errorf(format, args...) }}
+	keys := &auth.APIKeys{DB: conn}
 	mem := &memory.Service{DB: conn, Config: store, Embedder: &memory.OpenAI{}, Errors: recorder, Log: log}
 	llm := &providers.Providers{Config: store, Log: log}
 	notesService := &notes.Service{
@@ -112,7 +112,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 	// answered through HandleDirectChat, which sends its reply as chat.
 	chatService := &chat.Service{
 		DB: conn, Actors: actorCache, Log: log, Events: bc, Agents: vaService,
-		Notifier: notifier,
+		Notifier: notifier, Superadmin: admin.IsSuperadmin,
 	}
 	vaService.Chat = chatService
 	discussions := &discussion.Service{DB: conn, Config: store, Actors: actorCache, Log: log, Notifier: notifier}
@@ -153,7 +153,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 		Signups:     registration.NewLimits(nil),
 		NameChecks:  nameChecks,
 		MCP: &mcp.Server{
-			DB: conn, Config: store, Log: log, Events: bc, Namespaces: namespaces,
+			DB: conn, Config: store, Log: log, Events: bc, Namespaces: namespaces, Admin: admin,
 			Shares: &permissions.NoteShares{DB: conn}, Notes: notesService, Memory: mem,
 			Chat: chatService, Mail: mailService, Visibility: vis, Discussions: discussions,
 		},
@@ -247,7 +247,7 @@ func Handler(s *Services) http.Handler {
 		DB: s.DB, Config: s.Config, Log: s.Log, Router: s.Router, Events: s.Events,
 		Sessions: s.Sessions, SessionAuth: s.SessionAuth, Notes: s.Notes,
 		Namespaces: s.Namespaces, Visibility: s.Visibility, Agents: s.Agents,
-		Logins: s.Logins,
+		Logins: s.Logins, Admin: s.Admin,
 	}).Register(v1)
 	(&syserrors.Routes{Recorder: s.Errors, Router: s.Router, Log: s.Log}).Register(v1)
 	// routes/sim.js is mounted after the routes above in Node; its /sim gate

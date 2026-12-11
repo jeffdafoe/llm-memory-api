@@ -44,6 +44,9 @@ type fakeRelease struct {
     // truncateArchive declares the full archive length but sends only half
     // of it, like a connection that drops mid-download.
     truncateArchive bool
+    // tagName, when set, is the release's tag; the default is
+    // "v" + testNewVersion.
+    tagName string
 }
 
 // replaceCall records what the update tried to install.
@@ -59,6 +62,7 @@ type fakeGitHub struct {
     out             bytes.Buffer
     replaced        *replaceCall
     archiveRequests atomic.Int32
+    latestRequests  atomic.Int32
 }
 
 // startFakeGitHub serves release under archiveName and points the package
@@ -78,8 +82,13 @@ func startFakeGitHub(t *testing.T, archiveName string, release fakeRelease) *fak
         assets = append(assets, asset{Name: checksumsAssetName, BrowserDownloadURL: server.URL + "/download/" + checksumsAssetName})
     }
 
+    tagName := release.tagName
+    if tagName == "" {
+        tagName = "v" + testNewVersion
+    }
     mux.HandleFunc("/repos/"+owner+"/"+repo+"/releases/latest", func(w http.ResponseWriter, r *http.Request) {
-        json.NewEncoder(w).Encode(releaseResponse{TagName: "v" + testNewVersion, Assets: assets})
+        fake.latestRequests.Add(1)
+        json.NewEncoder(w).Encode(releaseResponse{TagName: tagName, Assets: assets})
     })
     mux.HandleFunc("/download/"+archiveName, func(w http.ResponseWriter, r *http.Request) {
         fake.archiveRequests.Add(1)
@@ -287,6 +296,163 @@ func TestCheckRejectsOversizedChecksumsFile(t *testing.T) {
     Check(testBinary)
 
     assertNotReplaced(t, fake, "checksums.txt is larger than")
+    if n := fake.archiveRequests.Load(); n != 0 {
+        t.Fatalf("archive was requested %d times; want 0", n)
+    }
+}
+
+// --- Check against a latest release that is not newer ---
+
+// A "latest" release older than the running version (someone marked an old
+// release latest, or published one with a low tag) is never downloaded.
+func TestCheckRefusesDowngrade(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, "0.9.0")
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+        tagName:   "v0.9.0",
+    })
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "latest release v0.9.0 is older than v"+testOldVersion)
+    assertNoArchiveRequest(t, fake)
+}
+
+// The usual case: already on the latest version. Nothing is downloaded
+// and nothing is printed.
+func TestCheckSameVersionIsQuiet(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, testOldVersion)
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+        tagName:   "v" + testOldVersion,
+    })
+
+    Check(testBinary)
+
+    if fake.replaced != nil || fake.out.Len() != 0 {
+        t.Fatalf("replaced=%v, output %q; want no update and no output", fake.replaced != nil, &fake.out)
+    }
+    assertNoArchiveRequest(t, fake)
+}
+
+// Build metadata does not change the version's precedence, so a release
+// that differs only in it is the same version: quiet, no download.
+func TestCheckBuildMetadataOnlyIsQuiet(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, "1.2.3+build.2")
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+        tagName:   "v1.2.3+build.2",
+    })
+    Version = "1.2.3+build.1"
+
+    Check(testBinary)
+
+    if fake.replaced != nil || fake.out.Len() != 0 {
+        t.Fatalf("replaced=%v, output %q; want no update and no output", fake.replaced != nil, &fake.out)
+    }
+    assertNoArchiveRequest(t, fake)
+}
+
+// A running version that is not a semantic version (a custom -X stamp)
+// skips the check before asking GitHub anything.
+func TestCheckSkipsWhenRunningVersionIsNotAVersion(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, testNewVersion)
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+    })
+    Version = "custom"
+
+    Check(testBinary)
+
+    if fake.replaced != nil {
+        t.Fatalf("binary was replaced; output:\n%s", &fake.out)
+    }
+    if !strings.Contains(fake.out.String(), "running version vcustom is not a semantic version") {
+        t.Fatalf("output does not say why the check was skipped:\n%s", &fake.out)
+    }
+    if n := fake.latestRequests.Load(); n != 0 {
+        t.Fatalf("latest release was requested %d times; want 0", n)
+    }
+    assertNoArchiveRequest(t, fake)
+}
+
+// A tag without the "v" prefix is not a client release tag (the tag
+// rulesets cover v* only), even when the rest is a newer version.
+func TestCheckRefusesTagWithoutVPrefix(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, testNewVersion)
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+        tagName:   testNewVersion,
+    })
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, `latest release tag "`+testNewVersion+`" does not start with "v"`)
+    assertNoArchiveRequest(t, fake)
+}
+
+// A tag that is not a semantic version cannot be ordered, so it is not
+// installed.
+func TestCheckRefusesTagThatIsNotAVersion(t *testing.T) {
+    archiveName := buildAssetName(testBinary, "nightly")
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   buildArchive(t, hostFormat(), testBinaryBytes),
+        checksums: checksumsFile(nil),
+        tagName:   "vnightly",
+    })
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "latest release tag vnightly is not a semantic version")
+    assertNoArchiveRequest(t, fake)
+}
+
+func TestCompareVersions(t *testing.T) {
+    cases := []struct {
+        candidate, current string
+        want               int
+        wantErr            bool
+    }{
+        {"1.1.0", "1.0.0", 1, false},
+        {"1.0.0", "1.0.0", 0, false},
+        {"0.9.0", "1.0.0", -1, false},
+        // Numeric, not string, order.
+        {"1.10.0", "1.9.0", 1, false},
+        {"1.9.0", "1.10.0", -1, false},
+        // A pre-release comes before its release.
+        {"1.7.0", "1.7.0-rc1", 1, false},
+        {"1.7.0-rc1", "1.7.0", -1, false},
+        {"1.7.0-rc2", "1.7.0-rc1", 1, false},
+        // Build metadata does not count.
+        {"1.2.3+build.2", "1.2.3+build.1", 0, false},
+        {"nightly", "1.0.0", 0, true},
+        {"1.1.0", "custom", 0, true},
+        {"", "1.0.0", 0, true},
+    }
+    for _, c := range cases {
+        got, err := compareVersions(c.candidate, c.current)
+        if (err != nil) != c.wantErr {
+            t.Errorf("compareVersions(%q, %q) error = %v, want error %v", c.candidate, c.current, err, c.wantErr)
+            continue
+        }
+        if got != c.want {
+            t.Errorf("compareVersions(%q, %q) = %d, want %d", c.candidate, c.current, got, c.want)
+        }
+    }
+}
+
+func assertNoArchiveRequest(t *testing.T, fake *fakeGitHub) {
+    t.Helper()
     if n := fake.archiveRequests.Load(); n != 0 {
         t.Fatalf("archive was requested %d times; want 0", n)
     }

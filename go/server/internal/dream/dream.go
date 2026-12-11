@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -77,6 +78,10 @@ type Job struct {
 	// startDreamScheduler stopped its scheduledTask (hot reload).
 	taskMu sync.Mutex
 	task   *cron.Task
+
+	// budgetSpent is set when a call of this run was refused for the dream
+	// budget (LLM-1286, noteBudget); the run then starts no more days.
+	budgetSpent atomic.Bool
 }
 
 func (j *Job) log(action string, details logger.Fields) {
@@ -240,16 +245,32 @@ func (a *agentRow) mayDream() bool {
 	return !a.virtual || a.dreamMode == "sim" || a.dreamMode == "sim-shared"
 }
 
-// findDreamAgent is the dream agent with the expertise tag: the first one
-// created by the system actor or a trusted creator, if it has a provider,
-// model and API key. "" when there is none (logged).
-func (j *Job) findDreamAgent(ctx context.Context, tag string) (string, error) {
+// DreamAgent is one dream writer found by its expertise tag: its actor
+// id, which the calls load it by, and its name, for notes' created_by and
+// the logs. The zero value is none.
+type DreamAgent struct {
+	ID   int
+	Name string
+}
+
+// findDreamAgent is the dream agent with the expertise tag: the first
+// virtual agent, by actor id, created by the system actor or a trusted
+// creator, if it has a provider, model and API key. The zero DreamAgent
+// when there is none (logged).
+//
+// Only virtual agents qualify, and the order is fixed (LLM-1286): the tag
+// alone once picked any actor that carried it, in whatever order Postgres
+// returned the rows. The tag itself can only be set by a superadmin
+// (permissions.SaveReservedExpertise).
+func (j *Job) findDreamAgent(ctx context.Context, tag string) (DreamAgent, error) {
 	rows, err := j.DB.Query(ctx, `SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key
          FROM actors ac
          JOIN agent_configuration agc ON agc.actor_id = ac.id
-         WHERE ac.expertise @> jsonb_build_array($1::text)`, tag)
+         WHERE ac.expertise @> jsonb_build_array($1::text)
+           AND agc.virtual = TRUE
+         ORDER BY ac.id`, tag)
 	if err != nil {
-		return "", err
+		return DreamAgent{}, err
 	}
 	type candidate struct {
 		id                      int
@@ -262,17 +283,17 @@ func (j *Job) findDreamAgent(ctx context.Context, tag string) (string, error) {
 		var c candidate
 		if err := rows.Scan(&c.id, &c.name, &c.createdBy, &c.provider, &c.model, &c.apiKey); err != nil {
 			rows.Close()
-			return "", err
+			return DreamAgent{}, err
 		}
 		found = append(found, c)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return "", err
+		return DreamAgent{}, err
 	}
 	if len(found) == 0 {
 		j.log("error", logger.Fields{{Key: "message", Value: "No agent found with expertise: " + tag}})
-		return "", nil
+		return DreamAgent{}, nil
 	}
 	var agent *candidate
 	for i := range found {
@@ -283,7 +304,7 @@ func (j *Job) findDreamAgent(ctx context.Context, tag string) (string, error) {
 		}
 		ok, err := j.Trust.IsTrustedCreator(ctx, *found[i].createdBy)
 		if err != nil {
-			return "", err
+			return DreamAgent{}, err
 		}
 		if ok {
 			agent = &found[i]
@@ -292,13 +313,13 @@ func (j *Job) findDreamAgent(ctx context.Context, tag string) (string, error) {
 	}
 	if agent == nil {
 		j.log("error", logger.Fields{{Key: "message", Value: `Agent with expertise "` + tag + `" not owned by system or trusted creator`}})
-		return "", nil
+		return DreamAgent{}, nil
 	}
 	if str(agent.apiKey) == "" || str(agent.provider) == "" || str(agent.model) == "" {
 		j.log("error", logger.Fields{{Key: "message", Value: agent.name + " (expertise: " + tag + ") missing provider/model/api_key"}})
-		return "", nil
+		return DreamAgent{}, nil
 	}
-	return agent.name, nil
+	return DreamAgent{ID: agent.id, Name: agent.name}, nil
 }
 
 // Run is runDream: one dream run, serialized against any other run by the
@@ -322,6 +343,7 @@ func (j *Job) Run(ctx context.Context) (logger.Fields, error) {
 		return logger.Fields{{Key: "skipped", Value: true}, {Key: "reason", Value: "already running"}}, nil
 	}
 	defer lock.release(ctx)
+	j.budgetSpent.Store(false)
 	result, err := j.runAgents(ctx, lock)
 	if err != nil {
 		return nil, err
@@ -343,15 +365,15 @@ var dreamTags = []string{
 // runAgents is runDreamAgents: every cursor read and write below runs
 // under the caller's lock.
 func (j *Job) runAgents(ctx context.Context, lock *runLock) (logger.Fields, error) {
-	found := map[string]string{}
+	found := map[string]DreamAgent{}
 	for _, tag := range dreamTags {
-		name, err := j.findDreamAgent(ctx, tag)
+		agent, err := j.findDreamAgent(ctx, tag)
 		if err != nil {
 			return nil, err
 		}
-		found[tag] = name
+		found[tag] = agent
 	}
-	if found["dream-companion"] == "" && found["dream-technical"] == "" && found["dream-sim"] == "" {
+	if found["dream-companion"].Name == "" && found["dream-technical"].Name == "" && found["dream-sim"].Name == "" {
 		j.log("abort", logger.Fields{{Key: "reason", Value: "No dream agent found or valid"}})
 		return logger.Fields{{Key: "error", Value: "No valid dream agents found. At least one of dream-companion, dream-technical, or dream-sim must exist and be created by a trusted creator."}}, nil
 	}
@@ -442,7 +464,7 @@ func (j *Job) runAgents(ctx context.Context, lock *runLock) (logger.Fields, erro
 
 // dreamAgent dreams one agent and appends its result. skipDelay is true
 // where Node continued to the next agent without the pause.
-func (j *Job) dreamAgent(ctx context.Context, agent *agentRow, found map[string]string, results *[]logger.Fields, lock *runLock) (skipDelay bool, err error) {
+func (j *Job) dreamAgent(ctx context.Context, agent *agentRow, found map[string]DreamAgent, results *[]logger.Fields, lock *runLock) (skipDelay bool, err error) {
 	if !agent.mayDream() {
 		*results = append(*results, logger.Fields{{Key: "agent", Value: agent.name}, {Key: "skipped", Value: true}, {Key: "reason", Value: "virtual agent outside the village"}})
 		return true, nil
@@ -460,7 +482,7 @@ func (j *Job) dreamAgent(ctx context.Context, agent *agentRow, found map[string]
 	case "sim":
 		names = agentNames{dream: found["dream-sim"], soul: found["dream-sim-soul"], people: found["dream-sim-people"], learnings: found["dream-sim-learnings"]}
 	}
-	if names.dream == "" {
+	if names.dream.Name == "" {
 		*results = append(*results, logger.Fields{{Key: "agent", Value: agent.name}, {Key: "error", Value: "dream-" + agent.dreamMode + " agent not available"}})
 		return true, nil
 	}
@@ -599,6 +621,14 @@ func (j *Job) runChunkLoop(ctx context.Context, agent *agentRow, names agentName
 		if err := boundary(ctx, lock); err != nil {
 			return nil, err
 		}
+		// The dream budget is spent: this day and the later ones keep their
+		// cursor for the next run, without a call that would be refused.
+		if j.budgetSpent.Load() {
+			chunkDate := utcDate(c.from)
+			j.log("budget-stop", logger.Fields{{Key: "agent", Value: agent.name}, {Key: "chunkDate", Value: chunkDate}})
+			results = append(results, logger.Fields{{Key: "chunkDate", Value: chunkDate}, {Key: "skipped", Value: true}, {Key: "reason", Value: "dream budget spent"}})
+			break
+		}
 		r, err := j.processChunk(ctx, agent, names, c, sc)
 		if err == nil {
 			results = append(results, r)
@@ -635,8 +665,8 @@ func (j *Job) runChunkLoop(ctx context.Context, agent *agentRow, names agentName
 // (dream_mode sim-shared) under its own prefix and cursor, without a soul
 // (a villager's soul is the engine's about_me). One bad villager never
 // fails the others; the aggregate result counts the failures.
-func (j *Job) processSharedAgent(ctx context.Context, agent *agentRow, found map[string]string, results *[]logger.Fields, lock *runLock) error {
-	if found["dream-sim"] == "" {
+func (j *Job) processSharedAgent(ctx context.Context, agent *agentRow, found map[string]DreamAgent, results *[]logger.Fields, lock *runLock) error {
+	if found["dream-sim"].Name == "" {
 		*results = append(*results, logger.Fields{
 			{Key: "agent", Value: agent.name}, {Key: "mode", Value: "sim-shared"},
 			{Key: "failedActorCount", Value: 1}, {Key: "error", Value: "dream-sim agent not available"},
@@ -936,9 +966,10 @@ func (j *Job) Start() (*cron.Task, error) {
 }
 
 // FindDreamAgent is findDreamAgent for the other callers of the dream
-// agents (/sim/soul): the agent with the expertise tag, or "" (logged).
-// It needs DB, Log and Trust.
-func (j *Job) FindDreamAgent(ctx context.Context, tag string) (string, error) {
+// agents (/sim/soul, /admin/dream/consolidate-people): the agent with the
+// expertise tag, or the zero DreamAgent (logged). It needs DB, Log and
+// Trust.
+func (j *Job) FindDreamAgent(ctx context.Context, tag string) (DreamAgent, error) {
 	return j.findDreamAgent(ctx, tag)
 }
 

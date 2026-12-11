@@ -245,6 +245,10 @@ type recorder struct {
 	// inside each provider call.
 	block  map[string]bool
 	onCall func()
+	// hold makes a query kind signal started when it begins, then wait
+	// until its channel is closed (admit_test.go).
+	hold    map[string]chan struct{}
+	started chan string
 	// onDuring handles an answer's During triggers inside the call.
 	onDuring func(payload json.RawMessage)
 	// project keeps only these columns of a kind's golden rows (Node read
@@ -269,10 +273,11 @@ type recorder struct {
 
 // goOnlyKinds are queries the Go service makes that Node never did, so no
 // golden recording has them: the mail's image attachments (LLM-1040; Node
-// mail had none) and the check that a mail was not unsent (LLM-1285). They
-// answer from a scenario's rows, else goOnlyDefaults, and stay out of the
-// compared sequence; mail_images_test.go and mail_unsent_test.go cover them.
-var goOnlyKinds = map[string]bool{"mail-attachments": true, "mail-live": true}
+// mail had none), the shared spend budget (LLM-1286) and the check that a
+// mail was not unsent (LLM-1285). They answer from a scenario's rows, else
+// goOnlyDefaults, and stay out of the compared sequence; mail_images_test.go
+// and mail_unsent_test.go cover them.
+var goOnlyKinds = map[string]bool{"mail-attachments": true, "shared-budget": true, "mail-live": true}
 
 // goOnlyDefaults answer a Go-only kind a scenario has no rows for: every
 // Node golden's mail was live.
@@ -287,6 +292,8 @@ var kinds = []struct {
 	{"load-agent", regexp.MustCompile(`SELECT ac\.id AS actor_id, ac\.name AS agent`)},
 	{"rate-overrides", regexp.MustCompile(`SELECT ac\.configuration FROM agent_configuration`)},
 	{"cost-sums", regexp.MustCompile(`SUM\(CASE WHEN created_at`)},
+	// The dream job's daily budget (LLM-1286; Go only).
+	{"shared-budget", regexp.MustCompile(`WHERE context = ANY\(\$1\)`)},
 	{"usage-insert", regexp.MustCompile(`INSERT INTO virtual_agent_usage`)},
 	{"call-insert", regexp.MustCompile(`INSERT INTO virtual_agent_calls`)},
 	{"active-on", regexp.MustCompile(`UPDATE actors SET active_since = NOW\(\)`)},
@@ -393,6 +400,13 @@ func (r *recorder) query(ctx context.Context, sql string, args []any) (string, [
 	}
 	if r.block[kind] {
 		<-ctx.Done()
+	}
+	if release, ok := r.hold[kind]; ok {
+		r.started <- kind
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return kind, nil, err

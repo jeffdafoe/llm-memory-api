@@ -175,6 +175,18 @@ func str(s *string) string {
 // LoadAgent is loadAgent: the agent's row, or nil when it has no
 // agent_configuration row.
 func (s *Service) LoadAgent(ctx context.Context, name string) (*Agent, error) {
+	return s.loadAgentWhere(ctx, "ac.name = $1", name)
+}
+
+// LoadAgentByID is LoadAgent by actor id (LLM-1286): nil when the actor
+// has no agent_configuration row.
+func (s *Service) LoadAgentByID(ctx context.Context, actorID int) (*Agent, error) {
+	return s.loadAgentWhere(ctx, "ac.id = $1", actorID)
+}
+
+// loadAgentWhere reads one agent row; where is a fixed condition on ac
+// with one parameter, never caller text.
+func (s *Service) loadAgentWhere(ctx context.Context, where string, key any) (*Agent, error) {
 	var a Agent
 	err := s.DB.QueryRow(ctx,
 		`SELECT ac.id AS actor_id, ac.name AS agent, agc.virtual, agc.provider, agc.model, agc.api_key, agc.configuration,
@@ -182,7 +194,7 @@ func (s *Service) LoadAgent(ctx context.Context, name string) (*Agent, error) {
                 agc.cache_prompts, agc.learning_enabled, agc.max_tokens, agc.temperature::text, agc.dream_mode
          FROM agent_configuration agc
          JOIN actors ac ON ac.id = agc.actor_id
-         WHERE ac.name = $1`, name).Scan(
+         WHERE `+where, key).Scan(
 		&a.ActorID, &a.Name, &a.Virtual, &a.Provider, &a.Model, &a.APIKey, &a.Configuration,
 		&a.StartupInstructions, &a.Personality, &a.Expertise, &a.CostBudgetDaily, &a.CostBudgetMonthly,
 		&a.CachePrompts, &a.LearningEnabled, &a.MaxTokens, &a.Temperature, &a.DreamMode)

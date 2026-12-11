@@ -15,7 +15,7 @@ import (
 // agentNames are the virtual agents that write one identity's day: the
 // dream itself, and optionally the soul, people and learnings writers.
 type agentNames struct {
-	dream, soul, people, learnings string
+	dream, soul, people, learnings DreamAgent
 }
 
 // scope selects the slug subtree and the self identity of a chunk: the
@@ -114,7 +114,7 @@ type PersonResult struct {
 // for the updated file and saves it when it changed. A truncated reply
 // keeps the prior file, since the writer rewrites the whole file and a
 // cut-off one would drop what it did not reach.
-func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName, peopleAgent, slug, display, excerpts, today string, opts PersonOptions) (PersonResult, error) {
+func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName string, peopleAgent DreamAgent, slug, display, excerpts, today string, opts PersonOptions) (PersonResult, error) {
 	selfLabel := opts.SelfLabel
 	if selfLabel == "" {
 		selfLabel = agentName
@@ -141,7 +141,8 @@ func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName, peopleAgent
 		existingFile = n.Content
 	}
 
-	res, err := j.Agents.Invoke(ctx, peopleAgent, virtualagent.InvokeOptions{
+	res, err := j.Agents.Invoke(ctx, peopleAgent.Name, virtualagent.InvokeOptions{
+		AgentID: peopleAgent.ID, DreamBudget: true,
 		UserMessage: buildPersonUserMessage(personMessage{
 			selfLabel: selfLabel, display: display, today: today, existingFile: existingFile,
 			ledger: opts.Ledger, said: excerpts,
@@ -178,7 +179,7 @@ func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName, peopleAgent
 	if changed && !opts.DryRun {
 		if _, err := j.Notes.Save(ctx, notes.SaveInput{
 			Namespace: agentName, Title: "People — " + display, Content: updated,
-			Slug: peopleSlug, CreatedBy: peopleAgent, Upsert: true,
+			Slug: peopleSlug, CreatedBy: peopleAgent.Name, Upsert: true,
 			NamespaceActorID: opts.NamespaceActorID,
 		}); err != nil {
 			return PersonResult{}, err
@@ -357,6 +358,13 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 	// and a notes log always has its headers, so filtered is not empty
 	// here, as Node's !filtered check after it assumed.
 
+	// The day's log goes to the dream, people and learnings writers, so
+	// its size is their input cost (LLM-1286).
+	if capped, cut := capLog(filtered, j.configCap(maxLogCharsConfigKey, defaultMaxLogChars)); cut {
+		j.logCapped("chunk-log-capped", agent.name, chunkDate, jsutil.UTF16Len(filtered), jsutil.UTF16Len(capped))
+		filtered = capped
+	}
+
 	j.log("chunk-processing", logger.Fields{
 		{Key: "agent", Value: agent.name},
 		{Key: "mode", Value: agent.dreamMode},
@@ -376,10 +384,14 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 	}
 	userMessage += filtered + "\n\nAlso provide a brief title summarizing the overarching subject of the day."
 
-	res, err := j.Agents.Invoke(ctx, names.dream, virtualagent.InvokeOptions{
+	res, err := j.Agents.Invoke(ctx, names.dream.Name, virtualagent.InvokeOptions{
 		UserMessage: userMessage, Context: "dream", SkipRateLimit: true, SkipCostLimit: true, Retry: true,
+		AgentID: names.dream.ID, DreamBudget: true,
 	})
 	if err != nil {
+		// A refused dream fails the chunk, so its cursor stays and the
+		// next run dreams the day once the budget allows.
+		j.noteBudget(err)
 		return nil, err
 	}
 	content, err := matchText(res.Text)
@@ -395,7 +407,7 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 	// saves below do the same.
 	slug := slugPrefix + "dreams/" + chunkDate + "-" + slugify(title)
 	if _, err := j.Notes.Save(ctx, notes.SaveInput{
-		Namespace: agent.name, Title: title + " (" + chunkDate + ")", Content: content, Slug: slug, CreatedBy: names.dream,
+		Namespace: agent.name, Title: title + " (" + chunkDate + ")", Content: content, Slug: slug, CreatedBy: names.dream.Name,
 		NamespaceActorID: agent.actorID,
 	}); err != nil {
 		return nil, err
@@ -406,24 +418,56 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 	// lives in the engine (actor_narrative_state.about_me), and one
 	// namespace-root context/soul would be shared by every pooled villager,
 	// so a prefixed scope never writes one.
-	if names.soul != "" && slugPrefix == "" {
-		if err := j.soulPass(ctx, agent, names.soul, chunkDate, content); err != nil {
+	//
+	// Once the dream budget is spent (LLM-1286), the passes still to run
+	// are dropped, not retried: the dream is saved, and the cursor moves
+	// on so the next run does not pay for the dream again. The chunk then
+	// reports itself partial, with the passes it dropped.
+	var dropped []string
+	if names.soul.Name != "" && slugPrefix == "" {
+		if j.budgetSpent.Load() {
+			dropped = append(dropped, "soul")
+		} else if err := j.soulPass(ctx, agent, names.soul, chunkDate, content); err != nil {
+			if j.noteBudget(err) {
+				dropped = append(dropped, "soul")
+			}
 			j.log("chunk-soul-error", logger.Fields{{Key: "agent", Value: agent.name}, {Key: "chunkDate", Value: chunkDate}, {Key: "error", Value: message(err)}})
 		}
 	}
 
 	// Notes mode writes only dreams and the soul: the speaker parser would
 	// read curated prose as phantom speakers.
-	if names.people != "" && !notesMode {
-		j.peoplePass(ctx, agent, names.people, filtered, selfName, slugPrefix, chunkDate)
+	if names.people.Name != "" && !notesMode {
+		if j.budgetSpent.Load() || !j.peoplePass(ctx, agent, names.people, filtered, selfName, slugPrefix, chunkDate) {
+			dropped = append(dropped, "people")
+		}
 	}
 
 	// The day's learnings note, for sim agents, whose turns are all tool
 	// use and so never reach the per-turn extractor.
-	if names.learnings != "" && !notesMode {
-		if err := j.learningsPass(ctx, agent, names.learnings, filtered, selfName, slugPrefix, chunkDate); err != nil {
+	if names.learnings.Name != "" && !notesMode {
+		if j.budgetSpent.Load() {
+			dropped = append(dropped, "learnings")
+		} else if err := j.learningsPass(ctx, agent, names.learnings, filtered, selfName, slugPrefix, chunkDate); err != nil {
+			if j.noteBudget(err) {
+				dropped = append(dropped, "learnings")
+			}
 			j.log("chunk-learnings-error", logger.Fields{{Key: "agent", Value: agent.name}, {Key: "chunkDate", Value: chunkDate}, {Key: "error", Value: message(err)}})
 		}
+	}
+	if len(dropped) > 0 {
+		j.log("chunk-partial", logger.Fields{
+			{Key: "agent", Value: agent.name}, {Key: "chunkDate", Value: chunkDate},
+			{Key: "reason", Value: "dream budget spent"}, {Key: "droppedPasses", Value: dropped},
+		})
+		return logger.Fields{
+			{Key: "processed", Value: true},
+			{Key: "partial", Value: true},
+			{Key: "droppedPasses", Value: dropped},
+			{Key: "chunkDate", Value: chunkDate},
+			{Key: "slug", Value: slug},
+			{Key: "title", Value: title},
+		}, nil
 	}
 
 	return logger.Fields{
@@ -442,7 +486,7 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 // truncated write) it rebuilds from the latest dreams instead of evolving
 // the stub, which the writer would otherwise compound. A truncated reply,
 // an empty one, or one that opens with the model's reasoning is not saved.
-func (j *Job) soulPass(ctx context.Context, agent *agentRow, soulAgent, chunkDate, dreamContent string) error {
+func (j *Job) soulPass(ctx context.Context, agent *agentRow, soulAgent DreamAgent, chunkDate, dreamContent string) error {
 	existingSoul := ""
 	if n, err := j.Notes.Read(ctx, agent.name, "context/soul"); err == nil {
 		existingSoul = n.Content
@@ -488,7 +532,8 @@ func (j *Job) soulPass(ctx context.Context, agent *agentRow, soulAgent, chunkDat
 		}
 	}
 
-	res, err := j.Agents.Invoke(ctx, soulAgent, virtualagent.InvokeOptions{
+	res, err := j.Agents.Invoke(ctx, soulAgent.Name, virtualagent.InvokeOptions{
+		AgentID: soulAgent.ID, DreamBudget: true,
 		UserMessage: buildSoulUserMessage(soulMessage{
 			agentName: agent.name, startupInstructions: str(agent.startupInstructions),
 			existingSoul: existingSoul, needsRebuild: needsRebuild, backloadDreams: backload,
@@ -535,7 +580,7 @@ func (j *Job) soulPass(ctx context.Context, agent *agentRow, soulAgent, chunkDat
 		return nil
 	}
 	if _, err := j.Notes.Save(ctx, notes.SaveInput{
-		Namespace: agent.name, Title: "Soul", Content: trimmed, Slug: "context/soul", CreatedBy: soulAgent, Upsert: true,
+		Namespace: agent.name, Title: "Soul", Content: trimmed, Slug: "context/soul", CreatedBy: soulAgent.Name, Upsert: true,
 		NamespaceActorID: agent.actorID,
 	}); err != nil {
 		return err
@@ -546,13 +591,22 @@ func (j *Job) soulPass(ctx context.Context, agent *agentRow, soulAgent, chunkDat
 
 // peoplePass updates the relationship file of each person in the day who
 // has a ledger line or speech. One person's failure is logged and the
-// others go on.
-func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent, filtered, selfName, slugPrefix, chunkDate string) {
-	sections := buildPersonExcerptSections(filtered, selfName, extractSpeakers(filtered, selfName))
-	for _, s := range sections {
-		if len(s.ledger) == 0 && len(s.said) == 0 {
-			continue
+// others go on, except a refusal for the dream budget, which stops the
+// pass: complete is false when it stopped so.
+func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent DreamAgent, filtered, selfName, slugPrefix, chunkDate string) (complete bool) {
+	var sections []*personSection
+	for _, s := range buildPersonExcerptSections(filtered, selfName, extractSpeakers(filtered, selfName)) {
+		if len(s.ledger) > 0 || len(s.said) > 0 {
+			sections = append(sections, s)
 		}
+	}
+	// One people-writer call per person: a cap keeps a day that names
+	// many speakers from becoming many calls (LLM-1286).
+	if kept := capPeople(sections, j.configCap(maxPeopleConfigKey, defaultMaxPeoplePerChunk)); len(kept) < len(sections) {
+		j.logCapped("chunk-people-capped", agent.name, chunkDate, len(sections), len(kept))
+		sections = kept
+	}
+	for _, s := range sections {
 		res, err := j.RunPersonContextUpdate(ctx, agent.name, peopleAgent, s.slug, s.display,
 			strings.Join(s.said, "\n"), chunkDate,
 			PersonOptions{SlugPrefix: slugPrefix, SelfLabel: selfName, Ledger: s.ledger, NamespaceActorID: agent.actorID})
@@ -561,6 +615,9 @@ func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent, filt
 				{Key: "agent", Value: agent.name}, {Key: "chunkDate", Value: chunkDate},
 				{Key: "person", Value: s.display}, {Key: "error", Value: message(err)},
 			})
+			if j.noteBudget(err) {
+				return false
+			}
 			continue
 		}
 		if res.Written {
@@ -570,12 +627,13 @@ func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent, filt
 			})
 		}
 	}
+	return true
 }
 
 // learningsPass writes learnings/<date>-sim-day, refining the day's note
 // when one exists. A truncated reply keeps the prior note; NONE or an
 // empty reply writes nothing.
-func (j *Job) learningsPass(ctx context.Context, agent *agentRow, learningsAgent, filtered, selfName, slugPrefix, chunkDate string) error {
+func (j *Job) learningsPass(ctx context.Context, agent *agentRow, learningsAgent DreamAgent, filtered, selfName, slugPrefix, chunkDate string) error {
 	slug := slugPrefix + "learnings/" + chunkDate + "-sim-day"
 	existing := ""
 	if n, err := j.Notes.Read(ctx, agent.name, slug); err == nil {
@@ -587,8 +645,9 @@ func (j *Job) learningsPass(ctx context.Context, agent *agentRow, learningsAgent
 	}
 	msg += "## Day's conversation excerpts\n\n" + filtered
 
-	res, err := j.Agents.Invoke(ctx, learningsAgent, virtualagent.InvokeOptions{
+	res, err := j.Agents.Invoke(ctx, learningsAgent.Name, virtualagent.InvokeOptions{
 		UserMessage: msg, Context: "learnings", SkipRateLimit: true, SkipCostLimit: true, Retry: true,
+		AgentID: learningsAgent.ID, DreamBudget: true,
 	})
 	if err != nil {
 		return err
@@ -606,7 +665,7 @@ func (j *Job) learningsPass(ctx context.Context, agent *agentRow, learningsAgent
 	case trimmed != "" && strings.ToUpper(trimmed) != "NONE":
 		if _, err := j.Notes.Save(ctx, notes.SaveInput{
 			Namespace: agent.name, Title: "Learnings — " + chunkDate, Content: trimmed,
-			Slug: slug, CreatedBy: learningsAgent, Upsert: true,
+			Slug: slug, CreatedBy: learningsAgent.Name, Upsert: true,
 			NamespaceActorID: agent.actorID,
 		}); err != nil {
 			return err

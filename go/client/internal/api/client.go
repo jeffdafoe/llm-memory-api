@@ -51,6 +51,11 @@ type loginResponse struct {
 // New creates a Client and logs in to obtain a session token.
 // The caller should defer client.Logout() to clean up the session.
 func New(cfg *config.AgentConfig) (*Client, error) {
+    // Checked here, before the login sends the passphrase, so that every
+    // tool that uses this client (memory-sync, mail-send) gets the check.
+    if err := config.CheckAPIURL(cfg.APIURL); err != nil {
+        return nil, err
+    }
     c := &Client{
         baseURL: cfg.APIURL,
         agent:   cfg.Agent,

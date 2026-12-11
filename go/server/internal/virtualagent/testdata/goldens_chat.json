@@ -5404,6 +5404,12 @@
      ]
     },
     {
+     "kind": "cost-sums",
+     "params": [
+      "7"
+     ]
+    },
+    {
      "kind": "active-on",
      "params": [
       "7"
@@ -14924,6 +14930,12 @@
      ]
     },
     {
+     "kind": "cost-sums",
+     "params": [
+      "7"
+     ]
+    },
+    {
      "kind": "active-on",
      "params": [
       "7"
@@ -15290,6 +15302,12 @@
      ]
     },
     {
+     "kind": "cost-sums",
+     "params": [
+      "7"
+     ]
+    },
+    {
      "kind": "active-on",
      "params": [
       "7"
@@ -15628,6 +15646,12 @@
      ]
     },
     {
+     "kind": "cost-sums",
+     "params": [
+      "7"
+     ]
+    },
+    {
      "kind": "active-on",
      "params": [
       "7"
@@ -15645,6 +15669,12 @@
      "params": [
       "degraded",
       "va"
+     ]
+    },
+    {
+     "kind": "cost-sums",
+     "params": [
+      "7"
      ]
     },
     {

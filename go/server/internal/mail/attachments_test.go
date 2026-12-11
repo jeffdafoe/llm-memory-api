@@ -90,10 +90,10 @@ func TestValidateAttachments(t *testing.T) {
 		{Filename: "a.png", MediaType: "image/png", Data: pngData},
 		{Filename: "b.jpg", MediaType: "image/jpeg", Data: jpegData},
 	}
-	if err := validateAttachments(ok); err != nil {
+	if err := validateAttachments(context.Background(), ok); err != nil {
 		t.Errorf("PNG and JPEG: %v", err)
 	}
-	if err := validateAttachments(nil); err != nil {
+	if err := validateAttachments(context.Background(), nil); err != nil {
 		t.Errorf("none: %v", err)
 	}
 	nine := make([]Attachment, MaxAttachments+1)
@@ -122,9 +122,90 @@ func TestValidateAttachments(t *testing.T) {
 		"too many pixels": {{Filename: "p.png", MediaType: "image/png", Data: encodePNG(4000, 3001)}},
 	}
 	for name, list := range cases {
-		if err := validateAttachments(list); status(err) != 400 {
+		if err := validateAttachments(context.Background(), list); status(err) != 400 {
 			t.Errorf("%s: want 400, got %v", name, err)
 		}
+	}
+}
+
+// The images of one message may not total more than MaxMessagePixels, and
+// that is checked from the headers before any image is decoded (LLM-1284):
+// the headers here are whole, the image data after them is missing.
+func TestValidateAttachmentsTotalPixels(t *testing.T) {
+	header := encodePNG(4000, 3000)[:33] // the signature and IHDR: 12 MP declared
+	list := []Attachment{
+		{Filename: "a.png", MediaType: "image/png", Data: header},
+		{Filename: "b.png", MediaType: "image/png", Data: header},
+		{Filename: "c.png", MediaType: "image/png", Data: encodePNG(1, 1)[:33]},
+	}
+	err := validateAttachments(context.Background(), list)
+	if status(err) != 400 || err.Error() != "Attachments total more than 24000000 pixels" {
+		t.Fatalf("three images: %v", err)
+	}
+	// Two at the limit pass the header check and fail only the decode.
+	err = validateAttachments(context.Background(), list[:2])
+	if status(err) != 400 || !strings.Contains(err.Error(), "does not decode") {
+		t.Fatalf("two images: %v", err)
+	}
+}
+
+// With every decode slot taken, a decode waits, and the wait ends with its
+// context (LLM-1284).
+func TestDecodeWaitsForASlot(t *testing.T) {
+	for i := 0; i < cap(decodeSlots); i++ {
+		decodeSlots <- struct{}{}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	err := decodeImage(ctx, pngData)
+	for i := 0; i < cap(decodeSlots); i++ {
+		<-decodeSlots
+	}
+	if err != context.DeadlineExceeded {
+		t.Fatalf("err %v", err)
+	}
+	if err := decodeImage(context.Background(), pngData); err != nil {
+		t.Fatalf("a free slot: %v", err)
+	}
+	if len(decodeSlots) != 0 {
+		t.Errorf("%d slots still held", len(decodeSlots))
+	}
+}
+
+// With every slot taken and the waiting room full, a decode is refused at
+// once with 503 instead of queueing (LLM-1284).
+func TestDecodeRefusedWhenTheQueueIsFull(t *testing.T) {
+	for i := 0; i < cap(decodeSlots); i++ {
+		decodeSlots <- struct{}{}
+	}
+	decodeWaiters.Add(maxDecodeWaiters)
+	start := time.Now()
+	err := decodeImage(context.Background(), pngData)
+	decodeWaiters.Add(-maxDecodeWaiters)
+	for i := 0; i < cap(decodeSlots); i++ {
+		<-decodeSlots
+	}
+	if err != errDecodeBusy || status(err) != 503 {
+		t.Fatalf("err %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Errorf("refused only after %v", time.Since(start))
+	}
+	if decodeWaiters.Load() != 0 {
+		t.Errorf("waiters left: %d", decodeWaiters.Load())
+	}
+	// Through validateAttachments the refusal stays a 503, not a 400.
+	for i := 0; i < cap(decodeSlots); i++ {
+		decodeSlots <- struct{}{}
+	}
+	decodeWaiters.Add(maxDecodeWaiters)
+	err = validateAttachments(context.Background(), []Attachment{{Filename: "a.png", MediaType: "image/png", Data: pngData}})
+	decodeWaiters.Add(-maxDecodeWaiters)
+	for i := 0; i < cap(decodeSlots); i++ {
+		<-decodeSlots
+	}
+	if status(err) != 503 {
+		t.Fatalf("through validate: %v", err)
 	}
 }
 
@@ -278,7 +359,10 @@ func TestTruncatedImagesFailOnlyTheFullDecode(t *testing.T) {
 		if _, got, err := image.DecodeConfig(bytes.NewReader(c.data)); err != nil || got != c.format {
 			t.Errorf("%s: the header should read: %q %v", name, got, err)
 		}
-		err := checkImage(c.data, c.format)
+		if _, err := checkImageHeader(c.data, c.format); err != nil {
+			t.Errorf("%s: the header check should pass: %v", name, err)
+		}
+		err := decodeImage(context.Background(), c.data)
 		if err == nil || !strings.Contains(err.Error(), "does not decode") {
 			t.Errorf("%s: want the full decode to refuse it, got %v", name, err)
 		}

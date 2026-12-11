@@ -307,40 +307,43 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 		opts = &providers.RawOpts{Messages: []any{providers.ImageUserMessage(userMessage, images)}}
 	}
 
-	limited, err := s.IsRateLimited(ctx, agent.Name, "")
-	if err != nil {
-		return err
-	}
-	if limited {
+	// admitWithCost checks and counts the call under one lock, takes an
+	// in-flight slot, then checks the cost limit (LLM-1286). Each mail runs
+	// in its own goroutine, so a burst of mail used to pass the check
+	// together before any call was counted.
+	adm, err := s.admitWithCost(ctx, agent, "")
+	var rateLimited *RateLimitedError
+	var overCost *OverCostLimitError
+	switch {
+	case errors.As(err, &rateLimited):
 		s.logVA("direct-mail-rate-limited", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "from", Value: fromAgent}, {Key: "mailId", Value: mailID}})
 		_, err := s.Mail.Send(ctx, fromAgent, agent.Name, subject,
 			"[Error] Rate limited — too many API calls. Please wait before trying again.", mailID)
 		return err
-	}
-
-	reason, err := s.isOverCostLimit(ctx, agent)
-	if err != nil {
-		return err
-	}
-	if reason != "" {
+	case errors.As(err, &overCost):
+		reason := overCost.Reason
 		s.logVA("direct-mail-over-cost-limit", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "from", Value: fromAgent}, {Key: "mailId", Value: mailID}, {Key: "reason", Value: reason}})
 		_, err := s.Mail.Send(ctx, fromAgent, agent.Name, subject, "[Error] "+reason, mailID)
 		return err
+	case err != nil:
+		return err
 	}
+	// Given back when the handler returns, if no attempt has done so.
+	defer adm.release()
 
 	call, err := s.Providers.CreateProvider(provider, model, apiKey, conf)
 	if err != nil {
-		return err
-	}
-	if err := s.RecordCall(agent.Name, ""); err != nil {
+		adm.refund()
 		return err
 	}
 	start := s.now()
 	// Retries can run for over an hour, and the sender may unsend the mail
-	// meanwhile (LLM-1285). Each try first checks the mail is still live;
-	// an unsent one ends the retries with no call and no reply.
+	// meanwhile (LLM-1285). Each try, once past the rate, in-flight and cost
+	// checks (LLM-1286), first checks the mail is still live; an unsent one
+	// ends the retries with no call and no reply. The successful attempt's
+	// slot is held until its usage is written.
 	unsent := false
-	result, err := retryWithBackoff(ctx, s, agent.Name, func(ctx context.Context) (*providers.Result, error) {
+	attempts, held := gatedAttempts(s, agent.Name, adm, s.costGate(agent, ""), func(ctx context.Context) (*providers.Result, error) {
 		live, err := s.mailLive(ctx, mailID, agent.ActorID)
 		if err != nil {
 			return nil, err
@@ -352,7 +355,8 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 		return WithActivity(ctx, s, agent.Name, func() (*providers.Result, error) {
 			return call(ctx, system, userMessage, opts)
 		})
-	}, func(err error, info RetryInfo) error {
+	})
+	result, err := retryWithBackoff(ctx, s, agent.Name, attempts, func(err error, info RetryInfo) error {
 		// The mail may have been unsent while the failed try was out.
 		if live, liveErr := s.mailLive(ctx, mailID, agent.ActorID); liveErr != nil || !live {
 			return liveErr
@@ -367,11 +371,16 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 		return err
 	}
 	if unsent {
+		// No provider call was made: the try's admission goes back, uncounted.
+		if held.a != nil {
+			held.a.refund()
+		}
 		s.logVA("direct-mail-unsent", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "from", Value: fromAgent}, {Key: "mailId", Value: mailID}})
 		return nil
 	}
 	duration := s.now().Sub(start)
 	usageID, err := s.recordUsage(ctx, agent.Name, provider, model, result.Usage, "mail", "", "")
+	held.release()
 	if err != nil {
 		return err
 	}
