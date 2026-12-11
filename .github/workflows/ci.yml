@@ -51,6 +51,12 @@ jobs:
       - name: Test
         run: go test ./...
 
+      # The archive checker that scripts/sign-release.sh runs before it signs
+      # a release. It is its own module, with only the standard library.
+      - name: Test the release archive checker
+        working-directory: scripts/release-archive
+        run: go vet ./... && go test ./...
+
       # Known vulnerabilities in the pinned Go toolchain and in the required
       # modules, reported only where this code reaches them. A new Go
       # security release turns this red, which is the signal to raise the

@@ -22,12 +22,17 @@
 # The script works on one release, by its ID, from start to end. Steps, in
 # order; any failure stops it before step 8:
 #   1. The tag has exactly one draft release and no published one, and the
-#      tag's commit is on main.
+#      tag names the commit the maintainer approved for this release (the
+#      second argument), which is on main. The approved commit comes from
+#      the maintainer, not from GitHub: a tag moved to another commit on
+#      main, with a matching draft built from it, is refused.
 #   2. checksums.txt lists exactly the draft's other files, each with the
 #      SHA-256 that GitHub reports for the stored file.
-#   3. Each archive is a client tool archive, and the binary in it is
-#      byte-identical to a local build of the tagged commit (a clean,
-#      temporary git worktree; the toolchain from go/client/go.mod).
+#   3. The draft has exactly the archives goreleaser's matrix makes (every
+#      tool for every OS and architecture), each archive holds only what
+#      goreleaser puts in it (scripts/release-archive), and each binary is
+#      byte-identical to a local build of the commit (a clean, temporary
+#      git worktree; the toolchain from go/client/go.mod).
 #   4. Sign the exact bytes of checksums.txt (Ed25519, OpenSSL).
 #   5. Verify the signature with the committed public key.
 #   6. Upload checksums.txt.sig to the draft, download both files back and
@@ -38,8 +43,9 @@
 #      (v1.7.0-rc1) is published as a pre-release, never as latest.
 #
 # Usage:
-#   RELEASE_SIGNING_KEY="C:/path/to/release-ed25519.key" scripts/sign-release.sh [-R owner/repo] vX.Y.Z
+#   RELEASE_SIGNING_KEY="C:/path/to/release-ed25519.key" scripts/sign-release.sh [-R owner/repo] vX.Y.Z <commit>
 #
+# <commit> is the full 40-character ID of the commit approved for release.
 # RELEASE_SIGNING_KEY is the path of the PKCS#8 PEM private key. The script
 # only passes the path to openssl; it never prints or copies the key.
 # -R picks another repository, for a test against a scratch repository. The
@@ -63,7 +69,7 @@ die() {
 }
 
 usage() {
-    echo "usage: RELEASE_SIGNING_KEY=\"<private key file>\" $0 [-R owner/repo] vX.Y.Z" >&2
+    echo "usage: RELEASE_SIGNING_KEY=\"<private key file>\" $0 [-R owner/repo] vX.Y.Z <approved commit>" >&2
     exit 2
 }
 
@@ -74,13 +80,15 @@ while getopts "R:" option; do
     esac
 done
 shift $((OPTIND - 1))
-[ $# -eq 1 ] || usage
+[ $# -eq 2 ] || usage
 tag=$1
+approved_commit=$2
 
 # A client release tag: vX.Y.Z, with an optional pre-release suffix. The
 # self-update rejects anything else. The pattern also makes the tag safe to
 # place inside the jq filters below.
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "$tag is not a client release tag (vX.Y.Z or vX.Y.Z-suffix)"
+[[ $approved_commit =~ ^[0-9a-f]{40}$ ]] || die "$approved_commit is not a full 40-character commit ID"
 
 key=${RELEASE_SIGNING_KEY:-}
 [ -n "$key" ] || die "RELEASE_SIGNING_KEY is not set; set it to the path of the release signing key"
@@ -150,6 +158,7 @@ echo "  draft release $release_id"
 # A draft can name a tag that does not exist yet (publishing would create
 # it), so the tag is looked up on its own; a missing tag stops here.
 commit=$(tag_commit) || die "tag $tag does not exist in $repo"
+[ "$commit" = "$approved_commit" ] || die "$tag names $commit, not the approved commit $approved_commit"
 # compare/A...B: "ahead" or "identical" means B (main) contains A.
 on_main=$(gh api "repos/$repo/compare/$commit...refs/heads/main" --jq .status) || die "could not compare $commit with main"
 case $on_main in
@@ -201,13 +210,39 @@ git -C "$repo_root" worktree add --quiet --detach "$src" "$commit" </dev/null ||
 toolchain=$(awk '$1 == "toolchain" { print $2 }' "$src/go/client/go.mod")
 [[ $toolchain =~ ^go[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "go/client/go.mod at $commit has no toolchain line (go1.X.Y)"
 
-# release-binary.go takes the binary out of an archive the way the
-# self-update does. It is built once, outside any Go module.
-mkdir "$work/archives" "$work/ci" "$work/local"
-(cd "$work" && go build -o "$work/release-binary.exe" "$script_dir/release-binary.go" </dev/null) || die "could not build release-binary.go"
+# Every go command below ignores the caller's persisted settings (GOENV,
+# from `go env -w`) and any go.work file, which could change a build.
+export GOENV=off GOWORK=off
 
-# The names goreleaser gives the archives (.goreleaser.yml, archives):
-# <tool>_<version>_<os>_<arch>, .zip for Windows and .tar.gz otherwise.
+# release-archive checks an archive's members and takes the binary out the
+# way the self-update does. It is built from this checkout, not the tag.
+mkdir "$work/archives" "$work/ci" "$work/local"
+(cd "$script_dir/release-archive" && env -u GOFLAGS go build -o "$work/release-archive.exe" . </dev/null) || die "could not build scripts/release-archive"
+
+# The archives goreleaser makes (.goreleaser.yml: builds goos x goarch,
+# archives name_template), .zip for Windows and .tar.gz otherwise. The
+# draft must have every one and nothing else, so no client is left
+# without an update and no unchecked file is signed.
+expected_archives=$(
+    for tool in memory-sync discuss mail-send; do
+        for goos in linux windows darwin; do
+            for goarch in amd64 arm64; do
+                extension=tar.gz
+                [ "$goos" = windows ] && extension=zip
+                echo "${tool}_${version}_${goos}_${goarch}.${extension}"
+            done
+        done
+    done | sort
+)
+draft_archives=$(sed '1d' <<<"$state" | awk '$3 != "checksums.txt" { print $3 }' | sort)
+if [ "$draft_archives" != "$expected_archives" ]; then
+    echo "  archives the release must have, missing from the draft:" >&2
+    comm -23 <(echo "$expected_archives") <(echo "$draft_archives") | sed 's/^/    /' >&2
+    echo "  files in the draft that are not release archives:" >&2
+    comm -13 <(echo "$expected_archives") <(echo "$draft_archives") | sed 's/^/    /' >&2
+    die "the draft does not have exactly goreleaser's $(wc -l <<<"$expected_archives") archives"
+fi
+
 archive_pattern="^(memory-sync|discuss|mail-send)_${version//./\\.}_(linux|darwin|windows)_(amd64|arm64)\\.(tar\\.gz|zip)$"
 mismatched=()
 compared=0
@@ -216,26 +251,26 @@ echo "  rebuilding $commit with $toolchain to compare with CI's binaries"
 # reads standard input cannot consume it.
 while read -r -u 3 asset_id digest name; do
     [ "$name" = checksums.txt ] && continue
+    # The names were checked against the expected set above.
     [[ $name =~ $archive_pattern ]] || die "the draft has a file that is not a client tool archive: $name"
-    tool=${BASH_REMATCH[1]} goos=${BASH_REMATCH[2]} goarch=${BASH_REMATCH[3]} extension=${BASH_REMATCH[4]}
-    expected_extension=tar.gz
-    [ "$goos" = windows ] && expected_extension=zip
-    [ "$extension" = "$expected_extension" ] || die "$name has the wrong archive format for $goos"
+    tool=${BASH_REMATCH[1]} goos=${BASH_REMATCH[2]} goarch=${BASH_REMATCH[3]}
 
     archive=$work/archives/$name
     download_asset "$asset_id" "$archive" </dev/null || die "could not download $name"
     [ "$(sha256sum <"$archive" | cut -d' ' -f1)" = "$digest" ] || die "the downloaded $name does not match its stored digest"
     ci_binary=$work/ci/${tool}_${goos}_${goarch}
-    "$work/release-binary.exe" "$archive" "$tool" "$ci_binary" </dev/null || die "could not take $tool out of $name"
+    "$work/release-archive.exe" "$archive" "$tool" "$src" "$ci_binary" </dev/null || die "$name is not an archive goreleaser makes"
 
-    # go version prints "<file>: go1.X.Y" for a Go binary.
-    ci_toolchain=$(go version "$ci_binary" </dev/null | awk '{ print $2 }') || die "could not read the Go version of $tool in $name"
+    # go version prints "<file>: go1.X.Y" for a Go binary. The version is
+    # the last field, since the file's path may contain spaces.
+    ci_toolchain=$(go version "$ci_binary" </dev/null | awk '{ print $NF }') || die "could not read the Go version of $tool in $name"
     [ "$ci_toolchain" = "$toolchain" ] || die "$name was built with $ci_toolchain, not $toolchain from go.mod"
 
     # These settings repeat .goreleaser.yml's build (flags, ldflags, env).
     # GOFLAGS and GOEXPERIMENT from the caller's environment would change
-    # the build, so they are removed; GOAMD64 and GOARM64 are goreleaser's
-    # defaults.
+    # the build, so they are removed (GOENV and GOWORK are off above);
+    # GOAMD64 and GOARM64 are goreleaser's defaults, and GOTOOLCHAIN names
+    # the exact toolchain.
     local_binary=$work/local/${tool}_${goos}_${goarch}
     (cd "$src/go/client" && env -u GOFLAGS -u GOEXPERIMENT CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
         GOAMD64=v1 GOARM64=v8.0 GOTOOLCHAIN="$toolchain" \
