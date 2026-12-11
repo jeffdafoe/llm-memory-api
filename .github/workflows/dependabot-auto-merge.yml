@@ -3,9 +3,11 @@ name: Dependabot Auto-Merge
 on:
   pull_request:
 
+# The built-in token only reads: fetch-metadata looks up the PR. The approve
+# and merge below use the GitHub App token, which carries its own permissions.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  pull-requests: read
 
 jobs:
   auto-merge:
