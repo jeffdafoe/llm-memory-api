@@ -39,11 +39,14 @@ import (
 
 // Server holds what the tools call.
 type Server struct {
-	DB          db.DB
-	Config      *config.Store
-	Log         *logger.Logger
-	Events      events.Broadcaster
-	Namespaces  *permissions.Namespaces
+	DB         db.DB
+	Config     *config.Store
+	Log        *logger.Logger
+	Events     events.Broadcaster
+	Namespaces *permissions.Namespaces
+	// Admin answers whether a caller is a superadmin, who alone may set a
+	// dream-* expertise tag (LLM-1286). Nil refuses those tags.
+	Admin       *permissions.Admin
 	Shares      *permissions.NoteShares
 	Notes       *notes.Service
 	Memory      *memory.Service

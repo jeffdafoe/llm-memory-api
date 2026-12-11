@@ -107,6 +107,17 @@
     owner: "{{ app_user }}"
     mode: "0700"
 
+# env.j2 sets BASE_URL=https://<server_name>, and the server refuses to start
+# unless BASE_URL is an https origin (go/server/cmd/memory-api/baseurl.go).
+# Checked here, before the env file changes and the restart, so a bad host
+# name (a trailing "/", a path, a scheme) stops the deploy and the running
+# server keeps going.
+- name: Check that the server name makes a valid BASE_URL
+  assert:
+    that: server_name | default('') is match('^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?\Z')
+    fail_msg: "server_name '{{ server_name | default('') }}' is not a plain host name: BASE_URL would be https://{{ server_name | default('') }}, which the server refuses. Fix it with reinstall.sh."
+    quiet: true
+
 - name: Deploy environment file
   template:
     src: env.j2
