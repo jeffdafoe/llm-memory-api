@@ -5,8 +5,9 @@ name: Release
 # Every file in checksums.txt gets a signed build provenance attestation.
 # The workflow leaves the release as a draft: nothing here can publish it.
 # scripts/sign-release.sh, run on Jeff's machine with the release signing key
-# (which GitHub never holds), signs checksums.txt, uploads checksums.txt.sig
-# and publishes the release. The clients' self-update installs only a release
+# (which GitHub never holds), rebuilds every binary from the tagged commit,
+# and only if CI's binaries are byte-identical signs checksums.txt, uploads
+# checksums.txt.sig and publishes the release. The clients' self-update installs only a release
 # whose checksums.txt.sig verifies (LLM-1297), so a stolen token or a
 # compromised workflow cannot ship an update. The published release is the
 # repository's "latest" release, which the clients' self-update and the VPS
