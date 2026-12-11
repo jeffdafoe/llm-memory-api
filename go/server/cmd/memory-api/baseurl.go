@@ -21,7 +21,7 @@ func checkBaseURL(raw string) error {
 		return errors.New("BASE_URL is not set: set it to the server's public origin, such as https://memory.example.com")
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Hostname() == "" {
 		return errors.New("BASE_URL is not a valid URL")
 	}
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(raw, "?#") {

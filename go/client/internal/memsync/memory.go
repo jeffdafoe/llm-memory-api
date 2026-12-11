@@ -66,7 +66,9 @@ func MemorySyncWithConvConfig(client *api.Client, projectDir string, pruneRemote
 
     var localFiles []memoryFile
     for _, entry := range entries {
-        if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+        // Only regular files: a link, also one inside the folder, could
+        // lead to a file that is not a note.
+        if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".md") {
             continue
         }
         info, err := entry.Info()

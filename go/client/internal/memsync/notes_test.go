@@ -207,6 +207,10 @@ func TestNoteSyncOnlyMarkdown(t *testing.T) {
     write(t, filepath.Join(dir, "id_rsa"), "key")
     write(t, filepath.Join(dir, "sub", "config.json"), "{}")
     write(t, filepath.Join(dir, "sub", "deep.md"), "deep text")
+    // A link named .md, to a file in the same folder that is not a note.
+    if err := os.Symlink("id_rsa", filepath.Join(dir, "key.md")); err != nil {
+        t.Logf("no file link here (%v): the link case is not checked", err)
+    }
     f := &fakeServer{
         mappings: []syncMapping{
             {LocalPath: dir, Slug: "n/", Namespace: "a"},
@@ -233,6 +237,16 @@ func TestNoteSyncOnlyMarkdown(t *testing.T) {
     for _, name := range []string{filepath.Join(dir, "v1.2"), filepath.Join(allowed, "single", "settings.json")} {
         if _, err := os.Stat(name); err == nil {
             t.Errorf("%s was written", name)
+        }
+    }
+
+    // The next run reads the pulled files back as the same notes: it pushes
+    // no new slug. (The fake server gives every note the same old time, so
+    // the newer local files are pushed back under their own slugs.)
+    runSync(t, f, []string{allowed})
+    for slug := range f.saved {
+        if _, ok := map[string]bool{"n/note": true, "n/sub/deep": true, "n/v1.2": true, "x/settings.json": true}[slug]; !ok {
+            t.Errorf("second run saved a new slug %q", slug)
         }
     }
 }

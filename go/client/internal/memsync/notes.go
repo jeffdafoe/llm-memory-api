@@ -433,7 +433,8 @@ type localFile struct {
 
 // scanDir collects the .md files under dir. Only notes are synced: any other
 // file in a mapped folder (a key, a .env, a build output) is never read, so a
-// mapping set on the server cannot push it up as a note.
+// mapping set on the server cannot push it up as a note. A link is skipped
+// too, also one named .md, as it could lead to any other file in the folder.
 func scanDir(root *os.Root, dir string, relBase string, result map[string]*localFile, excludeSlugs map[string]bool) {
     opened, err := root.Open(dir)
     if err != nil {
@@ -462,7 +463,7 @@ func scanDir(root *os.Root, dir string, relBase string, result map[string]*local
 
         if entry.IsDir() {
             scanDir(root, name, relPath, result, excludeSlugs)
-        } else if strings.HasSuffix(entry.Name(), ".md") {
+        } else if entry.Type().IsRegular() && strings.HasSuffix(entry.Name(), ".md") {
             info, err := entry.Info()
             if err != nil {
                 continue

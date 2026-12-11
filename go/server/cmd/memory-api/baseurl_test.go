@@ -27,6 +27,8 @@ func TestCheckBaseURL(t *testing.T) {
 		"https://llm-memory.net?x=1",
 		"https://llm-memory.net#top",
 		"https://",
+		"https://:443",
+		"http://:3100",
 	} {
 		if err := checkBaseURL(bad); err == nil {
 			t.Errorf("%q: accepted", bad)

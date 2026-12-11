@@ -13,8 +13,9 @@ import (
     "github.com/jeffdafoe/llm-memory-api/go/client/internal/config"
 )
 
-// A link in the memory folder to a file outside it is neither read and
-// pushed nor written through by a pull. Plain files sync as before.
+// A link in the memory folder, to a file outside it or inside it, is not read
+// and pushed, and a pull does not write through a link out of the folder.
+// Plain files sync as before.
 func TestMemorySyncDoesNotFollowLinks(t *testing.T) {
     projectDir, outside := t.TempDir(), t.TempDir()
     memoryDir := filepath.Join(projectDir, "memory")
@@ -24,6 +25,11 @@ func TestMemorySyncDoesNotFollowLinks(t *testing.T) {
     if err := os.Symlink(secret, filepath.Join(memoryDir, "leak.md")); err != nil {
         // Windows needs Developer Mode or an admin account for a file link.
         t.Skipf("cannot make a file link here: %v", err)
+    }
+    // A link inside the folder, which os.Root alone would follow.
+    write(t, filepath.Join(memoryDir, "notes.txt"), "not a note")
+    if err := os.Symlink("notes.txt", filepath.Join(memoryDir, "inner.md")); err != nil {
+        t.Fatal(err)
     }
 
     var sent []memoryFile

@@ -58,9 +58,11 @@ When the script finishes, open `https://<your host>/admin/` and log in.
 | Files that nginx serves (admin UI, pages, cron scripts) | `/var/www/memory-api` |
 | Server binary | `/usr/local/bin/memory-api` |
 | Service | `memory-api-go.service`, which runs as the user `memory-api` |
-| Environment file (database URL, OpenAI key, port) | `/etc/memory-api/env` |
+| Environment file (database URL, OpenAI key, port, `BASE_URL`) | `/etc/memory-api/env` |
 | Database | PostgreSQL 17 with pgvector. The database and its user are both named `memory_api`. |
 | Web server | nginx, with TLS from Let's Encrypt. It proxies `/v1`, `/mcp`, the OAuth paths and `/admin/ws` to the server on `127.0.0.1:3100`. It serves everything else itself. |
+
+The server does not start unless `BASE_URL` is the server's public https origin, such as `https://memory.example.com`, with no path and no trailing `/`. The deploy writes it from the first server host name. If you run the server some other way, set it yourself; plain `http://` is accepted only for `localhost` or a loopback address.
 
 ## After the install
 

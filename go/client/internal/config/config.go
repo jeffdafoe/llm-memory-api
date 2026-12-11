@@ -5,6 +5,7 @@ package config
 
 import (
     "encoding/json"
+    "errors"
     "fmt"
     "net"
     "net/url"
@@ -46,16 +47,15 @@ func Load(path string) (*AgentConfig, error) {
 // session token in clear text. It must be https, except to a loopback host
 // (localhost, 127.0.0.0/8, ::1), where plain http never leaves the machine:
 // a local dev server or a test server.
+//
+// The errors never quote the value: a URL can carry credentials or a token.
 func CheckAPIURL(apiURL string) error {
     u, err := url.Parse(apiURL)
-    if err != nil {
-        return fmt.Errorf("api_url %q: %w", apiURL, err)
+    if err != nil || u.Hostname() == "" {
+        return errors.New("api_url in .agent.json is not a valid URL with a host name")
     }
     switch u.Scheme {
     case "https":
-        if u.Host == "" {
-            return fmt.Errorf("api_url %q has no host", apiURL)
-        }
         return nil
     case "http":
         host := u.Hostname()
@@ -68,8 +68,8 @@ func CheckAPIURL(apiURL string) error {
         if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
             return nil
         }
-        return fmt.Errorf("api_url %q must use https (plain http is allowed only to localhost)", apiURL)
+        return errors.New("api_url in .agent.json must use https (plain http is allowed only to localhost)")
     default:
-        return fmt.Errorf("api_url %q must be an https URL", apiURL)
+        return errors.New("api_url in .agent.json must be an https URL")
     }
 }
