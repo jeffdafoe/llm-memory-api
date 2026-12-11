@@ -9,19 +9,32 @@
 # (go/client/internal/selfupdate/release-ed25519.pub), so a release nobody
 # signed here never reaches a client.
 #
+# The signature must not vouch for whatever CI produced: a compromised
+# workflow or CI dependency could build altered binaries and a checksums.txt
+# that matches them. So this script builds every binary itself, from the
+# tagged commit, and signs only if CI's binaries are byte-identical to its
+# own. Go builds are reproducible: with -trimpath (.goreleaser.yml), the same
+# commit, toolchain and flags give the same bytes on Windows and Linux. A
+# malicious dependency already pinned in go/client/go.sum is in both builds,
+# so this check does not catch it; the Dependabot cooldown and the review of
+# dependency updates cover that.
+#
 # The script works on one release, by its ID, from start to end. Steps, in
-# order; any failure stops it before step 7:
+# order; any failure stops it before step 8:
 #   1. The tag has exactly one draft release and no published one, and the
 #      tag's commit is on main.
 #   2. checksums.txt lists exactly the draft's other files, each with the
 #      SHA-256 that GitHub reports for the stored file.
-#   3. Sign the exact bytes of checksums.txt (Ed25519, OpenSSL).
-#   4. Verify the signature with the committed public key.
-#   5. Upload checksums.txt.sig to the draft, download both files back and
+#   3. Each archive is a client tool archive, and the binary in it is
+#      byte-identical to a local build of the tagged commit (a clean,
+#      temporary git worktree; the toolchain from go/client/go.mod).
+#   4. Sign the exact bytes of checksums.txt (Ed25519, OpenSSL).
+#   5. Verify the signature with the committed public key.
+#   6. Upload checksums.txt.sig to the draft, download both files back and
 #      check they are the ones signed and verified.
-#   6. Check again that the release is the same draft, with the same files
+#   7. Check again that the release is the same draft, with the same files
 #      and digests, and that the tag still names the same commit.
-#   7. Publish the release as latest. A tag with a pre-release suffix
+#   8. Publish the release as latest. A tag with a pre-release suffix
 #      (v1.7.0-rc1) is published as a pre-release, never as latest.
 #
 # Usage:
@@ -32,9 +45,12 @@
 # -R picks another repository, for a test against a scratch repository. The
 # default is jeffdafoe/llm-memory-api.
 #
-# Needs bash, gh (logged in, with write access to the repository),
-# sha256sum and OpenSSL 3.0 or later. Runs in Git Bash on Windows and on
-# Linux.
+# Run it from a checkout of this repository (it adds a temporary worktree
+# there). Needs bash, git, go, gh (logged in, with write access to the
+# repository), sha256sum and OpenSSL 3.0 or later. Go downloads the
+# toolchain that go.mod names and the modules (checked against go.sum).
+# Runs in Git Bash on Windows and on Linux. The rebuild takes a minute or
+# two.
 
 set -euo pipefail
 
@@ -74,12 +90,22 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 public_key=$script_dir/../go/client/internal/selfupdate/release-ed25519.pub
 [ -f "$public_key" ] || die "no public key at $public_key"
 
-for tool in gh openssl sha256sum; do
+for tool in git go gh openssl sha256sum; do
     command -v "$tool" >/dev/null || die "$tool is not installed"
 done
+repo_root=$(git -C "$script_dir" rev-parse --show-toplevel) || die "$script_dir is not in a git checkout"
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+src=
+# The temporary worktree is removed through git, so the checkout does not
+# keep a record of it; then the rest of the temporary directory goes.
+cleanup() {
+    if [ -n "$src" ] && [ -d "$src" ]; then
+        git -C "$repo_root" worktree remove --force "$src" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
 
 echo "Release $tag in $repo"
 
@@ -159,7 +185,76 @@ if [ "$stored" != "$listed" ]; then
 fi
 echo "  checksums.txt lists the draft's $(wc -l <<<"$listed") files with their stored digests"
 
-# --- 3. Sign ---
+# --- 3. CI's binaries are byte-identical to a local build ---
+
+version=${tag#v}
+# The tagged commit is fetched by its ID from the repository the draft is
+# in, then checked out in a temporary worktree: a clean tree, so the
+# version control facts go build records (vcs.revision, vcs.modified) are
+# CI's.
+git -C "$repo_root" fetch --quiet --no-tags "https://github.com/$repo.git" "$commit" </dev/null || die "could not fetch $commit from $repo"
+src=$work/src
+git -C "$repo_root" worktree add --quiet --detach "$src" "$commit" </dev/null || die "could not check out $commit"
+[ "$(git -C "$src" rev-parse HEAD)" = "$commit" ] || die "the worktree is not at $commit"
+[ -z "$(git -C "$src" status --porcelain)" ] || die "the worktree of $commit is not clean"
+
+toolchain=$(awk '$1 == "toolchain" { print $2 }' "$src/go/client/go.mod")
+[[ $toolchain =~ ^go[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "go/client/go.mod at $commit has no toolchain line (go1.X.Y)"
+
+# release-binary.go takes the binary out of an archive the way the
+# self-update does. It is built once, outside any Go module.
+mkdir "$work/archives" "$work/ci" "$work/local"
+(cd "$work" && go build -o "$work/release-binary.exe" "$script_dir/release-binary.go" </dev/null) || die "could not build release-binary.go"
+
+# The names goreleaser gives the archives (.goreleaser.yml, archives):
+# <tool>_<version>_<os>_<arch>, .zip for Windows and .tar.gz otherwise.
+archive_pattern="^(memory-sync|discuss|mail-send)_${version//./\\.}_(linux|darwin|windows)_(amd64|arm64)\\.(tar\\.gz|zip)$"
+mismatched=()
+compared=0
+echo "  rebuilding $commit with $toolchain to compare with CI's binaries"
+# The list is read on file descriptor 3, so a command in the loop that
+# reads standard input cannot consume it.
+while read -r -u 3 asset_id digest name; do
+    [ "$name" = checksums.txt ] && continue
+    [[ $name =~ $archive_pattern ]] || die "the draft has a file that is not a client tool archive: $name"
+    tool=${BASH_REMATCH[1]} goos=${BASH_REMATCH[2]} goarch=${BASH_REMATCH[3]} extension=${BASH_REMATCH[4]}
+    expected_extension=tar.gz
+    [ "$goos" = windows ] && expected_extension=zip
+    [ "$extension" = "$expected_extension" ] || die "$name has the wrong archive format for $goos"
+
+    archive=$work/archives/$name
+    download_asset "$asset_id" "$archive" </dev/null || die "could not download $name"
+    [ "$(sha256sum <"$archive" | cut -d' ' -f1)" = "$digest" ] || die "the downloaded $name does not match its stored digest"
+    ci_binary=$work/ci/${tool}_${goos}_${goarch}
+    "$work/release-binary.exe" "$archive" "$tool" "$ci_binary" </dev/null || die "could not take $tool out of $name"
+
+    # go version prints "<file>: go1.X.Y" for a Go binary.
+    ci_toolchain=$(go version "$ci_binary" </dev/null | awk '{ print $2 }') || die "could not read the Go version of $tool in $name"
+    [ "$ci_toolchain" = "$toolchain" ] || die "$name was built with $ci_toolchain, not $toolchain from go.mod"
+
+    # These settings repeat .goreleaser.yml's build (flags, ldflags, env).
+    # GOFLAGS and GOEXPERIMENT from the caller's environment would change
+    # the build, so they are removed; GOAMD64 and GOARM64 are goreleaser's
+    # defaults.
+    local_binary=$work/local/${tool}_${goos}_${goarch}
+    (cd "$src/go/client" && env -u GOFLAGS -u GOEXPERIMENT CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+        GOAMD64=v1 GOARM64=v8.0 GOTOOLCHAIN="$toolchain" \
+        go build -trimpath -ldflags "-s -w -X github.com/jeffdafoe/llm-memory-api/go/client/internal/selfupdate.Version=$version" \
+        -o "$local_binary" "./cmd/$tool/" </dev/null) || die "the local build of $tool for $goos/$goarch failed"
+
+    if cmp -s "$ci_binary" "$local_binary"; then
+        echo "    $tool $goos/$goarch: identical"
+    else
+        echo "    $tool $goos/$goarch: DIFFERENT" >&2
+        mismatched+=("$name")
+    fi
+    compared=$((compared + 1))
+done 3< <(sed '1d' <<<"$state")
+[ "$compared" -gt 0 ] || die "the draft has no archives"
+[ ${#mismatched[@]} -eq 0 ] || die "CI's binary differs from the local build in: ${mismatched[*]}"
+echo "  all $compared binaries are byte-identical to the local build"
+
+# --- 4. Sign ---
 
 signature=$work/checksums.txt.sig
 # -rawin: pure Ed25519 over the file's bytes, which is what the clients'
@@ -168,13 +263,13 @@ openssl pkeyutl -sign -inkey "$key" -rawin -in "$checksums" -out "$signature" ||
 size=$(wc -c <"$signature" | tr -d ' ')
 [ "$size" -eq 64 ] || die "the signature is $size bytes; an Ed25519 signature is 64"
 
-# --- 4. Verify with the key the clients have ---
+# --- 5. Verify with the key the clients have ---
 
 openssl pkeyutl -verify -pubin -inkey "$public_key" -rawin -in "$checksums" -sigfile "$signature" >/dev/null \
     || die "the signature does not verify with $public_key: RELEASE_SIGNING_KEY is not the release signing key"
 echo "  signed checksums.txt; the signature verifies with release-ed25519.pub"
 
-# --- 5. Upload, and check what the draft now holds ---
+# --- 6. Upload, and check what the draft now holds ---
 
 # A checksums.txt.sig from an earlier, interrupted run is replaced.
 old_signatures=$(gh api "repos/$repo/releases/$release_id" --jq '.assets[] | select(.name == "checksums.txt.sig") | .id') \
@@ -193,7 +288,7 @@ openssl pkeyutl -verify -pubin -inkey "$public_key" -rawin -in "$work/checksums.
     || die "the files in the draft do not verify"
 echo "  uploaded checksums.txt.sig; the draft's files verify"
 
-# --- 6. Same draft, same files, same commit ---
+# --- 7. Same draft, same files, same commit ---
 
 # This narrows the window between the checks and the publish; it cannot
 # close it. A file swapped after this point no longer matches the signed
@@ -204,7 +299,7 @@ signature_now=$(gh api "repos/$repo/releases/$release_id" --jq '[.assets[] | sel
 [ "$signature_now" = "$signature_id $(sha256sum <"$signature" | cut -d' ' -f1)" ] || die "checksums.txt.sig in the draft changed after the upload"
 [ "$(tag_commit)" = "$commit" ] || die "tag $tag moved while the release was signed"
 
-# --- 7. Publish ---
+# --- 8. Publish ---
 
 # Both flags are set here rather than trusting the draft's: a draft whose
 # pre-release flag is off would otherwise become latest.

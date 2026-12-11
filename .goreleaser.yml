@@ -19,6 +19,12 @@ builds:
     main: ./cmd/memory-sync/
     dir: go/client
     binary: memory-sync
+    # -trimpath leaves the build machine's paths out of the binary, so the
+    # same commit builds to the same bytes anywhere. scripts/sign-release.sh
+    # rebuilds every binary that way and signs only if CI's are identical;
+    # it repeats these flags, ldflags and env, so a change here goes there.
+    flags:
+      - -trimpath
     ldflags:
       - -s -w -X github.com/jeffdafoe/llm-memory-api/go/client/internal/selfupdate.Version={{ .Version }}
     env:
@@ -35,6 +41,8 @@ builds:
     main: ./cmd/discuss/
     dir: go/client
     binary: discuss
+    flags:
+      - -trimpath
     ldflags:
       - -s -w -X github.com/jeffdafoe/llm-memory-api/go/client/internal/selfupdate.Version={{ .Version }}
     env:
@@ -51,6 +59,8 @@ builds:
     main: ./cmd/mail-send/
     dir: go/client
     binary: mail-send
+    flags:
+      - -trimpath
     ldflags:
       - -s -w -X github.com/jeffdafoe/llm-memory-api/go/client/internal/selfupdate.Version={{ .Version }}
     env:
