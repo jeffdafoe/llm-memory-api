@@ -384,6 +384,23 @@ func TestCheckSkipsWhenRunningVersionIsNotAVersion(t *testing.T) {
     assertNoArchiveRequest(t, fake)
 }
 
+// A tag without the "v" prefix is not a client release tag (the tag
+// rulesets cover v* only), even when the rest is a newer version.
+func TestCheckRefusesTagWithoutVPrefix(t *testing.T) {
+    archive := buildArchive(t, hostFormat(), testBinaryBytes)
+    archiveName := buildAssetName(testBinary, testNewVersion)
+    fake := startFakeGitHub(t, archiveName, fakeRelease{
+        archive:   archive,
+        checksums: checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
+        tagName:   testNewVersion,
+    })
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, `latest release tag "`+testNewVersion+`" does not start with "v"`)
+    assertNoArchiveRequest(t, fake)
+}
+
 // A tag that is not a semantic version cannot be ordered, so it is not
 // installed.
 func TestCheckRefusesTagThatIsNotAVersion(t *testing.T) {

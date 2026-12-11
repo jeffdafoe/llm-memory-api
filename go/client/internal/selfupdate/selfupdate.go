@@ -107,6 +107,13 @@ func Check(binaryName string) {
         return
     }
 
+    // Client releases are v* tags, and only those are covered by the
+    // repository's tag rulesets, so a tag without the "v" (1.2.3) is not
+    // one of ours.
+    if !strings.HasPrefix(latest.TagName, "v") {
+        fmt.Fprintf(output, "  Update check failed: latest release tag %q does not start with \"v\"; keeping v%s\n", latest.TagName, Version)
+        return
+    }
     latestVersion := strings.TrimPrefix(latest.TagName, "v")
     order, err := compareVersions(latestVersion, Version)
     if err != nil {
