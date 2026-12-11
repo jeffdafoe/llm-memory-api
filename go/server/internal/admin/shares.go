@@ -111,6 +111,15 @@ func (rt *ContentRoutes) sharesCreate(w http.ResponseWriter, r *http.Request) er
 	if shareWithAll && canDelete {
 		return apierr.New(http.StatusBadRequest, "Share-with-all cannot grant delete permission")
 	}
+	// The caller must hold each flag it grants (LLM-1283). A namespace
+	// grant's three flags are separate and write is all a share needs, so
+	// without this a write-only grantee could share a folder to itself with
+	// read, or give itself delete. Write is checked above.
+	granted := grantedOps(canRead, canDelete)
+	id, name := caller(r)
+	if err := rt.Namespaces.RequireAll(ctx, id, name, owner, granted...); err != nil {
+		return err
+	}
 	var granteeID int64
 	if !shareWithAll {
 		// The id checked here is the one the share stores. An actor id is a
@@ -154,11 +163,12 @@ func (rt *ContentRoutes) sharesCreate(w http.ResponseWriter, r *http.Request) er
 	if err := memory.CheckNamespaceOwners(ctx, tx, owners); err != nil {
 		return err
 	}
-	// The caller's write access to the owner namespace, checked again in
-	// this transaction under the lock (permissions.RecheckAccess): a grant
-	// the delete removed after the access check above refuses the share.
-	id, name := caller(r)
-	if err := permissions.RecheckAccess(ctx, tx, &permissions.Writer{ActorID: id, ActorName: name}, owner, permissions.Write); err != nil {
+	// The caller's write access to the owner namespace, and each flag it
+	// grants, checked again in this transaction under the lock
+	// (permissions.RecheckAccess): a grant the delete removed after the
+	// access check above refuses the share.
+	ops := append([]permissions.Operation{permissions.Write}, granted...)
+	if err := permissions.RecheckAll(ctx, tx, &permissions.Writer{ActorID: id, ActorName: name}, owner, ops...); err != nil {
 		return err
 	}
 	var existing []pgjson.Row
@@ -204,6 +214,19 @@ func (rt *ContentRoutes) sharesCreate(w http.ResponseWriter, r *http.Request) er
 	details = append(details, logger.Field{Key: "user_id", Value: User(r).ID})
 	rt.LogAdmin("share_create", details)
 	return httpapi.WriteJSON(w, http.StatusOK, map[string]pgjson.Row{"share": share})
+}
+
+// grantedOps are the operations a share with these flags gives, apart from
+// write, which every share needs the caller to hold anyway.
+func grantedOps(canRead, canDelete bool) []permissions.Operation {
+	var ops []permissions.Operation
+	if canRead {
+		ops = append(ops, permissions.Read)
+	}
+	if canDelete {
+		ops = append(ops, permissions.Delete)
+	}
+	return ops
 }
 
 // sharesRevoke is POST /admin/shares/revoke: revoke one active share, with

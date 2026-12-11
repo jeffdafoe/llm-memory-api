@@ -90,8 +90,8 @@ func (rg *rig) expectPhase1(code string) {
 	}
 	rg.mock.ExpectQuery("SELECT id, name FROM actors WHERE name").WithArgs("newcomer").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}))
-	rg.mock.ExpectQuery("SELECT 1 FROM documents WHERE namespace").WithArgs("newcomer").
-		WillReturnRows(pgxmock.NewRows([]string{"?column?"}))
+	rg.mock.ExpectQuery(`SELECT EXISTS \(SELECT 1 FROM documents WHERE namespace`).WithArgs("newcomer").
+		WillReturnRows(pgxmock.NewRows([]string{"?column?"}).AddRow(false))
 }
 
 // captured records the arguments of the statements a test inspects.
@@ -154,15 +154,12 @@ func (rg *rig) expectPhase3(lockedID int, lockedUsed, wantEmail bool, realm *any
 }
 
 // expectClaim is actors.ClaimNamespace: the documents lock, then the
-// namespace check again; taken finds a note there.
+// namespace check again; taken finds the namespace in use.
 func (rg *rig) expectClaim(taken bool) {
 	rg.mock.ExpectExec("SET LOCAL lock_timeout = '5s'").WillReturnResult(pgxmock.NewResult("SET", 0))
 	rg.mock.ExpectExec("LOCK TABLE documents IN SHARE MODE").WillReturnResult(pgxmock.NewResult("LOCK TABLE", 0))
-	rows := pgxmock.NewRows([]string{"?column?"})
-	if taken {
-		rows.AddRow(1)
-	}
-	rg.mock.ExpectQuery("SELECT 1 FROM documents WHERE namespace").WithArgs("newcomer").WillReturnRows(rows)
+	rows := pgxmock.NewRows([]string{"?column?"}).AddRow(taken)
+	rg.mock.ExpectQuery(`SELECT EXISTS \(SELECT 1 FROM documents WHERE namespace`).WithArgs("newcomer").WillReturnRows(rows)
 }
 
 func (rg *rig) post(path, body string) (int, map[string]any) {
@@ -394,12 +391,12 @@ func TestCheckName(t *testing.T) {
 	}
 	rg.mock.ExpectQuery("SELECT id, name FROM actors WHERE name").WithArgs("shared").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}))
-	rg.mock.ExpectQuery("SELECT 1 FROM documents").WithArgs("shared").WillReturnRows(pgxmock.NewRows([]string{"?column?"}).AddRow(1))
+	rg.mock.ExpectQuery(`SELECT EXISTS \(SELECT 1 FROM documents`).WithArgs("shared").WillReturnRows(pgxmock.NewRows([]string{"?column?"}).AddRow(true))
 	if _, body := rg.post("/api/check-name", `{"name":"shared"}`); body["reason"] != "This name conflicts with an existing namespace." {
 		t.Fatalf("%v", body)
 	}
 	rg.mock.ExpectQuery("SELECT id, name FROM actors WHERE name").WithArgs("fresh").WillReturnRows(pgxmock.NewRows([]string{"id", "name"}))
-	rg.mock.ExpectQuery("SELECT 1 FROM documents").WithArgs("fresh").WillReturnRows(pgxmock.NewRows([]string{"?column?"}))
+	rg.mock.ExpectQuery(`SELECT EXISTS \(SELECT 1 FROM documents`).WithArgs("fresh").WillReturnRows(pgxmock.NewRows([]string{"?column?"}).AddRow(false))
 	status, body := rg.post("/api/check-name", `{"name":"fresh"}`)
 	if status != 200 || !reflect.DeepEqual(body, map[string]any{"available": true}) {
 		t.Fatalf("%d %v", status, body)

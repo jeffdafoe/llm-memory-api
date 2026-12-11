@@ -138,6 +138,28 @@ func (n *Namespaces) RequireAccess(ctx context.Context, actorID int, actorName, 
 	return nil
 }
 
+// MoveSourceOps are the operations a note move needs on the namespace it
+// takes notes out of: write, as before, and read and delete (LLM-1283). The
+// three flags of a grant are separate, so write alone gives neither. A move
+// takes the note away from its slug, which is a delete there. It also lets
+// the caller read the note afterwards, in its own namespace or at a slug a
+// read share covers, and a refused folder move names the slugs it would
+// collide with. A rename in one namespace needs them too, for the same
+// reasons. Every move path checks the source with these, at the route
+// (RequireAll) and again in the move's transaction (RecheckAccess).
+var MoveSourceOps = []Operation{Write, Read, Delete}
+
+// RequireAll is RequireAccess for each op in turn: the 403 of the first one
+// the actor does not hold.
+func (n *Namespaces) RequireAll(ctx context.Context, actorID int, actorName, namespace string, ops ...Operation) error {
+	for _, op := range ops {
+		if err := n.RequireAccess(ctx, actorID, actorName, namespace, op); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ReadableNamespaces lists the namespaces the actor may read, for filtering a
 // search across namespaces. all is true for a wildcard read grant, and then
 // the list is nil: no filter applies.

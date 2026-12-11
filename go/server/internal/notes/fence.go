@@ -45,19 +45,19 @@ type Fence struct {
 	Writer *permissions.Writer
 }
 
-// check runs the fence's two checks in tx, for op on namespace. The caller
-// holds the namespace's folder-move lock in tx (shared, or exclusive for a
-// folder move): under it the actor delete has either not started, and then
+// check runs the fence's two checks in tx, for each op on namespace. The
+// caller holds the namespace's folder-move lock in tx (shared, or exclusive
+// for a folder move): under it the actor delete has either not started, and then
 // waits for this write and removes what it leaves, or has committed, and
 // then the actor is gone (409) or its grants are (403). Both are plain
 // reads with no row lock, so they keep the lock order at
 // moveFolderLockClass: right after the folder-move lock, before any row.
-func (f Fence) check(ctx context.Context, tx pgx.Tx, namespace string, op permissions.Operation) error {
+func (f Fence) check(ctx context.Context, tx pgx.Tx, namespace string, ops ...permissions.Operation) error {
 	if f.NamespaceActorID != 0 {
 		owners := memory.NamespaceOwners{namespace: f.NamespaceActorID}
 		if err := memory.CheckNamespaceOwners(ctx, tx, owners); err != nil {
 			return err
 		}
 	}
-	return permissions.RecheckAccess(ctx, tx, f.Writer, namespace, op)
+	return permissions.RecheckAll(ctx, tx, f.Writer, namespace, ops...)
 }

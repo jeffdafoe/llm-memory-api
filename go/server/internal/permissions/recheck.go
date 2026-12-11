@@ -89,6 +89,17 @@ func RecheckAccess(ctx context.Context, q rowQuerier, w *Writer, namespace strin
 	return nil
 }
 
+// RecheckAll is RecheckAccess for each op in turn, as RequireAll is for
+// RequireAccess.
+func RecheckAll(ctx context.Context, q rowQuerier, w *Writer, namespace string, ops ...Operation) error {
+	for _, op := range ops {
+		if err := RecheckAccess(ctx, q, w, namespace, op); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // AccessGoneError is RecheckAccess' refusal: 403, the answer the route's
 // own access check gives when the writer has no access, because that is
 // what the writer has now; a retry gets the same answer from the route.

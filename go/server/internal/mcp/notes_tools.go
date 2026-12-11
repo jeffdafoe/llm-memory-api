@@ -520,8 +520,9 @@ func (s *Server) moveNote(ctx context.Context, args *jsutil.Object, c caller) (s
 		}
 		sourceActorID = sourceFence.NamespaceActorID
 	}
-	// Write on the source (to remove) and on the target (to create).
-	if err := s.Namespaces.RequireAccess(ctx, c.actorID, c.agent, sourceNs, permissions.Write); err != nil {
+	// Write, read and delete on the source (permissions.MoveSourceOps says
+	// why), write on the target (to create).
+	if err := s.Namespaces.RequireAll(ctx, c.actorID, c.agent, sourceNs, permissions.MoveSourceOps...); err != nil {
 		return "", err
 	}
 	if targetNs != sourceNs {
@@ -560,17 +561,34 @@ func (s *Server) moveFolder(ctx context.Context, args *jsutil.Object, c caller) 
 	if err != nil {
 		return "", err
 	}
-	// Moving notes rewrites slugs in place: a write on the namespace.
-	if err := s.Namespaces.RequireAccess(ctx, c.actorID, c.agent, targetNs, permissions.Write); err != nil {
+	// Moving notes rewrites slugs in place, which is a note move on each:
+	// permissions.MoveSourceOps (write, read and delete); the refusal on a
+	// conflict below names the colliding slugs. The dry run changes nothing
+	// but lists slugs, so it needs write and read (LLM-1283).
+	dryRun, _ := args.Value("dry_run").(bool)
+	ops := permissions.MoveSourceOps
+	if dryRun {
+		ops = []permissions.Operation{permissions.Write, permissions.Read}
+	}
+	if err := s.Namespaces.RequireAll(ctx, c.actorID, c.agent, targetNs, ops...); err != nil {
 		return "", err
 	}
 	from, _ := str(args, "from_prefix")
 	to, _ := str(args, "to_prefix")
 	in := notes.MovePrefixInput{Namespace: targetNs, OldPrefix: from, NewPrefix: to, Fence: fence}
 
-	if dryRun, _ := args.Value("dry_run").(bool); dryRun {
+	if dryRun {
+		// The preview is a read, so it runs inside the caller's read fence
+		// (permissions.ReadFence), as the read tools do.
+		readFence, err := s.startRead(ctx, c, targetNs)
+		if err != nil {
+			return "", err
+		}
 		preview, err := s.Notes.PreviewMovePrefix(ctx, in)
 		if err != nil {
+			return "", err
+		}
+		if err := readFence.Check(ctx, permissions.ReadItem{Namespace: targetNs}); err != nil {
 			return "", err
 		}
 		out := fmt.Sprintf("Dry run: %d note(s) would move %s/%s* → %s/%s*", preview.WouldMove, targetNs, from, targetNs, to)

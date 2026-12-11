@@ -365,15 +365,15 @@ func TestActorsCreateRefusesANamespaceTakenAfterTheCheck(t *testing.T) {
 	grants(mock, 2, "*", "*")
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name FROM actors WHERE name = $1")).WithArgs("newcomer").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}))
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT 1 FROM documents WHERE namespace = $1")).WithArgs("newcomer").
-		WillReturnRows(pgxmock.NewRows([]string{"?column?"}))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT EXISTS (SELECT 1 FROM documents WHERE namespace = $1)")).WithArgs("newcomer").
+		WillReturnRows(pgxmock.NewRows([]string{"?column?"}).AddRow(false))
 	mock.ExpectBegin()
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT realms, email FROM actors WHERE id = $1")).WithArgs(2).
 		WillReturnRows(pgxmock.NewRows([]string{"realms", "email"}).AddRow([]string{"contract"}, (*string)(nil)))
 	mock.ExpectExec(regexp.QuoteMeta("SET LOCAL lock_timeout = '5s'")).WillReturnResult(pgxmock.NewResult("SET", 0))
 	mock.ExpectExec(regexp.QuoteMeta("LOCK TABLE documents IN SHARE MODE")).WillReturnResult(pgxmock.NewResult("LOCK TABLE", 0))
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT 1 FROM documents WHERE namespace = $1")).WithArgs("newcomer").
-		WillReturnRows(pgxmock.NewRows([]string{"?column?"}).AddRow(1))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT EXISTS (SELECT 1 FROM documents WHERE namespace = $1)")).WithArgs("newcomer").
+		WillReturnRows(pgxmock.NewRows([]string{"?column?"}).AddRow(true))
 	mock.ExpectRollback()
 	rec := httptest.NewRecorder()
 	if err := rt.actorsCreate(rec, request(`{"name":"newcomer"}`)); err != nil {
