@@ -252,7 +252,7 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 		ragContext = s.loadRAGContext(ctx, agent.Name, actorCounterpart(d.FromActorID), ragQuery)
 		peopleContext = s.loadPeopleContext(ctx, agent.Name, []string{d.FromAgent})
 	}
-	soul := s.loadSoul(ctx, agent.Name)
+	soul := s.loadSoul(ctx, agent)
 
 	var systemPrompt providers.SystemPrompt
 	switch {

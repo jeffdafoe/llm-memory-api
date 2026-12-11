@@ -729,7 +729,7 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 	}
 
 	ragContext := s.loadRAGContext(ctx, agent.Name, discussionCounterpart(jsutil.NumberString(float64(d.ID))), d.Topic)
-	soul := s.loadSoul(ctx, agent.Name)
+	soul := s.loadSoul(ctx, agent)
 	var counterparts []string
 	for _, part := range participants {
 		if part.Agent != agent.Name && part.Status == "joined" {

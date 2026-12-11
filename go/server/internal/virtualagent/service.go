@@ -158,6 +158,10 @@ type Agent struct {
 	LearningEnabled     bool
 	MaxTokens           *int
 	Temperature         *string
+	// DreamMode is agent_configuration.dream_mode (none, companion,
+	// technical, sim, sim-shared); nil when unset. It decides whether the
+	// soul goes into the prompt (soulLoads).
+	DreamMode *string
 }
 
 // str is a nullable text column as JavaScript read it: "" for NULL.
@@ -175,13 +179,13 @@ func (s *Service) LoadAgent(ctx context.Context, name string) (*Agent, error) {
 	err := s.DB.QueryRow(ctx,
 		`SELECT ac.id AS actor_id, ac.name AS agent, agc.virtual, agc.provider, agc.model, agc.api_key, agc.configuration,
                 agc.startup_instructions, agc.personality, ac.expertise, agc.cost_budget_daily::text, agc.cost_budget_monthly::text,
-                agc.cache_prompts, agc.learning_enabled, agc.max_tokens, agc.temperature::text
+                agc.cache_prompts, agc.learning_enabled, agc.max_tokens, agc.temperature::text, agc.dream_mode
          FROM agent_configuration agc
          JOIN actors ac ON ac.id = agc.actor_id
          WHERE ac.name = $1`, name).Scan(
 		&a.ActorID, &a.Name, &a.Virtual, &a.Provider, &a.Model, &a.APIKey, &a.Configuration,
 		&a.StartupInstructions, &a.Personality, &a.Expertise, &a.CostBudgetDaily, &a.CostBudgetMonthly,
-		&a.CachePrompts, &a.LearningEnabled, &a.MaxTokens, &a.Temperature)
+		&a.CachePrompts, &a.LearningEnabled, &a.MaxTokens, &a.Temperature, &a.DreamMode)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

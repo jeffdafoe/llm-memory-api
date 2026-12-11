@@ -884,7 +884,7 @@ func agentFrom(t *testing.T, raw json.RawMessage) *Agent {
 	var a Agent
 	dest := []any{&a.ActorID, &a.Name, &a.Virtual, &a.Provider, &a.Model, &a.APIKey, &a.Configuration,
 		&a.StartupInstructions, &a.Personality, &a.Expertise, &a.CostBudgetDaily, &a.CostBudgetMonthly,
-		&a.CachePrompts, &a.LearningEnabled, &a.MaxTokens, &a.Temperature}
+		&a.CachePrompts, &a.LearningEnabled, &a.MaxTokens, &a.Temperature, &a.DreamMode}
 	if err := scanRow(v, dest); err != nil {
 		t.Fatal(err)
 	}
@@ -1261,7 +1261,7 @@ func TestPrepareValueMatchesNode(t *testing.T) {
 // bookkeepingScenario is an Invoke whose agent loads and whose limits pass.
 func bookkeepingScenario(answers string) *scenario {
 	sc := &scenario{Rows: map[string]json.RawMessage{
-		"load-agent":   json.RawMessage(`[{"actor_id":7,"agent":"va","virtual":true,"provider":"anthropic","model":"claude-haiku-4-5","api_key":"enc","configuration":"{\"_configVersion\":1}","startup_instructions":"S","personality":null,"expertise":[],"cost_budget_daily":null,"cost_budget_monthly":null,"cache_prompts":false,"learning_enabled":true,"max_tokens":null,"temperature":null}]`),
+		"load-agent":   json.RawMessage(`[{"actor_id":7,"agent":"va","virtual":true,"provider":"anthropic","model":"claude-haiku-4-5","api_key":"enc","configuration":"{\"_configVersion\":1}","startup_instructions":"S","personality":null,"expertise":[],"cost_budget_daily":null,"cost_budget_monthly":null,"cache_prompts":false,"learning_enabled":true,"max_tokens":null,"temperature":null,"dream_mode":"companion"}]`),
 		"cost-sums":    json.RawMessage(`[{"cost_today":"0","cost_monthly":"0"}]`),
 		"usage-insert": json.RawMessage(`[{"id":5}]`),
 	}}

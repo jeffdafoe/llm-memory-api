@@ -277,7 +277,7 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 	}
 
 	ragContext := s.loadRAGContext(ctx, agent.Name, actorCounterpart(m.FromActorID), m.Subject+" "+m.Body)
-	soul := s.loadSoul(ctx, agent.Name)
+	soul := s.loadSoul(ctx, agent)
 	peopleContext := s.loadPeopleContext(ctx, agent.Name, []string{fromAgent})
 
 	system, err := s.buildMailSystemPrompt(agent, ragContext, soul, peopleContext)

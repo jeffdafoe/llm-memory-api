@@ -86,10 +86,24 @@ func (s *Service) loadRAGContext(ctx context.Context, agentName, counterpart, qu
 	return strings.Join(parts, "\n\n")
 }
 
+// soulLoads reports whether the agent's soul goes into its prompts: only a
+// village NPC's (dream_mode sim). The dream writes a soul from an agent's
+// transcripts, so a virtual agent that answers many correspondents would
+// carry one correspondent's words into replies to another (LLM-1298). The
+// dream job no longer writes a soul for such an agent, and a soul left from
+// before, or from a mode change, is not read either. The village is one
+// shared world by design, so its NPCs keep theirs.
+func soulLoads(agent *Agent) bool {
+	return agent.DreamMode != nil && *agent.DreamMode == "sim"
+}
+
 // loadSoul is loadSoul: the agent's context/soul note, or "" when it has
-// none or it cannot be read.
-func (s *Service) loadSoul(ctx context.Context, agentName string) string {
-	n, err := s.Notes.Read(ctx, agentName, "context/soul")
+// none, it cannot be read, or soulLoads says it stays out of the prompt.
+func (s *Service) loadSoul(ctx context.Context, agent *Agent) string {
+	if !soulLoads(agent) {
+		return ""
+	}
+	n, err := s.Notes.Read(ctx, agent.Name, "context/soul")
 	if err != nil {
 		return ""
 	}
