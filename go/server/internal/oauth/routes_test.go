@@ -575,7 +575,8 @@ func TestClientCredentials(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(1, "remi"))
 	hs.expectHolder(1, "remi", "")
 	ok := hs.do(http.MethodPost, "/oauth/token", formHeader(""), "grant_type=client_credentials&client_id=remi&client_secret=good-secret")
-	if ok.Code != 200 || decode(t, ok)["access_token"] != expectedToken("remi", "") || decode(t, ok)["expires_in"] != float64(86400) {
+	// No expires_in (LLM-1289): the token never expires.
+	if _, has := decode(t, ok)["expires_in"]; ok.Code != 200 || decode(t, ok)["access_token"] != expectedToken("remi", "") || has {
 		t.Fatalf("%d %s", ok.Code, ok.Body.String())
 	}
 	bad := hs.do(http.MethodPost, "/oauth/token", formHeader(""), "grant_type=client_credentials&client_id=remi&client_secret=bad")

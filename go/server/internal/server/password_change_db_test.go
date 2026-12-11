@@ -105,6 +105,26 @@ func TestChangePasswordEndsOtherSessionsDB(t *testing.T) {
 	}
 }
 
+// An admin passphrase reset disconnects the agent's OAuth apps as well as
+// ending its agent sessions (LLM-1289): the MCP token never expires, so the
+// new oauth_salt is what revokes a leaked one. Its web sessions and other
+// accounts keep working, and an app that connects again works.
+func TestPassphraseResetDisconnectsAppsDB(t *testing.T) {
+	fx := newPasswordFixture(t)
+	app := fx.appToken()
+	if code := fx.mcpStatus(app); code != 200 {
+		t.Fatalf("app before: %d", code)
+	}
+	fx.want("root-token", "/admin/agents/reset-passphrase", `{"agent":"norma"}`, 200, "Passphrase reset")
+	fx.sessions("norma-token", 200, "norma-second", 200, "norma-agent", 403, "root-token", 200)
+	if code := fx.mcpStatus(app); code != 401 {
+		t.Errorf("app after: %d", code)
+	}
+	if code := fx.mcpStatus(fx.appToken()); code != 200 {
+		t.Errorf("app that connected again: %d", code)
+	}
+}
+
 // A refused change leaves everything as it was.
 func TestRefusedChangeEndsNothingDB(t *testing.T) {
 	fx := newPasswordFixture(t)

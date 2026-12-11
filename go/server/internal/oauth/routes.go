@@ -13,9 +13,10 @@
 //     clients use loopback redirect URIs (loopback.go).
 //
 // The tokens are deterministic HMACs ("agent:hmac_hex", auth.HMACToken) that
-// never expire server-side. Each is computed with the account's own
-// oauth_salt (actors.OAuthHolder), so it is valid only while that account
-// holds the name.
+// never expire server-side, so the token response states no expires_in.
+// Each is computed with the account's own oauth_salt (actors.OAuthHolder),
+// so it is valid only while that account holds the name, and a new salt (a
+// password change, an admin passphrase reset) revokes it.
 package oauth
 
 import (
@@ -45,10 +46,6 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/sanitize"
 )
-
-// tokenTTLSeconds is the advertised lifetime; the token never expires
-// server-side.
-const tokenTTLSeconds = 86400
 
 // KeyFinder resolves an API key (auth.APIKeys).
 type KeyFinder interface {
@@ -553,11 +550,15 @@ func (rt *Routes) authorizePost(w http.ResponseWriter, r *http.Request) {
 	}, body["state"])
 }
 
-// tokenResponse omits expires_in only when it is 0, for a loopback client.
+// tokenResponse has no expires_in (LLM-1289). The token never expires, so a
+// lifetime would be false, and RFC 6749 5.1 lets the server leave it out.
+// No client depends on it: we issue no refresh token, claude.ai connectors
+// keep the first token for months without calling /oauth/token again, and
+// Claude Code drops a token past expires_in when it has no refresh token,
+// which made its users log in again every day.
 type tokenResponse struct {
 	AccessToken string `json:"access_token"`
 	TokenType   string `json:"token_type"`
-	ExpiresIn   int    `json:"expires_in,omitempty"`
 }
 
 // errAgentGone: the account the client proved it is was deleted before the
@@ -585,7 +586,7 @@ func (rt *Routes) issueToken(ctx context.Context, actorID int, agent string, log
 	if !found || holder.Name != agent || loginSalt != nil && holder.Salt != *loginSalt {
 		return tokenResponse{}, errAgentGone
 	}
-	return tokenResponse{auth.HMACToken(secret, agent, holder.Salt), "Bearer", tokenTTLSeconds}, nil
+	return tokenResponse{auth.HMACToken(secret, agent, holder.Salt), "Bearer"}, nil
 }
 
 // validateClient checks a client_id + client_secret pair: the agent's
@@ -723,12 +724,6 @@ func (rt *Routes) authorizationCode(w http.ResponseWriter, r *http.Request, body
 			rt.Log.LogError("oauth", "authorization-code", logger.ErrorOpts{Agent: data.agent, Message: err.Error(), Detail: fmt.Sprintf("%+v", err), StatusCode: 500})
 			writeOAuthError(w, http.StatusInternalServerError, "server_error", "Token generation failed")
 			return
-		}
-		// Claude Code drops a token past expires_in when it has no refresh
-		// token and makes the user log in again. The token never expires,
-		// so a loopback client is told no lifetime at all.
-		if _, ok := parseLoopback(data.redirectURI); ok {
-			tok.ExpiresIn = 0
 		}
 		httpapi.WriteJSON(w, http.StatusOK, tok)
 		return
