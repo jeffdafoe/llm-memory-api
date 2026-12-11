@@ -98,10 +98,7 @@ func syncSingleNote(client *api.Client, namespace string, slug string, localDir 
     var result syncResult
 
     // Derive filename from the slug's last segment
-    baseName := lastSlugSegment(slug)
-    if !strings.Contains(baseName, ".") {
-        baseName += ".md"
-    }
+    baseName := noteFileName(lastSlugSegment(slug))
     filePath, pathErr := safeName(baseName)
     if pathErr != nil {
         fmt.Fprintf(os.Stderr, "  SKIP unsafe path from slug %s: %s\n", slug, pathErr)
@@ -261,10 +258,7 @@ func syncNotePrefix(client *api.Client, namespace string, prefix string, localDi
         if excludeSlugs[lastSeg] {
             continue
         }
-        relPath := note.Slug[len(prefix):]
-        if !strings.Contains(relPath, ".") {
-            relPath += ".md"
-        }
+        relPath := noteFileName(note.Slug[len(prefix):])
         if note.DeletedAt != "" {
             deletedRelPaths[relPath] = true
         } else {
@@ -437,6 +431,9 @@ type localFile struct {
     mtime   time.Time
 }
 
+// scanDir collects the .md files under dir. Only notes are synced: any other
+// file in a mapped folder (a key, a .env, a build output) is never read, so a
+// mapping set on the server cannot push it up as a note.
 func scanDir(root *os.Root, dir string, relBase string, result map[string]*localFile, excludeSlugs map[string]bool) {
     opened, err := root.Open(dir)
     if err != nil {
@@ -465,7 +462,7 @@ func scanDir(root *os.Root, dir string, relBase string, result map[string]*local
 
         if entry.IsDir() {
             scanDir(root, name, relPath, result, excludeSlugs)
-        } else {
+        } else if strings.HasSuffix(entry.Name(), ".md") {
             info, err := entry.Info()
             if err != nil {
                 continue
@@ -529,6 +526,14 @@ func extractSyncTitle(content string, filename string) string {
     base = strings.ReplaceAll(base, "_", " ")
     base = strings.ReplaceAll(base, "-", " ")
     return base
+}
+
+// noteFileName is the local file name for a slug, or for the part of it
+// under a prefix mapping. It is always the slug plus ".md", also when the
+// slug has a dot in it: then every synced file is a .md file, which scanDir
+// reads back, and taking off the ".md" gives the slug again.
+func noteFileName(slugPart string) string {
+    return slugPart + ".md"
 }
 
 func lastSlugSegment(slug string) string {

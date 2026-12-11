@@ -16,8 +16,8 @@ The server comes in releases tagged `server-vX.Y.Z` on the [Releases](https://gi
 
 You can do one of these:
 
-- **Stay on a release (recommended).** Install with a `server-v…` tag. Deploys stay on that release until you change it.
-- **Follow `main`.** Install with no tag. Each deploy installs the newest commit on `main`. These builds are amd64 only.
+- **Stay on a release (recommended).** Install with a `server-v…` tag, or with no tag to get the latest release. Deploys stay on that release until you change it.
+- **Follow `main`.** Install a release, then change to following `main` (see [Deploy, upgrade and reinstall](#deploy-upgrade-and-reinstall) below). Each deploy installs the newest commit on `main`. These builds are amd64 only.
 
 Before it installs a build, the deploy checks the build's checksum and its signed build provenance. A file that does not pass is not installed. The [README](../README.md#releases-and-updates) explains this check.
 
@@ -32,13 +32,15 @@ sudo bash /tmp/install.sh server-vX.Y.Z
 
 The script installs git, Ansible and curl, and clones the repository to `/opt/llm-memory-api`. Then it runs two Ansible playbooks: `setup.yml`, which prepares the server, and `deploy.yml`, which installs the application.
 
-`setup.yml` asks these questions. Press Enter to accept the value in brackets.
+With no tag, the script installs the latest `server-vX.Y.Z` release.
+
+`setup.yml` asks these questions. Press Enter to accept the value in brackets. The answers to the password and key questions do not show on the screen.
 
 | Question | What to give |
 |---|---|
 | Server hostname(s) | Your host name. To use more than one, separate them with commas. The first one is the main name. |
 | Email address for Let's Encrypt | Your email address. |
-| PostgreSQL password | A new password for the database user `memory_api`. Do not keep the example default. |
+| PostgreSQL password | A new password for the database user `memory_api`, or press Enter to get a random one. |
 | OpenAI API key | Your key, for embeddings. |
 | Admin dashboard username | The name you will log in with. |
 | Admin dashboard password | The password you will log in with. |
@@ -74,7 +76,7 @@ When the script finishes, open `https://<your host>/admin/` and log in.
 | Deploy again: re-apply the playbook and restart the service | `sudo bash /opt/llm-memory-api/deploy.sh` |
 | Upgrade to a new release | Set `memory_api_release: "server-vX.Y.Z"` in `local-secrets.yml`, then run `deploy.sh`. |
 | Change to following `main` | Set `memory_api_release: ""`, then run `deploy.sh`. |
-| Change your install answers (host name, passwords, keys) | `sudo bash /opt/llm-memory-api/reinstall.sh`. It asks the questions again, with your current answers as the defaults. |
+| Change your install answers (host name, passwords, keys) | `sudo bash /opt/llm-memory-api/reinstall.sh`. It asks the questions again. Press Enter to keep a current answer: the password and key questions show `[keep current]` instead of the value. |
 
 `deploy.sh` does these steps:
 

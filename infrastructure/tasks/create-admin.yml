@@ -12,16 +12,17 @@
   register: admin_exists
 
 # The Go binary's create-user subcommand (go/server/cmd/memory-api/createuser.go),
-# installed by roles/memory-api-go.
+# installed by roles/memory-api-go. The password goes in the environment, not
+# on the command line, which any user on the server can read with ps.
 - name: Create admin user
   command:
     argv:
       - "{{ go_server_bin }}"
       - create-user
       - "{{ admin_username }}"
-      - "{{ admin_password }}"
   environment:
     DATABASE_URL: "postgresql://{{ database_user }}:{{ database_password }}@localhost:5432/{{ database_name }}"
+    MEMORY_API_USER_PASSWORD: "{{ admin_password }}"
   no_log: true
   when: admin_exists.rowcount == 0 and admin_password | default('') | length > 0
 

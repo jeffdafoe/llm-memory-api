@@ -43,8 +43,23 @@ func MemorySyncWithConvConfig(client *api.Client, projectDir string, pruneRemote
     // place the cutoff on its own clock instead of trusting ours.
     scanStart := time.Now()
 
+    // All reads and writes go through an os.Root for the memory folder. A
+    // Root refuses a name that leads out of the folder, so a link or junction
+    // in it (for example memory/x.md pointing at ~/.ssh/id_rsa) is never read
+    // and pushed, and a pull never writes through one.
+    root, err := os.OpenRoot(memoryDir)
+    if err != nil {
+        return 0, fmt.Errorf("open memory dir: %w", err)
+    }
+    defer root.Close()
+
     // Scan local .md files
-    entries, err := os.ReadDir(memoryDir)
+    opened, err := root.Open(".")
+    if err != nil {
+        return 0, fmt.Errorf("read memory dir: %w", err)
+    }
+    entries, err := opened.ReadDir(-1)
+    opened.Close()
     if err != nil {
         return 0, fmt.Errorf("read memory dir: %w", err)
     }
@@ -54,12 +69,11 @@ func MemorySyncWithConvConfig(client *api.Client, projectDir string, pruneRemote
         if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
             continue
         }
-        filePath := filepath.Join(memoryDir, entry.Name())
         info, err := entry.Info()
         if err != nil {
             continue
         }
-        content, err := os.ReadFile(filePath)
+        content, err := root.ReadFile(entry.Name())
         if err != nil {
             continue
         }
@@ -112,23 +126,21 @@ func MemorySyncWithConvConfig(client *api.Client, projectDir string, pruneRemote
             continue
         }
 
-        filePath := filepath.Join(memoryDir, action.Filename)
-
         switch action.Action {
         case "pull":
-            if err := os.WriteFile(filePath, []byte(action.Content), 0644); err != nil {
+            if err := root.WriteFile(action.Filename, []byte(action.Content), 0644); err != nil {
                 fmt.Fprintf(os.Stderr, "  PULL ERROR %s: %s\n", action.Filename, err)
                 continue
             }
             if action.RemoteUpdatedAt != "" {
-                setMtime(filePath, action.RemoteUpdatedAt)
+                setMtimeIn(root, action.Filename, action.RemoteUpdatedAt)
             }
             fmt.Printf("  PULL %s\n", action.Filename)
             pulled++
 
         case "push":
             if action.RemoteUpdatedAt != "" {
-                setMtime(filePath, action.RemoteUpdatedAt)
+                setMtimeIn(root, action.Filename, action.RemoteUpdatedAt)
             }
             fmt.Printf("  PUSH %s\n", action.Filename)
             pushed++
@@ -227,14 +239,8 @@ func isSafeFilename(name string) bool {
     return true
 }
 
-// setMtime parses an ISO timestamp and sets the file's modification time.
-func setMtime(filePath string, timestamp string) {
-    if t, ok := parseMtime(timestamp); ok {
-        _ = os.Chtimes(filePath, t, t)
-    }
-}
-
-// setMtimeIn is setMtime for a file in an opened folder.
+// setMtimeIn parses an ISO timestamp and sets the modification time of a
+// file in an opened folder.
 func setMtimeIn(root *os.Root, name string, timestamp string) {
     if t, ok := parseMtime(timestamp); ok {
         _ = root.Chtimes(name, t, t)

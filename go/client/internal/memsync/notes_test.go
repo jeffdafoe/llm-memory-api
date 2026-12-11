@@ -197,6 +197,46 @@ func TestNoteSyncStaysInTheFolder(t *testing.T) {
     }
 }
 
+// Only .md files are pushed from a mapped folder; other files are never read.
+// A slug with a dot in it is pulled to a .md file, which the next run reads
+// back as the same note instead of pulling it again.
+func TestNoteSyncOnlyMarkdown(t *testing.T) {
+    allowed := t.TempDir()
+    dir := filepath.Join(allowed, "notes")
+    write(t, filepath.Join(dir, "note.md"), "note text")
+    write(t, filepath.Join(dir, "id_rsa"), "key")
+    write(t, filepath.Join(dir, "sub", "config.json"), "{}")
+    write(t, filepath.Join(dir, "sub", "deep.md"), "deep text")
+    f := &fakeServer{
+        mappings: []syncMapping{
+            {LocalPath: dir, Slug: "n/", Namespace: "a"},
+            {LocalPath: filepath.Join(allowed, "single"), Slug: "x/settings.json", Namespace: "a"},
+        },
+        notes: map[string]string{
+            "n/v1.2":          "dotted text",
+            "x/settings.json": "single text",
+        },
+    }
+    runSync(t, f, []string{allowed})
+
+    if len(f.saved) != 2 || f.saved["n/note"] != "note text" || f.saved["n/sub/deep"] != "deep text" {
+        t.Errorf("saved %v", f.saved)
+    }
+    for name, want := range map[string]string{
+        filepath.Join(dir, "v1.2.md"):                     "dotted text",
+        filepath.Join(allowed, "single", "settings.json.md"): "single text",
+    } {
+        if got, err := os.ReadFile(name); err != nil || string(got) != want {
+            t.Errorf("%s: %q %v", name, got, err)
+        }
+    }
+    for _, name := range []string{filepath.Join(dir, "v1.2"), filepath.Join(allowed, "single", "settings.json")} {
+        if _, err := os.Stat(name); err == nil {
+            t.Errorf("%s was written", name)
+        }
+    }
+}
+
 // A mapping whose folder is reached through a link out of the allowed folder
 // is refused, and so is every mapping when nothing is allowed.
 func TestNoteSyncRefusesAMapping(t *testing.T) {
