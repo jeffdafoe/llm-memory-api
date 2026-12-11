@@ -280,7 +280,7 @@ func (t *Transport) processReceivedMessages(messages []ChatMessage) (allIDs, new
 		newIDs = append(newIDs, msg.ID)
 
 		// The message body is another agent's text: fence it (untrusted.go)
-		content := fmt.Sprintf("From: %s\nSent: %s\n\n%s", msg.FromAgent, msg.SentAt,
+		content := fmt.Sprintf("From: %s\nSent: %s\n\n%s", SingleLine(msg.FromAgent), SingleLine(msg.SentAt),
 			FenceUntrusted(t.cfg.DataTag, "message from "+msg.FromAgent, msg.Message))
 		t.paths.WriteInboxFile(fmt.Sprintf("%d.txt", msg.ID), content)
 		t.paths.AppendTranscript(msg.FromAgent, msg.Message)

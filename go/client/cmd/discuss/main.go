@@ -241,7 +241,12 @@ func runTransport(cfg *discuss.Config, command string, discussionID int) {
 		client.Logout()
 		os.Exit(1)
 	}
-	paths.WritePollScript(cfg.WorkDir)
+	if err := paths.WritePollScript(cfg.WorkDir); err != nil {
+		fmt.Fprintf(os.Stderr, "Write poll script: %s\n", err)
+		paths.ReleaseLock()
+		client.Logout()
+		os.Exit(1)
+	}
 
 	// Wait for all participants
 	if err := discuss.WaitForReady(client, discussionID, cfg, logger); err != nil {
@@ -275,7 +280,16 @@ func runTransport(cfg *discuss.Config, command string, discussionID int) {
 	proxy.Start()
 
 	// Generate prompt
-	discuss.GeneratePrompt(cfg, paths, discussionID, proxy.URL(), logger, embeddedTemplate)
+	// The launcher waits for the "Prompt written to" log line; on failure
+	// that line is never logged, so it times out instead of handing the
+	// subagent a missing or stale prompt.
+	if _, err := discuss.GeneratePrompt(cfg, paths, discussionID, proxy.URL(), logger, embeddedTemplate); err != nil {
+		fmt.Fprintf(os.Stderr, "Generate prompt: %s\n", err)
+		proxy.Close()
+		paths.ReleaseLock()
+		client.Logout()
+		os.Exit(1)
+	}
 
 	// Log summary
 	logger.Log("Discussion #%d ready", discussionID)

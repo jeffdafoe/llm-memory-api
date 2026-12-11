@@ -22,6 +22,7 @@ type Paths struct {
 	IdleTimeoutFile string
 	PromptFile     string
 	PollScript     string
+	ProxyHeaderFile string // proxy token header, read by curl -H @file
 	LockDir        string
 	LockInfoFile   string
 	ResultFile     string
@@ -40,6 +41,7 @@ func InitPaths(workDir string) *Paths {
 		IdleTimeoutFile: filepath.Join(workDir, "idle-timeout"),
 		PromptFile:      filepath.Join(workDir, "prompt.txt"),
 		PollScript:      filepath.Join(workDir, "poll.sh"),
+		ProxyHeaderFile: filepath.Join(workDir, "proxy-headers"),
 		LockDir:         lockDir,
 		LockInfoFile:    filepath.Join(lockDir, "info.json"),
 		ResultFile:      filepath.Join(workDir, "result.md"),
@@ -157,8 +159,9 @@ func (p *Paths) CheckOutbox() (string, bool) {
 }
 
 // WritePollScript writes the bash polling script that the subagent
-// uses to wait for new inbox messages or control signals.
-func (p *Paths) WritePollScript(workDir string) {
+// uses to wait for new inbox messages or control signals. The subagent
+// runs this file, so it is written with WritePrivateFile.
+func (p *Paths) WritePollScript(workDir string) error {
 	// Use forward slashes for bash compatibility on Windows
 	wd := filepath.ToSlash(workDir)
 	script := fmt.Sprintf(`#!/bin/bash
@@ -174,7 +177,7 @@ while true; do
   sleep 5
 done
 `, wd, wd)
-	os.WriteFile(p.PollScript, []byte(script), 0700)
+	return WritePrivateFile(p.PollScript, []byte(script), 0700)
 }
 
 // --- State file ---

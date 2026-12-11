@@ -2,7 +2,6 @@ package discuss
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 )
@@ -73,7 +72,6 @@ and exit.`
 		"[TOPIC]", FenceUntrusted(cfg.DataTag, "topic, set by the discussion creator", cfg.Topic),
 		"[WORK_DIR]", workDir,
 		"[DISCUSSION_ID]", fmt.Sprintf("%d", discussionID),
-		// proxyURL carries the proxy's secret path token (see proxy.go)
 		"[API_URL]", proxyURL,
 		"[API_KEY]", "", // proxy handles auth
 		"[MY_AGENT]", cfg.Agent,
@@ -84,7 +82,7 @@ and exit.`
 	)
 	prompt := replacer.Replace(templateContent)
 
-	if err := os.WriteFile(paths.PromptFile, []byte(prompt), 0600); err != nil {
+	if err := WritePrivateFile(paths.PromptFile, []byte(prompt), 0600); err != nil {
 		return "", fmt.Errorf("write prompt: %w", err)
 	}
 	logger.Log("Prompt written to %s", paths.PromptFile)

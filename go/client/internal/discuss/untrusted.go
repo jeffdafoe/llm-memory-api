@@ -21,6 +21,19 @@ import (
 // make its own text look like it came from the transport. The prompt
 // template tells the subagent how to treat these blocks.
 
+// SingleLine replaces control characters (newlines included) with spaces.
+// It is for server-supplied values printed outside a fenced block, such as
+// the sender name in an inbox file's "From:" line: a sender name with a
+// line break could otherwise add lines that look like transport text.
+func SingleLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
 // NewDataTag returns a random hex tag for one transport run.
 func NewDataTag() (string, error) {
 	buf := make([]byte, 8)

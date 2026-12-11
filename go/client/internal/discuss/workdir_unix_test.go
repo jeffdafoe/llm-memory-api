@@ -52,3 +52,54 @@ func TestEnsurePrivateDirRefusesSymlinkToFile(t *testing.T) {
 		t.Fatal("symlink to a file accepted")
 	}
 }
+
+func TestEnsurePrivateDirRefusesOtherWritableDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "discuss-4")
+	os.Mkdir(dir, 0700)
+	os.Chmod(dir, 0777) // Chmod: Mkdir's mode is cut by the umask
+	if err := EnsurePrivateDir(dir); err == nil {
+		t.Fatal("a dir writable by others was accepted")
+	}
+}
+
+// A parent writable by others without the sticky bit lets them rename
+// the work dir away and put their own in its place.
+func TestEnsurePrivateDirRefusesReplaceableAncestor(t *testing.T) {
+	shared := filepath.Join(t.TempDir(), "shared")
+	os.Mkdir(shared, 0700)
+	os.Chmod(shared, 0777)
+	err := EnsurePrivateDir(filepath.Join(shared, "llm", "discuss-5"))
+	if err == nil || !strings.Contains(err.Error(), "sticky") {
+		t.Fatalf("work dir under a replaceable parent accepted: %v", err)
+	}
+
+	// The same parent with the sticky bit (like /tmp) is fine
+	os.Chmod(shared, 0777|os.ModeSticky)
+	if err := EnsurePrivateDir(filepath.Join(shared, "llm2", "discuss-5")); err != nil {
+		t.Fatalf("sticky parent refused: %v", err)
+	}
+}
+
+// A symlink planted at poll.sh must not redirect the write.
+func TestWritePollScriptReplacesPlantedSymlink(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "victim")
+	os.WriteFile(target, []byte("original"), 0600)
+	work := filepath.Join(base, "discuss-6")
+	os.Mkdir(work, 0700)
+	paths := InitPaths(work)
+	if err := os.Symlink(target, paths.PollScript); err != nil {
+		t.Skip("symlinks unavailable")
+	}
+
+	if err := paths.WritePollScript(work); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(target); string(data) != "original" {
+		t.Fatalf("write followed the symlink: victim now %q", data)
+	}
+	info, err := os.Lstat(paths.PollScript)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0700 {
+		t.Fatalf("poll.sh not a fresh 0700 file: %v %v", info.Mode(), err)
+	}
+}

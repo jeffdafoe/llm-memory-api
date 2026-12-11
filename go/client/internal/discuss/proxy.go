@@ -18,17 +18,21 @@ import (
 // vote question or ballot reason, far below this.
 const maxProxyBodyBytes = 64 << 10
 
+// proxyTokenHeader carries the per-run proxy token.
+const proxyTokenHeader = "X-Discuss-Token"
+
 // ProxyServer is a local HTTP server that proxies discussion-related
 // API calls from the Claude subagent to the remote memory API. This
 // lets the subagent call endpoints like /vote/propose without needing
 // credentials — the proxy handles authentication.
 //
-// Because the proxy acts as the agent, every request must start its path
-// with a random per-run token (http://127.0.0.1:PORT/TOKEN/vote/cast).
-// The token is only in the subagent's prompt (prompt.txt, mode 0600), so
-// another local process or user cannot use the port. Requests with an
-// Origin header are refused, so a web page in the user's browser cannot
-// post to it either.
+// Because the proxy acts as the agent, every request must carry a random
+// per-run token in the proxyTokenHeader header. The token is written only
+// to the work dir's proxy-headers file (mode 0600, in a 0700 dir), and the
+// subagent passes it with `curl -H @file`, so it is not in the prompt and
+// not on any process's command line, where other local users could read
+// it. Requests with an Origin header are refused, so a web page in the
+// user's browser cannot post to the port either.
 type ProxyServer struct {
 	server       *http.Server
 	listener     net.Listener
@@ -73,6 +77,12 @@ func NewProxyServer(client *APIClient, discussionID int, agent string,
 	mux.HandleFunc("/conclude", p.handleConclude)
 	mux.HandleFunc("/status", p.handleStatus)
 
+	// curl -H @file reads "Name: value" lines from the file
+	header := fmt.Sprintf("%s: %s\n", proxyTokenHeader, p.token)
+	if err := WritePrivateFile(paths.ProxyHeaderFile, []byte(header), 0600); err != nil {
+		return nil, fmt.Errorf("write proxy headers: %w", err)
+	}
+
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
@@ -81,8 +91,13 @@ func NewProxyServer(client *APIClient, discussionID int, agent string,
 	p.port = listener.Addr().(*net.TCPAddr).Port
 	p.listener = listener
 	p.server = &http.Server{
-		Handler:           p.guard(mux),
+		Handler: p.guard(mux),
+		// ReadTimeout bounds reading headers AND body, so a client with
+		// the token can't hold a handler open by sending the body slowly.
+		// No WriteTimeout: a handler waits on API calls with retries.
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	return p, nil
@@ -99,18 +114,15 @@ func (p *ProxyServer) Port() int {
 	return p.port
 }
 
-// URL returns the base URL the subagent calls, including the secret path
-// token. Don't log it: the transport log is not the place for the token.
+// URL returns the base URL the subagent calls. It holds no secret; the
+// token travels in proxyTokenHeader.
 func (p *ProxyServer) URL() string {
-	return fmt.Sprintf("http://127.0.0.1:%d/%s", p.port, p.token)
+	return fmt.Sprintf("http://127.0.0.1:%d", p.port)
 }
 
 // guard wraps the endpoint mux. It is the only place the token, the
 // Origin header and the body limit are checked.
 func (p *ProxyServer) guard(next http.Handler) http.Handler {
-	// http.StripPrefix removes "/TOKEN" so the mux still sees "/vote/cast"
-	stripped := http.StripPrefix("/"+p.token, next)
-
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Browsers add Origin to cross-site POSTs (and to fetch calls);
 		// curl from the subagent never does.
@@ -119,19 +131,19 @@ func (p *ProxyServer) guard(next http.Handler) http.Handler {
 			return
 		}
 
-		// First path segment must be the token. ConstantTimeCompare takes
-		// the same time however many leading bytes match, so response
-		// timing doesn't reveal the token one byte at a time.
-		segment, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
-		if subtle.ConstantTimeCompare([]byte(segment), []byte(p.token)) != 1 {
-			p.writeError(w, http.StatusNotFound, "not found")
+		// ConstantTimeCompare takes the same time however many leading
+		// bytes match, so response timing doesn't reveal the token one
+		// byte at a time.
+		got := r.Header.Get(proxyTokenHeader)
+		if subtle.ConstantTimeCompare([]byte(got), []byte(p.token)) != 1 {
+			p.writeError(w, http.StatusUnauthorized, "missing or wrong "+proxyTokenHeader)
 			return
 		}
 
 		// MaxBytesReader makes reads past the limit fail, so readBody
 		// can't be made to buffer an unbounded body.
 		r.Body = http.MaxBytesReader(w, r.Body, maxProxyBodyBytes)
-		stripped.ServeHTTP(w, r)
+		next.ServeHTTP(w, r)
 	})
 }
 

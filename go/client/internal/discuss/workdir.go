@@ -22,13 +22,34 @@ func DefaultWorkDirBase() string {
 
 // EnsurePrivateDir creates dir (and any missing parents) with mode 0700 and
 // checks that it is safe to use: on Unix it must be a directory owned by
-// the current user, and it is narrowed to 0700 if it already existed with
-// wider permissions. A directory owned by anyone else is refused, because
-// its owner could replace the files the transport and subagent rely on.
+// the current user, not writable by anyone else, under parents nobody else
+// can use to swap it out (see workdir_unix.go). It is narrowed to 0700 if
+// it was only readable by others. Anything else is refused, because
+// another user could replace the files the transport and subagent rely on.
 // The platform-specific checks live in workdir_unix.go / workdir_other.go.
 func EnsurePrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
 	return verifyPrivateDir(dir)
+}
+
+// WritePrivateFile replaces path with a new file holding data. It removes
+// whatever is there first and creates the file with O_EXCL, which fails
+// on an existing name, symlinks included. So a link planted at poll.sh or
+// proxy-headers can't redirect the write somewhere else, and the new file
+// gets perm even if an old file had a wider mode.
+func WritePrivateFile(path string, data []byte, perm os.FileMode) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove old %s: %w", path, err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
