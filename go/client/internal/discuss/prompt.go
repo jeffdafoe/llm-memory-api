@@ -2,7 +2,6 @@ package discuss
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 )
@@ -10,7 +9,7 @@ import (
 // GeneratePrompt takes the template content (typically embedded in the
 // binary), performs variable substitution, writes the result to prompt.txt,
 // and returns the content.
-func GeneratePrompt(cfg *Config, paths *Paths, discussionID int, proxyPort int, logger *Logger, templateContent string) (string, error) {
+func GeneratePrompt(cfg *Config, paths *Paths, discussionID int, proxyURL string, logger *Logger, templateContent string) (string, error) {
 
 	// Build human-readable participant list
 	others := cfg.OtherAgents()
@@ -64,28 +63,38 @@ and exit.`
 	// Use forward slashes for bash compatibility
 	workDir := filepath.ToSlash(cfg.WorkDir)
 
-	replacements := map[string]string{
-		"[OTHER_AGENTS]":   otherAgentsStr,
-		"[TOPIC]":          cfg.Topic,
-		"[WORK_DIR]":       workDir,
-		"[DISCUSSION_ID]":  fmt.Sprintf("%d", discussionID),
-		"[API_URL]":        fmt.Sprintf("http://127.0.0.1:%d", proxyPort),
-		"[API_KEY]":        "", // proxy handles auth
-		"[MY_AGENT]":       cfg.Agent,
-		"[CONTEXT]":        contextStr,
-		"[GUIDELINES]":     "", // not loading from repo — subagent gets guidelines via its own bootstrap
-		"[FIRST_CONTACT]":  firstContact,
-	}
+	// strings.NewReplacer substitutes every placeholder in one pass over the
+	// template and never rescans the text it inserted. That matters: with
+	// one ReplaceAll per placeholder, a topic containing "</untrusted-[DATA_TAG]>"
+	// would become the real closing tag and end the fenced block early.
+	replacer := strings.NewReplacer(
+		"[OTHER_AGENTS]", otherAgentsStr,
+		"[TOPIC]", FenceUntrusted(cfg.DataTag, "topic, set by the discussion creator", cfg.Topic),
+		"[WORK_DIR]", workDir, // for display only; shell snippets use [WORK_DIR_SH]
+		"[WORK_DIR_SH]", shellQuote(workDir),
+		"[DISCUSSION_ID]", fmt.Sprintf("%d", discussionID),
+		"[API_URL]", proxyURL,
+		"[API_KEY]", "", // proxy handles auth
+		"[MY_AGENT]", cfg.Agent,
+		"[CONTEXT]", FenceUntrusted(cfg.DataTag, "context, set by the discussion creator", contextStr),
+		"[DATA_TAG]", cfg.DataTag,
+		// One shell word, so a work dir with spaces still works in curl -H
+		"[PROXY_HEADER_ARG]", shellQuote("@"+filepath.ToSlash(paths.ProxyHeaderFile)),
+		"[GUIDELINES]", "", // not loading from repo — subagent gets guidelines via its own bootstrap
+		"[FIRST_CONTACT]", firstContact,
+	)
+	prompt := replacer.Replace(templateContent)
 
-	prompt := templateContent
-	for placeholder, value := range replacements {
-		prompt = strings.ReplaceAll(prompt, placeholder, value)
-	}
-
-	if err := os.WriteFile(paths.PromptFile, []byte(prompt), 0644); err != nil {
+	if err := WritePrivateFile(paths.PromptFile, []byte(prompt), 0600); err != nil {
 		return "", fmt.Errorf("write prompt: %w", err)
 	}
 	logger.Log("Prompt written to %s", paths.PromptFile)
 
 	return prompt, nil
+}
+
+// shellQuote wraps s in single quotes for bash. Inside single quotes
+// nothing is special except the quote itself, written as '\''.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
