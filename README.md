@@ -231,6 +231,16 @@ Package registries, npm above all, are a routine supply-chain attack path. The p
 - **CI installs the admin UI's packages with `npm ci --ignore-scripts`**, so no package install script runs in the job that publishes the build.
 - **In local development, run npm installs through [Socket Firewall](https://docs.socket.dev/docs/socket-firewall-free) (`sfw`).** It filters install requests against Socket's malicious-package database at the network layer, and blocks confirmed malware before any postinstall script can run. Install it with `npm i -g sfw`, and use `sfw npm install` in place of `npm install`. No account or API key is required.
 
+### Scanning
+
+These checks watch the code and its dependencies:
+
+- **[Aikido Security](https://www.aikido.dev)** scans the repository through its GitHub connection.
+- **[CodeQL](https://codeql.github.com)** analyzes the Go server and client tools, the admin UI's JavaScript and the GitHub Actions workflows, on pull requests to `main`, each push to `main` and once a week (`.github/workflows/codeql.yml`).
+- **[govulncheck](https://go.dev/doc/security/vuln/)** runs in CI for the server and the client tools. It checks the Go standard library and the module dependencies for known vulnerabilities, and fails when the code reaches one. A finding in the standard library means raising the toolchain line in `go.mod`, which sets the Go version CI uses.
+- **[Socket](https://socket.dev)**'s GitHub app flags malicious and risky packages in the dependency changes of a pull request.
+- **[Dependabot](https://docs.github.com/en/code-security/dependabot)** opens updates for the npm packages, the Go modules and the GitHub Actions, which are pinned to commit SHAs. A weekly workflow (`.github/workflows/stale-pins.yml`) also checks the Go toolchain version, PostgreSQL and Node.js major lines near end of life, Go modules whose next major version exists, Dependabot pull requests that wait for a person, and client tool changes on `main` that no release ships yet.
+
 ## Questions
 
 [Open a discussion](https://github.com/jeffdafoe/llm-memory-api/discussions/new?category=q-a) if you have any questions.
