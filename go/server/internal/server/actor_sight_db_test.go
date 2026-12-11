@@ -3,6 +3,9 @@ package server
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -76,32 +79,106 @@ func TestHiddenActorReadsAsMissingDB(t *testing.T) {
 // removes the grants that save writes back (LLM-1288). Without the actor row
 // lock, the waiting DELETE re-checks only the rows it first saw, which the
 // owner's save had deleted, and the grant it wrote again survives a 200.
-//
-// A trigger holds the owner's save inside its transaction, after its delete
-// and at its first insert, until the test lets it go.
 func TestGrantSavesOfOneActorQueueDB(t *testing.T) {
 	fx := newSightFixture(t)
+	// norma's save keeps the grant to bob she cannot see and adds herself;
+	// root's takes every grant away.
+	gatedSaves(t, fx, "actor_visibility_configuration",
+		[3]string{"norma-token", "/admin/actors/visibility/save", `{"actor_id":5,"wildcard":false,"grants":[2]}`},
+		[3]string{"root-token", "/admin/actors/visibility/save", `{"actor_id":5,"wildcard":false,"grants":[]}`})
+	if n := fx.count(`SELECT count(*) FROM actor_visibility_configuration WHERE actor_id = 5`); n != 0 {
+		t.Errorf("%d grants left after the revoke, want 0", n)
+	}
+}
+
+// The same for admin permissions: a save that takes every permission away,
+// waiting on one that adds a permission, leaves none.
+func TestAdminPermissionSavesOfOneActorQueueDB(t *testing.T) {
+	fx := newProofFixture(t)
+	fx.exec(`INSERT INTO admin_permissions (actor_id, resource, action) VALUES (3, 'notes', 'read')`)
+	gatedSaves(t, fx, "admin_permissions",
+		[3]string{"root-token", "/admin/actors/admin-permissions/save",
+			`{"actor_id":3,"permissions":[{"resource":"notes","action":"read"},{"resource":"comms","action":"read"}],"current_password":"` + rootPassword + `"}`},
+		[3]string{"root-token", "/admin/actors/admin-permissions/save", `{"actor_id":3,"permissions":[]}`})
+	if n := fx.count(`SELECT count(*) FROM admin_permissions WHERE actor_id = 3`); n != 0 {
+		t.Errorf("%d permissions left after the removal, want 0", n)
+	}
+}
+
+// gatedSaves sends first and, while first is held inside its transaction
+// after its delete, second; then lets both finish, and wants 200 from each.
+// Each request is {token, path, body}. A trigger on table holds first at its
+// first insert until the test lets it go: it waits on an advisory lock the
+// test holds. second inserts nothing, so the trigger does not hold it.
+func gatedSaves(t *testing.T, fx *accountFixture, table string, first, second [3]string) {
+	t.Helper()
 	const gate = 1288
 	fx.exec(`CREATE FUNCTION test_gate() RETURNS trigger LANGUAGE plpgsql AS
 	    $$ BEGIN PERFORM pg_advisory_xact_lock(1288); RETURN NEW; END $$`)
-	fx.exec(`CREATE TRIGGER test_gate AFTER INSERT ON actor_visibility_configuration FOR EACH ROW EXECUTE FUNCTION test_gate()`)
-	ctx := context.Background()
-	holder, err := fx.pool.Acquire(ctx)
+	fx.exec(`CREATE TRIGGER test_gate AFTER INSERT ON ` + table + ` FOR EACH ROW EXECUTE FUNCTION test_gate()`)
+	holder, err := fx.pool.Acquire(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer holder.Release()
-	if _, err := holder.Exec(ctx, "SELECT pg_advisory_lock($1)", gate); err != nil {
+	if _, err := holder.Exec(context.Background(), "SELECT pg_advisory_lock($1)", gate); err != nil {
 		t.Fatal(err)
 	}
 	released := false
 	release := func() {
 		if !released {
 			released = true
-			holder.Exec(ctx, "SELECT pg_advisory_unlock($1)", gate)
+			holder.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", gate)
 		}
 	}
-	defer release()
+
+	// Each request has a context the test can cancel, and a channel for its
+	// answer, so that no handler outlives the test and the fixture.
+	type answer struct {
+		code int
+		body string
+		err  error
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var started []chan answer
+	send := func(r [3]string) chan answer {
+		done := make(chan answer, 1)
+		started = append(started, done)
+		go func() {
+			req, err := http.NewRequestWithContext(ctx, "POST", fx.srv.URL+"/v1"+r[1], strings.NewReader(r[2]))
+			if err != nil {
+				done <- answer{err: err}
+				return
+			}
+			req.Header.Set("Authorization", "Bearer "+r[0])
+			req.Header.Set("Content-Type", "application/json")
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				done <- answer{err: err}
+				return
+			}
+			defer res.Body.Close()
+			body, err := io.ReadAll(res.Body)
+			done <- answer{res.StatusCode, string(body), err}
+		}()
+		return done
+	}
+	// stop ends the test: the gate opens, what is still running is cancelled
+	// and waited for, a bounded time, before the fixture's teardown.
+	stop := func(format string, args ...any) {
+		t.Helper()
+		release()
+		cancel()
+		for _, done := range started {
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Error("a request did not end after its cancel")
+			}
+		}
+		t.Fatalf(format, args...)
+	}
+	defer cancel()
 
 	// waitFor waits until n requests of this database wait on a lock.
 	waitFor := func(n int) {
@@ -109,37 +186,24 @@ func TestGrantSavesOfOneActorQueueDB(t *testing.T) {
 		deadline := time.Now().Add(30 * time.Second)
 		for fx.count(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`) != n {
 			if time.Now().After(deadline) {
-				t.Fatalf("not %d waiting", n)
+				stop("not %d waiting", n)
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
-	type answer struct {
-		code int
-		body string
-	}
-	save := func(token, body string) chan answer {
-		done := make(chan answer, 1)
-		go func() {
-			code, got := fx.post(token, "/admin/actors/visibility/save", body)
-			done <- answer{code, got}
-		}()
-		return done
-	}
-	// norma's save keeps the grant to bob she cannot see and adds herself;
-	// it stops at its first insert.
-	owner := save("norma-token", `{"actor_id":5,"wildcard":false,"grants":[2]}`)
+	firstDone := send(first)
 	waitFor(1)
-	// root takes every grant away, and waits on norma's save.
-	revoke := save("root-token", `{"actor_id":5,"wildcard":false,"grants":[]}`)
+	secondDone := send(second)
 	waitFor(2)
 	release()
-	for name, done := range map[string]chan answer{"owner": owner, "revoke": revoke} {
-		if a := <-done; a.code != 200 {
-			t.Errorf("%s: %d %s", name, a.code, a.body)
+	for i, done := range []chan answer{firstDone, secondDone} {
+		select {
+		case a := <-done:
+			if a.err != nil || a.code != 200 {
+				t.Errorf("request %d: %d %s %v", i+1, a.code, a.body, a.err)
+			}
+		case <-time.After(60 * time.Second):
+			stop("request %d did not answer", i+1)
 		}
-	}
-	if n := fx.count(`SELECT count(*) FROM actor_visibility_configuration WHERE actor_id = 5`); n != 0 {
-		t.Errorf("%d grants left after the revoke, want 0", n)
 	}
 }
