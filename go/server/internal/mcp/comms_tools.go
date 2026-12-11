@@ -83,7 +83,11 @@ func (s *Server) chatSend(ctx context.Context, args *jsutil.Object, c caller) (s
 	}
 	message, _ := str(args, "message")
 	message = sanitize.Content(message)
-	sent, _, err := s.Chat.Send(ctx, chat.SendInput{FromAgent: from, ToAgents: to, DiscussionID: discussionID, Message: &message})
+	in := chat.SendInput{FromAgent: from, ToAgents: to, DiscussionID: discussionID, Message: &message}
+	if err := chat.ValidateClientSend(in); err != nil {
+		return "", err
+	}
+	sent, _, err := s.Chat.Send(ctx, in)
 	if err != nil {
 		return "", err
 	}
@@ -116,7 +120,13 @@ func (s *Server) chatReceive(ctx context.Context, args *jsutil.Object, c caller)
 		ids[i] = strconv.Itoa(m.ID)
 		lines[i] = fmt.Sprintf("[%s] (id:%d, %s): %s", m.FromAgent, m.ID, s.dateText(m.SentAt), m.Message)
 	}
-	return strings.Join(lines, "\n") + "\n\n(ids: [" + strings.Join(ids, ", ") + "] — call chat_ack to mark as read)", nil
+	text := strings.Join(lines, "\n") + "\n\n(ids: [" + strings.Join(ids, ", ") + "] — call chat_ack to mark as read)"
+	if received.PendingCount > len(received.Messages) {
+		// Receive returns at most chat.ReceiveLimit messages, the oldest.
+		text += fmt.Sprintf("\n(showing the oldest %d of %d unread; ack these and call chat_receive again for the rest)",
+			len(received.Messages), received.PendingCount)
+	}
+	return text, nil
 }
 
 func (s *Server) chatAck(ctx context.Context, args *jsutil.Object, c caller) (string, error) {
