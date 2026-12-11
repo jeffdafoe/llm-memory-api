@@ -104,7 +104,6 @@ func TestValidateLookupMatchWithBadHashFailsClosed(t *testing.T) {
 	rows := pgxmock.NewRows(sessionCols).
 		AddRow("id-1", 4, vectorHash, "different-salt", time.Now().Add(time.Hour), "work", []string{})
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs(SessionKindAPI, vectorSHA).WillReturnRows(rows)
-	// No legacy query is expected: a failed verify must not fall through.
 
 	s := &Sessions{DB: mock}
 	row, err := s.Validate(context.Background(), vectorToken, SessionKindAPI)
@@ -116,17 +115,60 @@ func TestValidateLookupMatchWithBadHashFailsClosed(t *testing.T) {
 	}
 }
 
-func TestValidateLegacyFallback(t *testing.T) {
+// An unknown token stops at the indexed lookup. The mock refuses any query it
+// does not expect, so no second query can hand rows to a PBKDF2 verify: an
+// unknown token costs one indexed query and no PBKDF2 work (LLM-1290).
+func TestValidateUnknownTokenStopsAtIndex(t *testing.T) {
 	mock := testutil.NewMock(t)
-	now := time.Now()
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs(SessionKindWeb, vectorSHA).WillReturnRows(noSessions())
-	mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs(SessionKindWeb).
-		WillReturnRows(sessionRow(now.Add(20*time.Hour), 7, "jeff"))
 
-	s := &Sessions{DB: mock, Now: func() time.Time { return now }}
+	s := &Sessions{DB: mock}
 	row, err := s.Validate(context.Background(), vectorToken, SessionKindWeb)
-	if err != nil || row == nil || row.ActorID != 7 {
-		t.Fatalf("Validate = %+v, %v", row, err)
+	if err != nil || row != nil {
+		t.Fatalf("Validate = %+v, %v; want nil", row, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeleteByTokenUnknownTokenStopsAtIndex(t *testing.T) {
+	mock := testutil.NewMock(t)
+	mock.ExpectQuery("token_lookup_hash = \\$3").WithArgs(7, SessionKindWeb, vectorSHA).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "token_hash", "token_salt"}))
+
+	s := &Sessions{DB: mock}
+	deleted, err := s.DeleteByToken(context.Background(), vectorToken, SessionKindWeb, 7)
+	if err != nil || deleted {
+		t.Fatalf("DeleteByToken = %v, %v; want false", deleted, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The same for API keys, with and without the OAuth client-credentials actor
+// scope: a well-formed key that is not in the index is refused after one query.
+func TestFindUnknownAPIKeyStopsAtIndex(t *testing.T) {
+	key := vectorHash[:64]
+	for _, actorID := range []int{0, 21} {
+		mock := testutil.NewMock(t)
+		q := mock.ExpectQuery("key_lookup_hash = \\$1")
+		if actorID > 0 {
+			q.WithArgs(TokenLookupHash(key), actorID)
+		} else {
+			q.WithArgs(TokenLookupHash(key))
+		}
+		q.WillReturnRows(pgxmock.NewRows([]string{"id", "actor_id", "key_hash", "key_salt", "agent"}))
+
+		k := &APIKeys{DB: mock}
+		match, err := k.Find(context.Background(), key, actorID)
+		if err != nil || match != nil {
+			t.Fatalf("actor %d: Find = %+v, %v; want nil", actorID, match, err)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("actor %d: %v", actorID, err)
+		}
 	}
 }
 
@@ -178,7 +220,6 @@ func TestSessionAuthSuperadmin(t *testing.T) {
 		now := time.Now()
 		if c.kind == SessionKindWeb {
 			mock.ExpectQuery(`token_lookup_hash = \$2`).WithArgs(SessionKindAPI, vectorSHA).WillReturnRows(noSessions())
-			mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs(SessionKindAPI).WillReturnRows(noSessions())
 		}
 		mock.ExpectQuery(`token_lookup_hash = \$2`).WithArgs(c.kind, vectorSHA).
 			WillReturnRows(sessionRow(now.Add(20*time.Hour), 7, "jeff"))
@@ -214,9 +255,7 @@ func TestSessionAuthInvalidToken(t *testing.T) {
 	// Not an API-key shape, so no key query runs; an actor with no mapping
 	// would land here too, since every session query joins actors.
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs(SessionKindAPI, pgxmock.AnyArg()).WillReturnRows(noSessions())
-	mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs(SessionKindAPI).WillReturnRows(noSessions())
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs(SessionKindWeb, pgxmock.AnyArg()).WillReturnRows(noSessions())
-	mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs(SessionKindWeb).WillReturnRows(noSessions())
 
 	rec, _, reached := serveV1(newSessionAuth(mock, nil), "Bearer nope", "/v1/mail/check")
 	want := `{"error":{"code":"FORBIDDEN","message":"Invalid or expired session token"}}`
@@ -273,7 +312,6 @@ func TestSessionAuthWebSession(t *testing.T) {
 	mock := testutil.NewMock(t)
 	now := time.Now()
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs(SessionKindAPI, vectorSHA).WillReturnRows(noSessions())
-	mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs(SessionKindAPI).WillReturnRows(noSessions())
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs(SessionKindWeb, vectorSHA).
 		WillReturnRows(sessionRow(now.Add(20*time.Hour), 7, "jeff"))
 
@@ -288,9 +326,7 @@ func TestSessionAuthAPIKey(t *testing.T) {
 	key := vectorHash[:64]
 	keyHash, _ := Hash(key, vectorSalt)
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs(SessionKindAPI, pgxmock.AnyArg()).WillReturnRows(noSessions())
-	mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs(SessionKindAPI).WillReturnRows(noSessions())
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs(SessionKindWeb, pgxmock.AnyArg()).WillReturnRows(noSessions())
-	mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs(SessionKindWeb).WillReturnRows(noSessions())
 	mock.ExpectQuery("key_lookup_hash = \\$1").WithArgs(TokenLookupHash(key)).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "actor_id", "key_hash", "key_salt", "agent"}).
 			AddRow(11, 21, keyHash, vectorSalt, "salem-engine"))
@@ -308,9 +344,7 @@ func TestBearerPrefixRemovedAnywhere(t *testing.T) {
 	now := time.Now()
 	// "Token Bearer x" becomes "Token x", as header.replace('Bearer ', '') did.
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs(SessionKindAPI, TokenLookupHash("Token "+vectorToken)).WillReturnRows(noSessions())
-	mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs(SessionKindAPI).WillReturnRows(noSessions())
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs(SessionKindWeb, TokenLookupHash("Token "+vectorToken)).WillReturnRows(noSessions())
-	mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs(SessionKindWeb).WillReturnRows(noSessions())
 	serveV1(newSessionAuth(mock, func() time.Time { return now }), "Token Bearer "+vectorToken, "/v1/x")
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
@@ -541,7 +575,6 @@ func TestMCPAuthBadAPIKeyHasNoChallenge(t *testing.T) {
 	m, _ := newMCPAuth(t, mock, standardConfig)
 	key := vectorHash[:64]
 	mock.ExpectQuery("key_lookup_hash = \\$1").WillReturnRows(pgxmock.NewRows([]string{"id", "actor_id", "key_hash", "key_salt", "agent"}))
-	mock.ExpectQuery("key_lookup_hash IS NULL").WillReturnRows(pgxmock.NewRows([]string{"id", "actor_id", "key_hash", "key_salt", "agent"}))
 
 	rec, _, reached := serveMCP(m, mcpRequest("Bearer "+key))
 	if reached || rec.Code != 401 || rec.Header().Get("WWW-Authenticate") != "" {
@@ -613,9 +646,7 @@ func TestLogoutDuringLookupIsNotUndone(t *testing.T) {
 	}
 	// Attempt 2 finds the session gone.
 	mock.ExpectQuery(`token_lookup_hash = \$2`).WithArgs(SessionKindAPI, vectorSHA).WillReturnRows(noSessions())
-	mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs(SessionKindAPI).WillReturnRows(noSessions())
 	mock.ExpectQuery(`token_lookup_hash = \$2`).WithArgs(SessionKindWeb, vectorSHA).WillReturnRows(noSessions())
-	mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs(SessionKindWeb).WillReturnRows(noSessions())
 
 	rec, _, reached := serveV1(a, "Bearer "+vectorToken, "/v1/mail/check")
 	if reached || rec.Code != 403 {

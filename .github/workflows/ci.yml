@@ -104,8 +104,16 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Build
-        run: go build ./cmd/memory-api
+      # Built as build-artifacts builds it, then run. Running the binary runs
+      # the init code of every server dependency, so it happens here, with a
+      # read-only token, and never in build-artifacts, which can publish
+      # releases and sign attestations (LLM-1287).
+      - name: Build and check the version stamp
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go build -trimpath -ldflags "-X main.version=$GITHUB_SHA" -o "$RUNNER_TEMP/memory-api" ./cmd/memory-api
+          test "$("$RUNNER_TEMP/memory-api" --version)" = "$GITHUB_SHA"
 
       - name: Test
         run: go test -race ./...
@@ -381,8 +389,12 @@ jobs:
       attestations: write
     # No concurrency group: a group holds one pending job, and a newer one
     # replaces it, so a commit between two quick merges would get no build.
+    #
+    # Nothing built here is run here: this job can write releases and sign
+    # attestations, and running the binary runs dependency code. go-server
+    # runs the same build's --version check with a read-only token.
+    # GH_TOKEN is set only on the steps that call gh.
     env:
-      GH_TOKEN: ${{ github.token }}
       # The publish step runs outside the checkout, so gh needs the
       # repository named.
       GH_REPO: ${{ github.repository }}
@@ -398,7 +410,7 @@ jobs:
           cache: false
 
       # Static linux/amd64 binary with no runtime dependencies. Its version
-      # (`memory-api --version`) is the commit.
+      # (`memory-api --version`) is the commit; go-server checks that.
       - name: Build the Go server
         working-directory: go/server
         env:
@@ -409,7 +421,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/out"
           go version
           go build -trimpath -ldflags "-X main.version=$GITHUB_SHA" -o "$RUNNER_TEMP/out/memory-api" ./cmd/memory-api
-          test "$("$RUNNER_TEMP/out/memory-api" --version)" = "$GITHUB_SHA"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -428,6 +439,8 @@ jobs:
       # incomplete release left by a failed run.
       - name: Look for an earlier publish
         id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if state=$(gh release view "$TAG" --json isDraft,assets \
               --jq 'if .isDraft then "incomplete"
@@ -459,6 +472,7 @@ jobs:
         if: steps.existing.outputs.state != 'complete'
         working-directory: ${{ runner.temp }}/out
         env:
+          GH_TOKEN: ${{ github.token }}
           STATE: ${{ steps.existing.outputs.state }}
         run: |
           if [ "$STATE" = incomplete ]; then

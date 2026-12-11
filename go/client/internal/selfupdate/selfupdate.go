@@ -11,6 +11,9 @@
 // GoReleaser, see .goreleaser.yml). A release with no checksums.txt, no
 // entry for the archive, or a different digest is not applied: the error
 // is printed and the current binary keeps running.
+//
+// Only a newer version is installed. When "latest" points to an older
+// release than the running one, nothing is downloaded.
 package selfupdate
 
 import (
@@ -29,6 +32,8 @@ import (
     "runtime"
     "strings"
     "time"
+
+    "golang.org/x/mod/semver"
 )
 
 // Version is set at build time via ldflags:
@@ -88,14 +93,39 @@ func Check(binaryName string) {
     // once the old process has exited).
     cleanOld()
 
+    // A build stamped with something other than a semantic version (a
+    // custom -X value) cannot tell whether a release is newer, so it never
+    // updates, and it asks GitHub nothing.
+    if !semver.IsValid("v" + Version) {
+        fmt.Fprintf(output, "  Update check skipped: running version v%s is not a semantic version\n", Version)
+        return
+    }
+
     latest, err := fetchLatestRelease(binaryName)
     if err != nil {
         fmt.Fprintf(output, "  Update check failed: %s\n", err)
         return
     }
 
+    // Client releases are v* tags, and only those are covered by the
+    // repository's tag rulesets, so a tag without the "v" (1.2.3) is not
+    // one of ours.
+    if !strings.HasPrefix(latest.TagName, "v") {
+        fmt.Fprintf(output, "  Update check failed: latest release tag %q does not start with \"v\"; keeping v%s\n", latest.TagName, Version)
+        return
+    }
     latestVersion := strings.TrimPrefix(latest.TagName, "v")
-    if latestVersion == Version {
+    order, err := compareVersions(latestVersion, Version)
+    if err != nil {
+        fmt.Fprintf(output, "  Update check failed: %s; keeping v%s\n", err, Version)
+        return
+    }
+    // Equal is the usual case and prints nothing. An older "latest" is
+    // never installed: a downgrade could bring back a fixed bug.
+    if order < 0 {
+        fmt.Fprintf(output, "  Update: latest release v%s is older than v%s; keeping v%s\n", latestVersion, Version, Version)
+    }
+    if order <= 0 {
         return
     }
 
@@ -123,6 +153,24 @@ func Check(binaryName string) {
     }
 
     fmt.Fprintf(output, "  Updated to v%s\n", latestVersion)
+}
+
+// compareVersions orders candidate against current by semantic version
+// precedence: -1 when candidate is older, 0 when equal, +1 when newer.
+// 1.10.0 is after 1.9.0, 1.7.0-rc1 is before 1.7.0, and build metadata
+// (1.2.3+build.1) does not count. Both are tag names without the leading
+// "v". A version that is not a valid semantic version is an error, so the
+// update is not applied.
+func compareVersions(candidate, current string) (int, error) {
+    // The semver package wants the "v" prefix.
+    c, cur := "v"+candidate, "v"+current
+    if !semver.IsValid(c) {
+        return 0, fmt.Errorf("latest release tag v%s is not a semantic version", candidate)
+    }
+    if !semver.IsValid(cur) {
+        return 0, fmt.Errorf("running version v%s is not a semantic version", current)
+    }
+    return semver.Compare(c, cur), nil
 }
 
 // findAssetURL returns the download URL of the release asset with the
