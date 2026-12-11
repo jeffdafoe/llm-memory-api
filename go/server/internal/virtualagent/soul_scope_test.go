@@ -14,21 +14,47 @@ import (
 // mail before LLM-1298, or one left when an agent changed modes.
 const privateSoul = "PRIVATE-SOUL-MARKER: alice's plans, told to me in confidence."
 
-// withDreamMode returns a copy of the scenario's rows with the load-agent
-// row's dream_mode set (nil for SQL NULL).
-func withDreamMode(t *testing.T, rows map[string]json.RawMessage, mode any) map[string]json.RawMessage {
+// withDreamMode returns raw (a load-agent answer: an array of agent rows)
+// with each row's dream_mode set (nil for SQL NULL).
+func withDreamMode(t *testing.T, raw json.RawMessage, mode any) json.RawMessage {
 	t.Helper()
-	v, err := jsutil.Parse(rows["load-agent"])
+	v, err := jsutil.Parse(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	v.([]any)[0].(*jsutil.Object).Set("dream_mode", mode)
+	for _, row := range v.([]any) {
+		row.(*jsutil.Object).Set("dream_mode", mode)
+	}
+	return json.RawMessage(jsutil.Marshal(v))
+}
+
+// copyRows copies a scenario's rows, so a subtest's edit stays its own.
+func copyRows(rows map[string]json.RawMessage) map[string]json.RawMessage {
 	out := map[string]json.RawMessage{}
 	for k, raw := range rows {
 		out[k] = raw
 	}
-	out["load-agent"] = json.RawMessage(jsutil.Marshal(v))
 	return out
+}
+
+// waitForNotes waits until the recorder holds n saved notes. A chat or
+// discussion transcript is saved by detached work after the reply returns;
+// reading the notes before it lands would check nothing.
+func waitForNotes(t *testing.T, r *recorder, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r.mu.Lock()
+		got := len(r.notes)
+		r.mu.Unlock()
+		if got >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d notes saved, want %d", got, n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // soulSeen reports whether the private soul reached a provider call or a
@@ -62,7 +88,7 @@ func soulSeen(r *recorder) (inPrompt, read bool) {
 // A soul already in a virtual agent's namespace never reaches a reply
 // unless the agent is a village NPC (dream_mode sim): the dream built it
 // from every correspondent's transcripts (LLM-1298). Mail and direct chat
-// both go through loadSoul; discussion uses the same call.
+// and discussion all go through loadSoul.
 func TestOldSoulStaysOutOfRepliesOutsideTheVillage(t *testing.T) {
 	old := localZone
 	localZone = time.UTC
@@ -72,7 +98,7 @@ func TestOldSoulStaysOutOfRepliesOutsideTheVillage(t *testing.T) {
 		mode     any
 		wantSoul bool
 	}{
-		{"companion", false}, {"technical", false}, {"none", false}, {nil, false}, {"sim", true},
+		{"companion", false}, {"technical", false}, {"none", false}, {"sim-shared", false}, {nil, false}, {"sim", true},
 	}
 
 	mailGolden, mailIndex := loadMailGoldens(t), -1
@@ -87,8 +113,14 @@ func TestOldSoulStaysOutOfRepliesOutsideTheVillage(t *testing.T) {
 			chatIndex = i
 		}
 	}
-	if mailIndex < 0 || chatIndex < 0 {
-		t.Fatalf("golden cases not found: mail %d, chat %d", mailIndex, chatIndex)
+	discussionGolden, discussionIndex := loadDiscussionGoldens(t), -1
+	for i := range discussionGolden.Scenarios {
+		if discussionGolden.Scenarios[i].Name == "context and recall" {
+			discussionIndex = i
+		}
+	}
+	if mailIndex < 0 || chatIndex < 0 || discussionIndex < 0 {
+		t.Fatalf("golden cases not found: mail %d, chat %d, discussion %d", mailIndex, chatIndex, discussionIndex)
 	}
 
 	for _, m := range modes {
@@ -98,19 +130,22 @@ func TestOldSoulStaysOutOfRepliesOutsideTheVillage(t *testing.T) {
 		}
 		t.Run("mail/"+name, func(t *testing.T) {
 			c := mailGolden.Mail[mailIndex]
-			c.Rows = withDreamMode(t, c.Rows, m.mode)
+			c.Rows = copyRows(c.Rows)
+			c.Rows["load-agent"] = withDreamMode(t, c.Rows["load-agent"], m.mode)
 			c.NotesIn = map[string]string{"context/soul": privateSoul}
 			s, r := newService(t, &c.scenario)
 			if err := s.HandleDirectMail(context.Background(), c.Agent, c.From, c.MailID); err != nil {
 				t.Fatalf("mail: %v", err)
 			}
+			waitForNotes(t, r, len(c.Notes))
 			if inPrompt, read := soulSeen(r); inPrompt != m.wantSoul || read != m.wantSoul {
 				t.Errorf("soul in prompt %v, read %v; want %v", inPrompt, read, m.wantSoul)
 			}
 		})
 		t.Run("chat/"+name, func(t *testing.T) {
 			c := chatGolden.Chat[chatIndex]
-			c.Rows = withDreamMode(t, c.Rows, m.mode)
+			c.Rows = copyRows(c.Rows)
+			c.Rows["load-agent"] = withDreamMode(t, c.Rows["load-agent"], m.mode)
 			c.NotesIn = map[string]string{"context/soul": privateSoul}
 			s, r := newChatService(t, &c)
 			for _, in := range c.Inputs {
@@ -118,8 +153,26 @@ func TestOldSoulStaysOutOfRepliesOutsideTheVillage(t *testing.T) {
 					t.Fatalf("chat: %v", err)
 				}
 			}
-			// The transcript save runs detached; let it land before reading.
-			time.Sleep(50 * time.Millisecond)
+			waitForNotes(t, r, len(c.Notes))
+			if inPrompt, read := soulSeen(r); inPrompt != m.wantSoul || read != m.wantSoul {
+				t.Errorf("soul in prompt %v, read %v; want %v", inPrompt, read, m.wantSoul)
+			}
+		})
+		t.Run("discussion/"+name, func(t *testing.T) {
+			c := discussionGolden.Scenarios[discussionIndex]
+			byName := map[string]json.RawMessage{}
+			for agent, raw := range c.RowsBy["load-agent"] {
+				byName[agent] = withDreamMode(t, raw, m.mode)
+			}
+			c.RowsBy = map[string]map[string]json.RawMessage{}
+			for kind, rows := range discussionGolden.Scenarios[discussionIndex].RowsBy {
+				c.RowsBy[kind] = rows
+			}
+			c.RowsBy["load-agent"] = byName
+			c.NotesIn = map[string]string{"context/soul": privateSoul}
+			s, r := newDiscussionService(t, &c)
+			runDiscussion(t, s, r, &c)
+			waitForNotes(t, r, len(c.Notes))
 			if inPrompt, read := soulSeen(r); inPrompt != m.wantSoul || read != m.wantSoul {
 				t.Errorf("soul in prompt %v, read %v; want %v", inPrompt, read, m.wantSoul)
 			}
