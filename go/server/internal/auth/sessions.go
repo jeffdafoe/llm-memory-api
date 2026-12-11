@@ -54,9 +54,8 @@ const sessionColumns = `s.id::text, s.actor_id, s.token_hash, s.token_salt, s.ex
 
 // Validate resolves a token to its live session of the given kind, or nil.
 //
-// The row is found by token_lookup_hash, then confirmed with PBKDF2. Sessions
-// created before token_lookup_hash existed (MEM-131) have it NULL and are
-// checked one by one; LLM-899 tracks dropping that fallback.
+// The row is found by token_lookup_hash, then confirmed with one PBKDF2
+// verify, so a token costs at most one PBKDF2 run per kind.
 func (s *Sessions) Validate(ctx context.Context, token, kind string) (*SessionRow, error) {
 	lookup := TokenLookupHash(token)
 	fast, err := s.querySessions(ctx,
@@ -74,35 +73,12 @@ func (s *Sessions) Validate(ctx context.Context, token, kind string) (*SessionRo
 	if len(fast) > 0 {
 		row := fast[0]
 		if !Verify(token, row.tokenSalt, row.tokenHash) {
-			// A lookup-hash match that fails PBKDF2 fails closed; it does not
-			// fall through to the legacy scan.
 			return nil, nil
 		}
 		if err := s.maybeExtend(ctx, &row.SessionRow); err != nil {
 			return nil, err
 		}
 		return &row.SessionRow, nil
-	}
-
-	legacy, err := s.querySessions(ctx,
-		`SELECT `+sessionColumns+`
-         FROM sessions s
-         JOIN actors ac ON ac.id = s.actor_id
-         WHERE s.kind = $1
-           AND s.token_lookup_hash IS NULL
-           AND s.expires_at > NOW()`,
-		kind)
-	if err != nil {
-		return nil, err
-	}
-	for i := range legacy {
-		row := legacy[i]
-		if Verify(token, row.tokenSalt, row.tokenHash) {
-			if err := s.maybeExtend(ctx, &row.SessionRow); err != nil {
-				return nil, err
-			}
-			return &row.SessionRow, nil
-		}
 	}
 	return nil, nil
 }
@@ -154,10 +130,6 @@ func (s *Sessions) Live(ctx context.Context, ids []string) ([]string, error) {
 
 // DeleteByToken deletes the one session of this actor and kind that the token
 // belongs to. It reports whether a session was deleted.
-//
-// The legacy fallback keeps the expires_at bound: it PBKDF2-verifies row by
-// row, and an actor with thousands of stale sessions must not turn a logout
-// into a long scan.
 func (s *Sessions) DeleteByToken(ctx context.Context, token, kind string, actorID int) (bool, error) {
 	lookup := TokenLookupHash(token)
 	fast, err := s.queryHashes(ctx,
@@ -175,21 +147,6 @@ func (s *Sessions) DeleteByToken(ctx context.Context, token, kind string, actorI
 		}
 		_, err := s.DB.Exec(ctx, "DELETE FROM sessions WHERE id = $1", row.id)
 		return err == nil, err
-	}
-
-	legacy, err := s.queryHashes(ctx,
-		`SELECT id::text, token_hash, token_salt FROM sessions
-         WHERE actor_id = $1 AND kind = $2 AND token_lookup_hash IS NULL
-           AND expires_at > NOW()`,
-		actorID, kind)
-	if err != nil {
-		return false, err
-	}
-	for _, row := range legacy {
-		if Verify(token, row.salt, row.hash) {
-			_, err := s.DB.Exec(ctx, "DELETE FROM sessions WHERE id = $1", row.id)
-			return err == nil, err
-		}
 	}
 	return false, nil
 }
