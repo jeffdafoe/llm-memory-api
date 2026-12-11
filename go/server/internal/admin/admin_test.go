@@ -381,8 +381,6 @@ func TestLogout(t *testing.T) {
 	rt, mock, tokens := newRoutes(t, nil)
 	mock.ExpectQuery("token_lookup_hash = \\$3").WithArgs(2, "web", auth.TokenLookupHash("web-token")).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "token_hash", "token_salt"}))
-	mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs(2, "web").
-		WillReturnRows(pgxmock.NewRows([]string{"id", "token_hash", "token_salt"}))
 	rec := httptest.NewRecorder()
 	rt.logout(rec, request(""))
 	check(t, "logout", rec, 200, `{"message":"Logged out"}`)
@@ -669,7 +667,6 @@ func TestVerify(t *testing.T) {
 	cols := []string{"id", "actor_id", "token_hash", "token_salt", "expires_at", "name", "realms"}
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs("web", auth.TokenLookupHash("tok")).
 		WillReturnRows(pgxmock.NewRows(cols))
-	mock.ExpectQuery("token_lookup_hash IS NULL").WithArgs("web").WillReturnRows(pgxmock.NewRows(cols))
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs("api", auth.TokenLookupHash("tok")).
 		WillReturnRows(pgxmock.NewRows(cols).AddRow("s1", 4, hash, salt, testNow.Add(48*time.Hour), "agent-a", nil))
 	grants(mock, 4)

@@ -361,8 +361,15 @@ func (rt *Routes) agentsExpertiseSave(w http.ResponseWriter, r *http.Request) er
 }
 
 // agentsResetPassphrase is POST /admin/agents/reset-passphrase: a new
-// passphrase for the agent, and every API session of it ended. Only its
-// creator or a superadmin.
+// passphrase for the agent, every API session of it ended, and its OAuth
+// apps disconnected. Only its creator or a superadmin.
+//
+// The new oauth_salt is what disconnects the apps (LLM-1289): the MCP bearer
+// token is an HMAC over the name and that salt, with no lifetime, and /mcp
+// reads the salt on every request. Without it a reset would leave a leaked
+// MCP token working for good. API keys are untouched, so an app that sends
+// the key itself keeps working; one that logged in through OAuth must connect
+// again.
 func (rt *Routes) agentsResetPassphrase(w http.ResponseWriter, r *http.Request) error {
 	f, ok := httpapi.BodyFields(r)
 	if !ok {
@@ -397,8 +404,9 @@ func (rt *Routes) agentsResetPassphrase(w http.ResponseWriter, r *http.Request) 
 		return err
 	}
 
-	// The new hash and the session delete commit together, so a failure
-	// cannot leave the old sessions working after the reset.
+	// The new hash, the new oauth_salt and the session delete commit
+	// together, so a failure cannot leave the old sessions or the old MCP
+	// token working after the reset.
 	ctx := r.Context()
 	tx, err := rt.DB.Begin(ctx)
 	if err != nil {
@@ -407,7 +415,9 @@ func (rt *Routes) agentsResetPassphrase(w http.ResponseWriter, r *http.Request) 
 	defer tx.Rollback(ctx)
 	var id int
 	err = tx.QueryRow(ctx,
-		"UPDATE actors SET token_hash = $1, token_salt = $2, passphrase_rotated_at = NOW() WHERE id = $3 RETURNING id",
+		`UPDATE actors SET token_hash = $1, token_salt = $2, passphrase_rotated_at = NOW(),
+                oauth_salt = replace(gen_random_uuid()::text, '-', '')
+         WHERE id = $3 RETURNING id`,
 		hash, salt, actor.ID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return notFound(w, "Agent not found")
