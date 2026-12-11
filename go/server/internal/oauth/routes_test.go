@@ -251,6 +251,9 @@ func TestContinueMintsOneCodeAndRedirects(t *testing.T) {
 		t.Fatalf("redirect body %q", second.Body.String())
 	}
 
+	// The salt is read before the key check and again when the token is
+	// issued (LLM-1289).
+	hs.expectHolder(1, "remi", "")
 	hs.expectHolder(1, "remi", "")
 	tok := hs.exchange(url.Values{"code": {code}, "code_verifier": {verifier}, "client_id": {"remi"}, "client_secret": {"good-secret"}, "redirect_uri": {claudeCallback}})
 	if tok.Code != 200 || decode(t, tok)["access_token"] != expectedToken("remi", "") {
@@ -573,15 +576,27 @@ func TestClientCredentials(t *testing.T) {
 	hs := newHarness(t)
 	hs.mock.ExpectQuery("SELECT id, name FROM actors WHERE name").WithArgs("remi").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(1, "remi"))
+	// The salt is read before the key check and again when the token is
+	// issued (LLM-1289).
+	hs.expectHolder(1, "remi", "")
 	hs.expectHolder(1, "remi", "")
 	ok := hs.do(http.MethodPost, "/oauth/token", formHeader(""), "grant_type=client_credentials&client_id=remi&client_secret=good-secret")
 	// No expires_in (LLM-1289): the token never expires.
 	if _, has := decode(t, ok)["expires_in"]; ok.Code != 200 || decode(t, ok)["access_token"] != expectedToken("remi", "") || has {
 		t.Fatalf("%d %s", ok.Code, ok.Body.String())
 	}
+	hs.expectHolder(1, "remi", "")
 	bad := hs.do(http.MethodPost, "/oauth/token", formHeader(""), "grant_type=client_credentials&client_id=remi&client_secret=bad")
 	if bad.Code != 401 {
 		t.Fatalf("%d", bad.Code)
+	}
+	// The account got a new salt after the key was checked: the emergency
+	// revoke landed mid-exchange. No token (LLM-1289).
+	hs.expectHolder(1, "remi", "")
+	hs.expectHolder(1, "remi", "new-salt")
+	raced := hs.do(http.MethodPost, "/oauth/token", formHeader(""), "grant_type=client_credentials&client_id=remi&client_secret=good-secret")
+	if raced.Code != 401 || decode(t, raced)["error"] != "invalid_client" {
+		t.Fatalf("%d %s", raced.Code, raced.Body.String())
 	}
 	missing := hs.do(http.MethodPost, "/oauth/token", map[string]string{"Content-Type": "application/json"}, `{"grant_type":"client_credentials","client_id":"remi"}`)
 	if missing.Code != 400 || decode(t, missing)["error"] != "invalid_request" {

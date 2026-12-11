@@ -333,3 +333,41 @@ func TestRevokedKeysTokenRefused(t *testing.T) {
 		t.Fatalf("new token from the revoked key: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// revokeAfterFind is the API key check with the emergency revoke landing
+// right after it passes: the exchange has checked the key, and the revoke
+// commits before the token is issued.
+type revokeAfterFind struct {
+	inner  KeyFinder
+	revoke func()
+}
+
+func (k revokeAfterFind) Find(ctx context.Context, token string, actorID int) (*auth.APIKeyMatch, error) {
+	match, err := k.inner.Find(ctx, token, actorID)
+	if match != nil {
+		k.revoke()
+	}
+	return match, err
+}
+
+// An exchange that passed the key check just before the emergency revoke
+// committed gets no token (LLM-1289). If it read the salt only after the
+// check, it would sign with the new salt and get a token that works.
+func TestRevokeDuringExchangeGivesNoToken(t *testing.T) {
+	d := newDBHarness(t)
+	a := d.insertActor("nora")
+	key := d.insertKey(a)
+	var keyID int
+	if err := d.pool.QueryRow(context.Background(), "SELECT id FROM agent_api_keys WHERE actor_id = $1", a).Scan(&keyID); err != nil {
+		t.Fatal(err)
+	}
+	d.rt.APIKeys = revokeAfterFind{inner: d.rt.APIKeys, revoke: func() {
+		if _, err := d.pool.Exec(context.Background(), revokeKeySQL, keyID); err != nil {
+			t.Error(err)
+		}
+	}}
+	rec := d.do(http.MethodPost, "/oauth/token", formHeader(""), "grant_type=client_credentials&client_id=nora&client_secret="+key)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("token after a revoke mid-exchange: %d %s", rec.Code, rec.Body.String())
+	}
+}

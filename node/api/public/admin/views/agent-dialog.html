@@ -12,7 +12,7 @@
         </header>
         <div class="dialog-body">
             <div v-if="agentPassphraseConfirming" class="passphrase-bar">
-                Reset passphrase? All sessions will be invalidated, and apps connected through OAuth (claude.ai connectors, Claude Code logins) must connect again. API keys keep working.
+                Reset passphrase? Agent sessions will end, and apps connected through OAuth (claude.ai connectors, Claude Code logins) must connect again. API keys and dashboard sessions keep working.
                 <button class="btn btn-primary btn-compact" @click="resetAgentPassphrase">Yes, reset</button>
                 <button class="btn btn-secondary btn-compact" @click="agentPassphraseConfirming = false">Cancel</button>
             </div>
