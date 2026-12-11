@@ -17,6 +17,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsonutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/pgbind"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/pgjson"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/sanitize"
@@ -332,13 +333,24 @@ func (rt *Routes) agentsExpertiseSave(w http.ResponseWriter, r *http.Request) er
 		return err
 	}
 	ctx := r.Context()
-	var id int
-	err = rt.DB.QueryRow(ctx, "UPDATE actors SET expertise = $1 WHERE id = $2 RETURNING id", string(text), actor.ID).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return notFound(w, "Agent not found")
-	}
-	if err != nil {
-		return err
+	if permissions.HasReservedExpertise(cleaned) {
+		// Owning the agent is not enough for a dream-* tag (LLM-1286).
+		found, err := permissions.SaveReservedExpertise(ctx, rt.DB, rt.Admin, httpapi.StateOf(r).ActorID, actor.ID, cleaned, string(text))
+		if err != nil {
+			return err
+		}
+		if !found {
+			return notFound(w, "Agent not found")
+		}
+	} else {
+		var id int
+		err = rt.DB.QueryRow(ctx, "UPDATE actors SET expertise = $1 WHERE id = $2 RETURNING id", string(text), actor.ID).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return notFound(w, "Agent not found")
+		}
+		if err != nil {
+			return err
+		}
 	}
 	rt.LogAdmin("agent_expertise_save", logger.Fields{{Key: "agent", Value: agent}, {Key: "expertise", Value: cleaned}, {Key: "user_id", Value: User(r).ID}})
 	return httpapi.WriteJSON(w, http.StatusOK, struct {
@@ -349,8 +361,15 @@ func (rt *Routes) agentsExpertiseSave(w http.ResponseWriter, r *http.Request) er
 }
 
 // agentsResetPassphrase is POST /admin/agents/reset-passphrase: a new
-// passphrase for the agent, and every API session of it ended. Only its
-// creator or a superadmin.
+// passphrase for the agent, every API session of it ended, and its OAuth
+// apps disconnected. Only its creator or a superadmin.
+//
+// The new oauth_salt is what disconnects the apps (LLM-1289): the MCP bearer
+// token is an HMAC over the name and that salt, with no lifetime, and /mcp
+// reads the salt on every request. Without it a reset would leave a leaked
+// MCP token working for good. API keys are untouched, so an app that sends
+// the key itself keeps working; one that logged in through OAuth must connect
+// again.
 func (rt *Routes) agentsResetPassphrase(w http.ResponseWriter, r *http.Request) error {
 	f, ok := httpapi.BodyFields(r)
 	if !ok {
@@ -385,8 +404,9 @@ func (rt *Routes) agentsResetPassphrase(w http.ResponseWriter, r *http.Request) 
 		return err
 	}
 
-	// The new hash and the session delete commit together, so a failure
-	// cannot leave the old sessions working after the reset.
+	// The new hash, the new oauth_salt and the session delete commit
+	// together, so a failure cannot leave the old sessions or the old MCP
+	// token working after the reset.
 	ctx := r.Context()
 	tx, err := rt.DB.Begin(ctx)
 	if err != nil {
@@ -395,7 +415,9 @@ func (rt *Routes) agentsResetPassphrase(w http.ResponseWriter, r *http.Request) 
 	defer tx.Rollback(ctx)
 	var id int
 	err = tx.QueryRow(ctx,
-		"UPDATE actors SET token_hash = $1, token_salt = $2, passphrase_rotated_at = NOW() WHERE id = $3 RETURNING id",
+		`UPDATE actors SET token_hash = $1, token_salt = $2, passphrase_rotated_at = NOW(),
+                oauth_salt = replace(gen_random_uuid()::text, '-', '')
+         WHERE id = $3 RETURNING id`,
 		hash, salt, actor.ID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return notFound(w, "Agent not found")
@@ -757,6 +779,10 @@ func (rt *Routes) agentsUpdate(w http.ResponseWriter, r *http.Request) error {
 		if _, err := rt.DB.Exec(ctx, "UPDATE actors SET realms = $1 WHERE id = $2", pgbind.Value(f.Raw("realms")), actor.ID); err != nil {
 			return err
 		}
+		// Who sees whom comes from realm overlap, cached per viewer. The
+		// change moves this actor in or out of every other viewer's set,
+		// so every entry goes, not only this actor's (LLM-1283).
+		rt.Visibility.ClearCache(0)
 		fields = append(fields, "realms")
 	}
 	rt.LogAdmin("agent_update", logger.Fields{{Key: "agent", Value: agent}, {Key: "fields", Value: fields}, {Key: "user_id", Value: User(r).ID}})

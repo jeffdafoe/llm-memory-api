@@ -116,6 +116,9 @@ func TestPermissionsSaveWrites(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock_shared($1, hashtext($2))")).
 		WithArgs(memory.MoveFolderLockClass, "shared").WillReturnResult(pgxmock.NewResult("SELECT", 1))
+	// "shared" had no actor at the read, and still has none (LLM-1283).
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT name FROM actors WHERE name = ANY($1::text[]) ORDER BY name")).WithArgs([]string{"shared"}).
+		WillReturnRows(pgxmock.NewRows([]string{"name"}))
 	mock.ExpectQuery(regexp.QuoteMeta("DELETE FROM namespace_permissions WHERE actor_id = $1 RETURNING")).WithArgs(5).
 		WillReturnRows(pgxmock.NewRows([]string{"namespace", "can_read", "can_write", "can_delete"}).
 			AddRow("shared", true, true, false).AddRow("/", true, true, true))

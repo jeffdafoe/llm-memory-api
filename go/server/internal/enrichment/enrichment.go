@@ -9,6 +9,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 
@@ -60,6 +61,45 @@ type Enricher struct {
 	Log    Logger
 	// Now is the clock; tests replace it.
 	Now func() time.Time
+
+	// quota counts today's (UTC) enrichment calls per namespace
+	// (LLM-1286). In memory: a restart resets it, which only a deploy does.
+	quotaMu   sync.Mutex
+	quotaDay  string
+	quotaUsed map[string]int
+}
+
+// defaultDailyQuota is the per-namespace quota when
+// note_enrichment_daily_quota is missing or not a number.
+const defaultDailyQuota = 200
+
+// takeQuota counts one enrichment call for the namespace and reports
+// whether it fits today's quota (note_enrichment_daily_quota; 0 or less
+// is no quota). The enrichment agent skips the rate limit, since every
+// note save would otherwise share one agent's limit, and its cost limit
+// is one budget for all namespaces; without a quota one heavy note writer
+// could spend that budget and stop enrichment for everyone.
+func (e *Enricher) takeQuota(namespace string) bool {
+	quota := defaultDailyQuota
+	if raw, err := e.Config.Get("note_enrichment_daily_quota"); err == nil {
+		if n, ok := jsutil.ParseInt(raw); ok {
+			quota = int(n)
+		}
+	}
+	if quota <= 0 {
+		return true
+	}
+	day := e.now().UTC().Format("2006-01-02")
+	e.quotaMu.Lock()
+	defer e.quotaMu.Unlock()
+	if day != e.quotaDay || e.quotaUsed == nil {
+		e.quotaDay, e.quotaUsed = day, map[string]int{}
+	}
+	if e.quotaUsed[namespace] >= quota {
+		return false
+	}
+	e.quotaUsed[namespace]++
+	return true
 }
 
 func (e *Enricher) now() time.Time {
@@ -105,6 +145,11 @@ func (e *Enricher) Enrich(ctx context.Context, documentID int, namespace, slug, 
 		return errors.New(message(err))
 	}
 	if agent == nil || str(agent.Provider) == "" || str(agent.Model) == "" || str(agent.APIKey) == "" {
+		return nil
+	}
+
+	if !e.takeQuota(namespace) {
+		e.log("quota-exceeded", logger.Fields{{Key: "namespace", Value: namespace}, {Key: "slug", Value: slug}})
 		return nil
 	}
 

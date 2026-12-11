@@ -25,8 +25,9 @@ type movePrefixResult struct {
 }
 
 // notesMovePrefix is POST /admin/notes/move-prefix: movePrefix of
-// services/documents.js on one namespace the caller may write. Only a
-// dry_run of true previews; a real move is logged.
+// services/documents.js on one namespace the caller may write, read and
+// delete in. Only a dry_run of true previews (write and read); a real move
+// is logged.
 func (rt *ContentRoutes) notesMovePrefix(w http.ResponseWriter, r *http.Request) error {
 	f, ok := httpapi.BodyFields(r)
 	if !ok {
@@ -47,7 +48,17 @@ func (rt *ContentRoutes) notesMovePrefix(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		return err
 	}
-	if err := rt.requireAccess(r, namespace, permissions.Write); err != nil {
+	// A real move needs what a note move needs on its source
+	// (permissions.MoveSourceOps); its refusal on a conflict names the
+	// colliding slugs. The dry run changes nothing but lists slugs and
+	// titles, so it needs read as well as write (LLM-1283).
+	dryRun := string(f.Raw("dry_run")) == "true"
+	ops := permissions.MoveSourceOps
+	if dryRun {
+		ops = []permissions.Operation{permissions.Write, permissions.Read}
+	}
+	id, name := caller(r)
+	if err := rt.Namespaces.RequireAll(r.Context(), id, name, namespace, ops...); err != nil {
 		return err
 	}
 
@@ -63,9 +74,18 @@ func (rt *ContentRoutes) notesMovePrefix(w http.ResponseWriter, r *http.Request)
 	}
 	in := notes.MovePrefixInput{Namespace: namespace, OldPrefix: oldPrefix, NewPrefix: newPrefix, Fence: fence}
 
-	if string(f.Raw("dry_run")) == "true" {
+	if dryRun {
+		// The preview is a read, so it runs inside the caller's read fence
+		// (permissions.ReadFence), as the list and read routes do.
+		readFence, err := rt.startRead(r, namespace)
+		if err != nil {
+			return err
+		}
 		preview, err := rt.Notes.PreviewMovePrefix(r.Context(), in)
 		if err != nil {
+			return err
+		}
+		if err := readFence.Check(r.Context(), permissions.ReadItem{Namespace: namespace}); err != nil {
 			return err
 		}
 		return httpapi.WriteJSON(w, http.StatusOK, movePrefixPreview{

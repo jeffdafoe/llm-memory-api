@@ -150,9 +150,29 @@ func TestCreateUserDatabaseError(t *testing.T) {
 }
 
 func TestCreateUserCommandUsage(t *testing.T) {
+	t.Setenv(createUserPasswordEnv, "")
 	for _, args := range [][]string{nil, {"admin"}, {"", "x"}, {"admin", ""}} {
 		if code := createUserCommand(args); code != 1 {
 			t.Errorf("createUserCommand(%q) = %d, want 1", args, code)
+		}
+	}
+}
+
+func TestCreateUserArgs(t *testing.T) {
+	for _, c := range []struct {
+		args               []string
+		env                string
+		username, password string
+	}{
+		{[]string{"admin", "argument"}, "", "admin", "argument"},
+		{[]string{"admin", "argument"}, "environment", "admin", "argument"},
+		{[]string{"admin"}, "environment", "admin", "environment"},
+		{[]string{"admin"}, "", "admin", ""},
+		{nil, "environment", "", "environment"},
+	} {
+		username, password := createUserArgs(c.args, c.env)
+		if username != c.username || password != c.password {
+			t.Errorf("createUserArgs(%q, %q) = %q, %q; want %q, %q", c.args, c.env, username, password, c.username, c.password)
 		}
 	}
 }
