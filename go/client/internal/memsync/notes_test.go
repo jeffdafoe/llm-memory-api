@@ -240,13 +240,19 @@ func TestNoteSyncOnlyMarkdown(t *testing.T) {
         }
     }
 
-    // The next run reads the pulled files back as the same notes: it pushes
-    // no new slug. (The fake server gives every note the same old time, so
-    // the newer local files are pushed back under their own slugs.)
+    // The next run reads the pulled files back as the same notes: the
+    // edited dotted note is pushed under its own slug, the unchanged single
+    // note is not pushed, and no other slug appears. (The fake server does
+    // not keep what is saved, so note.md and deep.md are pushed again.)
+    // runSync clears the saved log first.
+    write(t, filepath.Join(dir, "v1.2.md"), "edited text")
     runSync(t, f, []string{allowed})
+    if f.saved["n/v1.2"] != "edited text" {
+        t.Errorf("second run saved %v, want n/v1.2 edited", f.saved)
+    }
     for slug := range f.saved {
-        if _, ok := map[string]bool{"n/note": true, "n/sub/deep": true, "n/v1.2": true, "x/settings.json": true}[slug]; !ok {
-            t.Errorf("second run saved a new slug %q", slug)
+        if slug != "n/v1.2" && slug != "n/note" && slug != "n/sub/deep" {
+            t.Errorf("second run saved slug %q", slug)
         }
     }
 }
