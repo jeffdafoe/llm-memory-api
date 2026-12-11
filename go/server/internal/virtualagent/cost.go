@@ -92,9 +92,9 @@ func (s *Service) isOverCostLimit(ctx context.Context, a *Agent) (reason string,
 }
 
 // DreamBudgetContexts are the usage contexts of the dream job's writers,
-// whose spend dream_daily_budget bounds. The engine's /sim/soul calls also
-// record "soul", so they count toward the budget, though they do not
-// carry DreamBudget (they keep the soul agent's own limits).
+// whose spend dream_daily_budget bounds. The engine's /sim/soul calls
+// record "soul" too and carry DreamBudget, so the budget covers all the
+// traffic it counts.
 var DreamBudgetContexts = []string{"dream", "soul", "people", "learnings"}
 
 // overDreamBudget checks today's (UTC) spend of DreamBudgetContexts,

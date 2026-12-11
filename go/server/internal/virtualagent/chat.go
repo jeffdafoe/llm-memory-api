@@ -391,11 +391,15 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 	// No retry for the engine's wait=true tick: the engine gives up after
 	// its 90 s timeout and ticks again, so a retry would bill a call nobody
 	// reads and store an undispatched tool call in the NPC's history.
+	// The slot of the call that answered is held until its usage is
+	// written (a retry's, in held; the single call's, in adm).
 	var result *providers.Result
+	held := &heldSlot{}
 	if isSimChat && d.AckReplyOnInsert {
 		result, err = callProvider(ctx)
 	} else {
-		attempts := gatedAttempts(s, agent.Name, adm, s.costGate(agent, rateLimitScene), callProvider)
+		var attempts func(context.Context) (*providers.Result, error)
+		attempts, held = gatedAttempts(s, agent.Name, adm, s.costGate(agent, rateLimitScene), callProvider)
 		result, err = retryWithBackoff(ctx, s, agent.Name, attempts, func(err error, info RetryInfo) error {
 			text := fmt.Sprintf("[Retrying] Initial attempt failed: %s. Retrying %d more time(s) over the next ~%s.",
 				err.Error(), info.RetriesRemaining, formatDuration(info.TotalSeconds))
@@ -417,6 +421,8 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 	}
 	duration := s.now().Sub(start)
 	usageID, err := s.recordUsage(ctx, agent.Name, *agent.Provider, *agent.Model, usage, "chat", "", "")
+	adm.release()
+	held.release()
 	if err != nil {
 		return nil, err
 	}

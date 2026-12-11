@@ -406,15 +406,30 @@ type admission struct {
 // admit is the rate check and the count under one lock (LLM-1286). The
 // check used to run before the provider call and the count after it, so
 // calls that started together all passed the check before any of them was
-// counted. It also takes an in-flight slot, refused (as rate-limited)
-// when the agent already has maxInFlight calls running. A call of a scene
-// already counted passes the limit, the cooldown and the in-flight cap, as
-// IsRateLimited lets it through: it is the next step of a tick already
-// running, and stopping it would cut the tick off mid tool-use.
+// counted. It also takes an in-flight slot (takeSlot). A call of a scene
+// already counted passes the limit and the cooldown, as IsRateLimited lets
+// it through (the next step of a tick already running), but not the
+// in-flight cap: that bounds cost overshoot, which a tick's calls add to
+// like any other.
 func (s *Service) admit(ctx context.Context, agentName, sceneID string) (*admission, error) {
-	rl, err := s.EffectiveRateLimit(ctx, agentName)
-	if err != nil {
-		return nil, err
+	return s.admitCall(ctx, agentName, sceneID, true)
+}
+
+// takeSlot takes only an in-flight slot, counting nothing in the rate
+// window: for a call that skips the rate limit but keeps the cost limit
+// (enrichment, the name check), whose cost overshoot the cap must bound
+// too.
+func (s *Service) takeSlot(ctx context.Context, agentName string) (*admission, error) {
+	return s.admitCall(ctx, agentName, "", false)
+}
+
+func (s *Service) admitCall(ctx context.Context, agentName, sceneID string, rateLimited bool) (*admission, error) {
+	var rl RateLimit
+	if rateLimited {
+		var err error
+		if rl, err = s.EffectiveRateLimit(ctx, agentName); err != nil {
+			return nil, err
+		}
 	}
 	maxInFlight := s.maxInFlight(ctx, agentName)
 
@@ -422,19 +437,22 @@ func (s *Service) admit(ctx context.Context, agentName, sceneID string) (*admiss
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := s.nowMs()
-	limited, continuing := s.checkLocked(agentName, sceneID, rl, now)
-	if limited {
+	continuing := false
+	if rateLimited {
+		var limited bool
+		if limited, continuing = s.checkLocked(agentName, sceneID, rl, now); limited {
+			return nil, &RateLimitedError{Agent: agentName}
+		}
+	}
+	if float64(l.inFlight[agentName]) >= maxInFlight {
+		s.logVA("in-flight-limited", logger.Fields{
+			{Key: "agent", Value: agentName}, {Key: "inFlight", Value: l.inFlight[agentName]},
+			{Key: "maxInFlight", Value: jsNumber(maxInFlight)},
+		})
 		return nil, &RateLimitedError{Agent: agentName}
 	}
 	a := &admission{s: s, agent: agentName, at: now}
-	if !continuing {
-		if float64(l.inFlight[agentName]) >= maxInFlight {
-			s.logVA("in-flight-limited", logger.Fields{
-				{Key: "agent", Value: agentName}, {Key: "inFlight", Value: l.inFlight[agentName]},
-				{Key: "maxInFlight", Value: jsNumber(maxInFlight)},
-			})
-			return nil, &RateLimitedError{Agent: agentName}
-		}
+	if rateLimited && !continuing {
 		a.counted = s.recordLocked(agentName, sceneID, now, rl.WindowMs)
 		if a.counted {
 			a.scene = sceneID
@@ -521,10 +539,17 @@ func (s *Service) admitWithCost(ctx context.Context, agent *Agent, sceneID strin
 // when it holds none); every later attempt passes gate again, the same
 // limits the first one passed. A retry runs minutes to an hour after the
 // first try, so it is a new call that the limits must see; before
-// LLM-1286 retries went out unchecked and uncounted. Each attempt holds
-// its slot only while it runs, not through the backoff sleep. A refused
-// retry fails that attempt like any other error, and the backoff goes on.
-func gatedAttempts[T any](s *Service, agentName string, first *admission, gate func(context.Context) (*admission, error), fn func(context.Context) (T, error)) func(context.Context) (T, error) {
+// LLM-1286 retries went out unchecked and uncounted. A refused retry fails
+// that attempt like any other error, and the backoff goes on.
+//
+// A failed attempt gives its slot back at once, so the slot is not held
+// through the backoff sleep (a failed call records no usage). The
+// successful attempt keeps its slot in the returned heldSlot until the
+// caller releases it after writing the call's usage: until then the cost
+// check cannot see that spend, and a call let into the freed slot would
+// read the old total.
+func gatedAttempts[T any](s *Service, agentName string, first *admission, gate func(context.Context) (*admission, error), fn func(context.Context) (T, error)) (func(context.Context) (T, error), *heldSlot) {
+	held := &heldSlot{}
 	attempted := false
 	return func(ctx context.Context) (T, error) {
 		a := first
@@ -537,10 +562,26 @@ func gatedAttempts[T any](s *Service, agentName string, first *admission, gate f
 			}
 		}
 		attempted = true
+		result, err := fn(ctx)
 		if a != nil {
-			defer a.release()
+			if err != nil {
+				a.release()
+			} else {
+				held.a = a
+			}
 		}
-		return fn(ctx)
+		return result, err
+	}, held
+}
+
+// heldSlot is the admission of the attempt that succeeded, if any.
+type heldSlot struct{ a *admission }
+
+// release gives the successful attempt's slot back; safe to call more than
+// once, and when no attempt succeeded.
+func (h *heldSlot) release() {
+	if h.a != nil {
+		h.a.release()
 	}
 }
 

@@ -492,10 +492,12 @@ func (s *Server) updateExpertise(ctx context.Context, args *jsutil.Object, c cal
 	if err != nil {
 		return "", err
 	}
-	if err := permissions.CheckExpertiseChange(ctx, s.DB, s.Admin, c.actorID, c.actorID, cleaned); err != nil {
-		return "", err
-	}
-	if _, err := s.DB.Exec(ctx, "UPDATE actors SET expertise = $1 WHERE id = $2", string(stored), c.actorID); err != nil {
+	if permissions.HasReservedExpertise(cleaned) {
+		// A dream-* tag needs a superadmin (LLM-1286).
+		if _, err := permissions.SaveReservedExpertise(ctx, s.DB, s.Admin, c.actorID, c.actorID, cleaned, string(stored)); err != nil {
+			return "", err
+		}
+	} else if _, err := s.DB.Exec(ctx, "UPDATE actors SET expertise = $1 WHERE id = $2", string(stored), c.actorID); err != nil {
 		return "", err
 	}
 	list := strings.Join(cleaned, ", ")

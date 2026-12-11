@@ -389,6 +389,9 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 		AgentID: names.dream.ID, DreamBudget: true,
 	})
 	if err != nil {
+		// A refused dream fails the chunk, so its cursor stays and the
+		// next run dreams the day once the budget allows.
+		j.noteBudget(err)
 		return nil, err
 	}
 	content, err := matchText(res.Text)
@@ -415,8 +418,19 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 	// lives in the engine (actor_narrative_state.about_me), and one
 	// namespace-root context/soul would be shared by every pooled villager,
 	// so a prefixed scope never writes one.
+	//
+	// Once the dream budget is spent (LLM-1286), the passes still to run
+	// are dropped, not retried: the dream is saved, and the cursor moves
+	// on so the next run does not pay for the dream again. The chunk then
+	// reports itself partial, with the passes it dropped.
+	var dropped []string
 	if names.soul.Name != "" && slugPrefix == "" {
-		if err := j.soulPass(ctx, agent, names.soul, chunkDate, content); err != nil {
+		if j.budgetSpent.Load() {
+			dropped = append(dropped, "soul")
+		} else if err := j.soulPass(ctx, agent, names.soul, chunkDate, content); err != nil {
+			if j.noteBudget(err) {
+				dropped = append(dropped, "soul")
+			}
 			j.log("chunk-soul-error", logger.Fields{{Key: "agent", Value: agent.name}, {Key: "chunkDate", Value: chunkDate}, {Key: "error", Value: message(err)}})
 		}
 	}
@@ -424,15 +438,36 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 	// Notes mode writes only dreams and the soul: the speaker parser would
 	// read curated prose as phantom speakers.
 	if names.people.Name != "" && !notesMode {
-		j.peoplePass(ctx, agent, names.people, filtered, selfName, slugPrefix, chunkDate)
+		if j.budgetSpent.Load() || !j.peoplePass(ctx, agent, names.people, filtered, selfName, slugPrefix, chunkDate) {
+			dropped = append(dropped, "people")
+		}
 	}
 
 	// The day's learnings note, for sim agents, whose turns are all tool
 	// use and so never reach the per-turn extractor.
 	if names.learnings.Name != "" && !notesMode {
-		if err := j.learningsPass(ctx, agent, names.learnings, filtered, selfName, slugPrefix, chunkDate); err != nil {
+		if j.budgetSpent.Load() {
+			dropped = append(dropped, "learnings")
+		} else if err := j.learningsPass(ctx, agent, names.learnings, filtered, selfName, slugPrefix, chunkDate); err != nil {
+			if j.noteBudget(err) {
+				dropped = append(dropped, "learnings")
+			}
 			j.log("chunk-learnings-error", logger.Fields{{Key: "agent", Value: agent.name}, {Key: "chunkDate", Value: chunkDate}, {Key: "error", Value: message(err)}})
 		}
+	}
+	if len(dropped) > 0 {
+		j.log("chunk-partial", logger.Fields{
+			{Key: "agent", Value: agent.name}, {Key: "chunkDate", Value: chunkDate},
+			{Key: "reason", Value: "dream budget spent"}, {Key: "droppedPasses", Value: dropped},
+		})
+		return logger.Fields{
+			{Key: "processed", Value: true},
+			{Key: "partial", Value: true},
+			{Key: "droppedPasses", Value: dropped},
+			{Key: "chunkDate", Value: chunkDate},
+			{Key: "slug", Value: slug},
+			{Key: "title", Value: title},
+		}, nil
 	}
 
 	return logger.Fields{
@@ -556,8 +591,9 @@ func (j *Job) soulPass(ctx context.Context, agent *agentRow, soulAgent DreamAgen
 
 // peoplePass updates the relationship file of each person in the day who
 // has a ledger line or speech. One person's failure is logged and the
-// others go on.
-func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent DreamAgent, filtered, selfName, slugPrefix, chunkDate string) {
+// others go on, except a refusal for the dream budget, which stops the
+// pass: complete is false when it stopped so.
+func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent DreamAgent, filtered, selfName, slugPrefix, chunkDate string) (complete bool) {
 	var sections []*personSection
 	for _, s := range buildPersonExcerptSections(filtered, selfName, extractSpeakers(filtered, selfName)) {
 		if len(s.ledger) > 0 || len(s.said) > 0 {
@@ -579,6 +615,9 @@ func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent Dream
 				{Key: "agent", Value: agent.name}, {Key: "chunkDate", Value: chunkDate},
 				{Key: "person", Value: s.display}, {Key: "error", Value: message(err)},
 			})
+			if j.noteBudget(err) {
+				return false
+			}
 			continue
 		}
 		if res.Written {
@@ -588,6 +627,7 @@ func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent Dream
 			})
 		}
 	}
+	return true
 }
 
 // learningsPass writes learnings/<date>-sim-day, refining the day's note

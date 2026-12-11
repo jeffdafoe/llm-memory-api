@@ -138,9 +138,10 @@ type InvokeOptions struct {
 	// been renamed or taken by another actor, while the id cannot.
 	AgentID int
 	// DreamBudget refuses the call once the dream job's shared daily
-	// budget is spent (overDreamBudget). The dream job sets it: its calls
-	// skip the per-agent limits, since one dream agent serves every
-	// dreaming account and its own budget would stop all of them together.
+	// budget is spent (overDreamBudget). The dream job and /sim/soul set
+	// it. The dream job's calls skip the per-agent limits, since one dream
+	// agent serves every dreaming account and its own budget would stop all
+	// of them together.
 	DreamBudget bool
 }
 
@@ -215,18 +216,24 @@ func (s *Service) Invoke(ctx context.Context, agentName string, opts InvokeOptio
 	}
 	provider, model := *agent.Provider, *agent.Model
 
-	// gate runs the limits the options leave on, before every attempt:
-	// the rate check and its count together in admit (LLM-1286), then the
-	// agent's cost limit and the shared budget. The admission it returns
-	// (nil when the rate limit is skipped) holds an in-flight slot until
-	// released.
+	// gate runs the limits the options leave on, before every attempt
+	// (LLM-1286): the rate check and its count together in admit, or only
+	// an in-flight slot for a call that skips the rate limit but keeps the
+	// cost limit (the slot bounds how far calls running together can pass
+	// that limit), then the agent's cost limit and the dream budget. The
+	// admission it returns (nil for a call that skips both limits) holds
+	// its slot until released.
 	gate := func(ctx context.Context) (*admission, error) {
 		var adm *admission
-		if !opts.SkipRateLimit {
-			var err error
-			if adm, err = s.admit(ctx, agentName, ""); err != nil {
-				return nil, err
-			}
+		var err error
+		switch {
+		case !opts.SkipRateLimit:
+			adm, err = s.admit(ctx, agentName, "")
+		case !opts.SkipCostLimit:
+			adm, err = s.takeSlot(ctx, agentName)
+		}
+		if err != nil {
+			return nil, err
 		}
 		refuse := func(reason string, err error) (*admission, error) {
 			if adm != nil {
@@ -253,10 +260,20 @@ func (s *Service) Invoke(ctx context.Context, agentName string, opts InvokeOptio
 	if err != nil {
 		return nil, err
 	}
-	if firstAdmission != nil {
-		// Given back when Invoke returns, if no attempt has done so.
-		defer firstAdmission.release()
-	}
+	// The slot is given back when Invoke returns, after the usage write.
+	// A failure before the provider is reached also takes the call back
+	// out of the rate window: no call went out.
+	reachedProvider := false
+	defer func() {
+		if firstAdmission == nil {
+			return
+		}
+		if reachedProvider {
+			firstAdmission.release()
+		} else {
+			firstAdmission.refund()
+		}
+	}()
 
 	apiKey, err := s.Providers.DecryptAPIKey(*agent.APIKey)
 	if err != nil {
@@ -313,9 +330,14 @@ func (s *Service) Invoke(ctx context.Context, agentName string, opts InvokeOptio
 		return s.recordUsage(c, agentName, provider, model, usage, opts.Context, status, message)
 	}
 	start := s.now()
+	reachedProvider = true
 	var result *providers.Result
 	if opts.Retry {
-		result, err = retryWithBackoff(ctx, s, agentName, gatedAttempts(s, agentName, firstAdmission, gate, callFn), nil)
+		attempts, held := gatedAttempts(s, agentName, firstAdmission, gate, callFn)
+		// The successful retry's slot is held until Invoke returns, after
+		// its usage is written.
+		defer held.release()
+		result, err = retryWithBackoff(ctx, s, agentName, attempts, nil)
 	} else {
 		result, err = callFn(ctx)
 	}

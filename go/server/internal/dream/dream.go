@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -77,6 +78,10 @@ type Job struct {
 	// startDreamScheduler stopped its scheduledTask (hot reload).
 	taskMu sync.Mutex
 	task   *cron.Task
+
+	// budgetSpent is set when a call of this run was refused for the dream
+	// budget (LLM-1286, noteBudget); the run then starts no more days.
+	budgetSpent atomic.Bool
 }
 
 func (j *Job) log(action string, details logger.Fields) {
@@ -243,7 +248,7 @@ type DreamAgent struct {
 // Only virtual agents qualify, and the order is fixed (LLM-1286): the tag
 // alone once picked any actor that carried it, in whatever order Postgres
 // returned the rows. The tag itself can only be set by a superadmin
-// (permissions.CheckExpertiseChange).
+// (permissions.SaveReservedExpertise).
 func (j *Job) findDreamAgent(ctx context.Context, tag string) (DreamAgent, error) {
 	rows, err := j.DB.Query(ctx, `SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key
          FROM actors ac
@@ -325,6 +330,7 @@ func (j *Job) Run(ctx context.Context) (logger.Fields, error) {
 		return logger.Fields{{Key: "skipped", Value: true}, {Key: "reason", Value: "already running"}}, nil
 	}
 	defer lock.release(ctx)
+	j.budgetSpent.Store(false)
 	result, err := j.runAgents(ctx, lock)
 	if err != nil {
 		return nil, err
@@ -597,6 +603,14 @@ func (j *Job) runChunkLoop(ctx context.Context, agent *agentRow, names agentName
 	for i, c := range chunks {
 		if err := boundary(ctx, lock); err != nil {
 			return nil, err
+		}
+		// The dream budget is spent: this day and the later ones keep their
+		// cursor for the next run, without a call that would be refused.
+		if j.budgetSpent.Load() {
+			chunkDate := utcDate(c.from)
+			j.log("budget-stop", logger.Fields{{Key: "agent", Value: agent.name}, {Key: "chunkDate", Value: chunkDate}})
+			results = append(results, logger.Fields{{Key: "chunkDate", Value: chunkDate}, {Key: "skipped", Value: true}, {Key: "reason", Value: "dream budget spent"}})
+			break
 		}
 		r, err := j.processChunk(ctx, agent, names, c, sc)
 		if err == nil {

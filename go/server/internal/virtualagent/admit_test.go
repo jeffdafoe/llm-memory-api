@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // admitService is a Service whose limiter allows limit calls per minute,
@@ -106,20 +107,50 @@ func TestAdmitRefund(t *testing.T) {
 	}
 }
 
-// The later calls of a counted scene pass the limit and the in-flight cap:
-// they are the next steps of a tick already running.
-func TestAdmitSceneContinuationPasses(t *testing.T) {
-	s := admitService(t, "1", "1")
+// The later calls of a counted scene pass the limit and the cooldown (the
+// next steps of a tick already running), but not the in-flight cap.
+func TestAdmitSceneContinuation(t *testing.T) {
+	s := admitService(t, "1", "2")
 	ctx := context.Background()
-	if _, err := s.admit(ctx, "va", "scene-1"); err != nil {
+	first, err := s.admit(ctx, "va", "scene-1")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.admit(ctx, "va", "scene-1"); err != nil {
-		t.Fatalf("continuation: %v", err)
+	second, err := s.admit(ctx, "va", "scene-1")
+	if err != nil {
+		t.Fatalf("continuation past the limit: %v", err)
 	}
 	var rl *RateLimitedError
 	if _, err := s.admit(ctx, "va", "scene-2"); !errors.As(err, &rl) {
 		t.Fatalf("new scene: got %v, want RateLimitedError", err)
+	}
+	// Both slots are taken: a third step of the scene waits for one.
+	if _, err := s.admit(ctx, "va", "scene-1"); !errors.As(err, &rl) {
+		t.Fatalf("continuation past the in-flight cap: got %v, want RateLimitedError", err)
+	}
+	first.release()
+	second.release()
+	if _, err := s.admit(ctx, "va", "scene-1"); err != nil {
+		t.Fatalf("continuation after release: %v", err)
+	}
+}
+
+// takeSlot holds an in-flight slot without a rate-window entry.
+func TestTakeSlot(t *testing.T) {
+	s := admitService(t, "1", "1")
+	ctx := context.Background()
+	a, err := s.takeSlot(ctx, "va")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rl *RateLimitedError
+	if _, err := s.takeSlot(ctx, "va"); !errors.As(err, &rl) {
+		t.Fatalf("second slot: got %v, want RateLimitedError", err)
+	}
+	a.refund()
+	// Nothing was counted, so the one call the limit allows is still free.
+	if _, err := s.admit(ctx, "va", ""); err != nil {
+		t.Fatalf("rate-limited call after a slot-only one: %v", err)
 	}
 }
 
@@ -139,7 +170,8 @@ func TestMaxInFlightOverride(t *testing.T) {
 }
 
 // A retry passes the gate again; a refused retry fails that attempt
-// without calling the provider.
+// without calling the provider. A failed attempt frees its slot; the one
+// that succeeds keeps it until the caller releases it.
 func TestGatedAttemptsGateEveryRetry(t *testing.T) {
 	s := admitService(t, "100", "10")
 	ctx := context.Background()
@@ -156,18 +188,91 @@ func TestGatedAttemptsGateEveryRetry(t *testing.T) {
 		}
 		return s.admit(ctx, "va", "")
 	}
-	attempt := gatedAttempts(s, "va", first, gate, func(context.Context) (int, error) {
+	attempt, held := gatedAttempts(s, "va", first, gate, func(context.Context) (int, error) {
 		calls++
-		return 0, errors.New("provider down")
+		if calls < 3 {
+			return 0, errors.New("provider down")
+		}
+		return 1, nil
 	})
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 4; i++ {
 		attempt(ctx)
 	}
-	if gates != 2 || calls != 2 {
-		t.Fatalf("gates %d, calls %d; want 2 gates (retries only) and 2 calls (the refused retry made none)", gates, calls)
+	if gates != 3 || calls != 3 {
+		t.Fatalf("gates %d, calls %d; want 3 gates (retries only) and 3 calls (the refused retry made none)", gates, calls)
 	}
+	if n := s.limiter.inFlight["va"]; n != 1 {
+		t.Fatalf("in flight after a success: %d, want the successful attempt's 1", n)
+	}
+	held.release()
+	held.release()
 	if n := s.limiter.inFlight["va"]; n != 0 {
-		t.Fatalf("in flight after the attempts: %d, want 0", n)
+		t.Fatalf("in flight after release: %d, want 0", n)
+	}
+}
+
+// The slot of the call that answered stays taken until its usage is
+// written: with max_in_flight 1, no other call reaches the provider while
+// the usage write is stuck.
+func TestInvokeHoldsSlotUntilUsageWritten(t *testing.T) {
+	old := bookkeepingTimeout
+	bookkeepingTimeout = 400 * time.Millisecond
+	defer func() { bookkeepingTimeout = old }()
+	answer := `[{"result":{"text":"ok","tool_calls":[],"usage":{"input_tokens":1,"output_tokens":1},"finish_reason":"end_turn","truncated":false}}]`
+	for _, retry := range []bool{false, true} {
+		sc := bookkeepingScenario(answer)
+		sc.Config = map[string]string{"virtual_agent_max_in_flight": "1"}
+		s, r := newService(t, sc)
+		r.block = map[string]bool{"usage-insert": true}
+		called := make(chan struct{}, 1)
+		r.onCall = func() { called <- struct{}{} }
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.Invoke(context.Background(), "va", InvokeOptions{UserMessage: "Hi", Retry: retry})
+			done <- err
+		}()
+		<-called
+		// The provider stub returns at once; give Invoke time to reach the
+		// stuck usage write.
+		time.Sleep(100 * time.Millisecond)
+		var rl *RateLimitedError
+		if _, err := s.admit(context.Background(), "va", ""); !errors.As(err, &rl) {
+			t.Fatalf("retry %v: a call got a slot while the usage write was stuck (err %v)", retry, err)
+		}
+		<-done
+		a, err := s.admit(context.Background(), "va", "")
+		if err != nil {
+			t.Fatalf("retry %v: slot not given back after Invoke returned: %v", retry, err)
+		}
+		a.release()
+	}
+}
+
+// A failure before the provider is reached takes the call back out of
+// the rate window; a provider error keeps it counted.
+func TestInvokeSetupFailureRefunds(t *testing.T) {
+	sc := bookkeepingScenario(`[]`)
+	sc.Config = map[string]string{"virtual_agent_rate_limit": "1"}
+	sc.Fail = map[string]string{"active-on": "db down"}
+	s, _ := newService(t, sc)
+	if _, err := s.Invoke(context.Background(), "va", InvokeOptions{UserMessage: "Hi"}); err == nil || err.Error() != "db down" {
+		t.Fatalf("setup failure: got %v", err)
+	}
+	if a, err := s.admit(context.Background(), "va", ""); err != nil {
+		t.Fatalf("setup failure used the rate entry: %v", err)
+	} else {
+		a.refund()
+	}
+
+	sc = bookkeepingScenario(`[{"error":"provider down","status":503}]`)
+	sc.Config = map[string]string{"virtual_agent_rate_limit": "1"}
+	s, _ = newService(t, sc)
+	if _, err := s.Invoke(context.Background(), "va", InvokeOptions{UserMessage: "Hi"}); err == nil {
+		t.Fatal("provider error: want an error")
+	}
+	var rl *RateLimitedError
+	if _, err := s.admit(context.Background(), "va", ""); !errors.As(err, &rl) {
+		t.Fatalf("provider error: the failed call should stay counted, got %v", err)
 	}
 }
 

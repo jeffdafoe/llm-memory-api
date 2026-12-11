@@ -312,8 +312,9 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 		return err
 	}
 	start := s.now()
-	// Each retry passes the rate, in-flight and cost checks again.
-	attempts := gatedAttempts(s, agent.Name, adm, s.costGate(agent, ""), func(ctx context.Context) (*providers.Result, error) {
+	// Each retry passes the rate, in-flight and cost checks again. The
+	// successful attempt's slot is held until its usage is written.
+	attempts, held := gatedAttempts(s, agent.Name, adm, s.costGate(agent, ""), func(ctx context.Context) (*providers.Result, error) {
 		return WithActivity(ctx, s, agent.Name, func() (*providers.Result, error) {
 			return call(ctx, system, userMessage, opts)
 		})
@@ -330,6 +331,7 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 	}
 	duration := s.now().Sub(start)
 	usageID, err := s.recordUsage(ctx, agent.Name, provider, model, result.Usage, "mail", "", "")
+	held.release()
 	if err != nil {
 		return err
 	}

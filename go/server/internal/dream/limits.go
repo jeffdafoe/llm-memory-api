@@ -1,12 +1,14 @@
 package dream
 
 import (
+	"errors"
 	"math"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/virtualagent"
 )
 
 // Spend limits of the dream job (LLM-1286). Its calls skip the per-agent
@@ -16,10 +18,23 @@ import (
 // owner, and a day's cost grew with the size of the logs and the number of
 // people in them.
 
-// Every dream-job call carries InvokeOptions.DreamBudget: Invoke refuses
-// it once today's spend of the dream, soul, people and learnings writers,
-// summed across all agents, has reached dream_daily_budget
-// (virtualagent.DreamBudgetContexts).
+// Every dream-job call (and /sim/soul's) carries InvokeOptions.DreamBudget:
+// Invoke refuses it once today's spend of the dream, soul, people and
+// learnings writers, summed across all agents, has reached
+// dream_daily_budget (virtualagent.DreamBudgetContexts).
+
+// noteBudget reports whether err is the dream budget's refusal, and if so
+// records that the budget is spent, so the rest of the run stops asking
+// (runChunkLoop, processChunk). A dream-job call skips the per-agent cost
+// limit, so an *OverCostLimitError on one can only be the dream budget.
+func (j *Job) noteBudget(err error) bool {
+	var over *virtualagent.OverCostLimitError
+	if errors.As(err, &over) {
+		j.budgetSpent.Store(true)
+		return true
+	}
+	return false
+}
 
 // Defaults for a missing or unreadable config value.
 const (

@@ -97,9 +97,12 @@ func (s *Service) SynthesizeSoul(ctx context.Context, in SoulInput) (logger.Fiel
 	}
 
 	// Loaded by id: the name could change hands between the lookup and
-	// the call (LLM-1286).
+	// the call (LLM-1286). Its spend counts toward the dream budget
+	// (context "soul"), so the budget refuses it too; the engine keeps the
+	// prior soul and tries again on a later sweep.
 	res, err := s.Agents.Invoke(ctx, agent.Name, virtualagent.InvokeOptions{
-		AgentID: agent.ID,
+		AgentID:     agent.ID,
+		DreamBudget: true,
 		UserMessage: sim.BuildSoulUserMessage(sim.SoulMessage{
 			CharacterDescription: description, CurrentSoul: current, DaySnapshot: snapshot, Day: day,
 		}),

@@ -613,10 +613,12 @@ func (rt *Routes) expertise(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	self := httpapi.StateOf(r).ActorID
-	if err := permissions.CheckExpertiseChange(r.Context(), rt.DB, rt.Admin, self, self, cleaned); err != nil {
-		return err
-	}
-	if _, err := rt.DB.Exec(r.Context(), "UPDATE actors SET expertise = $1 WHERE id = $2", string(text), self); err != nil {
+	if permissions.HasReservedExpertise(cleaned) {
+		// A dream-* tag needs a superadmin (LLM-1286).
+		if _, err := permissions.SaveReservedExpertise(r.Context(), rt.DB, rt.Admin, self, self, cleaned, string(text)); err != nil {
+			return err
+		}
+	} else if _, err := rt.DB.Exec(r.Context(), "UPDATE actors SET expertise = $1 WHERE id = $2", string(text), self); err != nil {
 		return err
 	}
 	rt.logAgent("expertise_update", logger.Fields{{Key: "agent", Value: agent}, {Key: "expertise", Value: cleaned}})

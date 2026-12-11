@@ -414,7 +414,7 @@ Cron expression for dream processing schedule (e.g. 0 3 \* \* \* for 3am daily).
 
 Default: `5.00`
 
-Daily (UTC) dollar budget shared by every dream-job call: the dream, soul, people and learnings writers across all agents (LLM-1286). Calls stop once today's spend reaches it. Empty for no budget.
+Daily (UTC) dollar budget shared by every dream-job call: the dream, soul, people and learnings writers across all agents, and /sim/soul (LLM-1286). Calls stop once today's spend reaches it. Empty for no budget.
 
 ### `dream_interagent_delay`
 

@@ -12,7 +12,7 @@ BEGIN;
 
 INSERT INTO config (key, value, description) VALUES
     ('virtual_agent_max_in_flight', '4', 'Max provider calls one virtual agent may run at once (LLM-1286). An agent''s configuration JSON may override it with max_in_flight.'),
-    ('dream_daily_budget', '5.00', 'Daily (UTC) dollar budget shared by every dream-job call: the dream, soul, people and learnings writers across all agents (LLM-1286). Calls stop once today''s spend reaches it. Empty for no budget.'),
+    ('dream_daily_budget', '5.00', 'Daily (UTC) dollar budget shared by every dream-job call: the dream, soul, people and learnings writers across all agents, and /sim/soul (LLM-1286). Calls stop once today''s spend reaches it. Empty for no budget.'),
     ('dream_max_log_chars', '200000', 'Max characters of one day''s filtered log sent to the dream writers; the rest is cut at a line break (LLM-1286). 0 for no cap.'),
     ('dream_max_people_per_chunk', '20', 'Max people-writer calls per agent-day; the people with the most ledger lines and speech are kept (LLM-1286). 0 for no cap.'),
     ('note_enrichment_daily_quota', '200', 'Max note enrichment calls per namespace per UTC day (LLM-1286). 0 for no quota.')

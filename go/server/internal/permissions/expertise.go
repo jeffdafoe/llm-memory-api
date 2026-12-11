@@ -25,27 +25,48 @@ func IsReservedExpertise(tag string) bool {
 	return strings.HasPrefix(tag, ReservedExpertisePrefix)
 }
 
-// CheckExpertiseChange refuses, with a 403, an expertise update that adds
-// a reserved tag, unless the caller is a superadmin. A reserved tag the
-// target already carries may stay: the admin dashboard and the agent tools
-// send the whole list, so an owner who edits another tag keeps it. admin
-// may be nil (a test that wires none), which is never a superadmin.
-func CheckExpertiseChange(ctx context.Context, conn db.DB, admin *Admin, callerID, targetID int, next []string) error {
-	var reserved []string
-	for _, tag := range next {
+// HasReservedExpertise reports whether any of the cleaned tags is
+// reserved. An update without one needs no check and is written as
+// before; one with any goes through SaveReservedExpertise.
+func HasReservedExpertise(tags []string) bool {
+	for _, tag := range tags {
 		if IsReservedExpertise(tag) {
-			reserved = append(reserved, tag)
+			return true
 		}
 	}
-	if len(reserved) == 0 {
-		return nil
+	return false
+}
+
+// SaveReservedExpertise writes an expertise list that holds a reserved
+// tag (stored is tags as the JSON the column takes). A reserved tag the
+// target does not already hold may only be added by a superadmin; any
+// other caller gets a 403 and nothing is written. A reserved tag the
+// target already holds may stay: the admin dashboard and the agent tools
+// send the whole list, so an owner who edits another tag keeps it. admin
+// may be nil (a test that wires none), which is never a superadmin. found
+// is false when no actor has targetID.
+//
+// The check and the write share one transaction holding the actor's row
+// lock (SELECT ... FOR UPDATE), so an edit checked before a superadmin
+// removed a tag cannot commit afterwards and put it back: it waits for
+// the removal and then reads the list without the tag.
+func SaveReservedExpertise(ctx context.Context, conn db.DB, admin *Admin, callerID, targetID int, tags []string, stored string) (found bool, err error) {
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return false, err
 	}
+	// Rollback after Commit does nothing; on any early return it ends the
+	// transaction and frees the row lock.
+	defer tx.Rollback(ctx)
 
 	// The expertise column is jsonb; read as text it is the JSON array.
 	var raw *string
-	err := conn.QueryRow(ctx, "SELECT expertise::text FROM actors WHERE id = $1", targetID).Scan(&raw)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return err
+	err = tx.QueryRow(ctx, "SELECT expertise::text FROM actors WHERE id = $1 FOR UPDATE", targetID).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
 	}
 	held := map[string]bool{}
 	if raw != nil {
@@ -60,24 +81,26 @@ func CheckExpertiseChange(ctx context.Context, conn db.DB, admin *Admin, callerI
 		}
 	}
 	added := ""
-	for _, tag := range reserved {
-		if !held[tag] {
+	for _, tag := range tags {
+		if IsReservedExpertise(tag) && !held[tag] {
 			added = tag
 			break
 		}
 	}
-	if added == "" {
-		return nil
-	}
-	if admin != nil {
-		super, err := admin.IsSuperadmin(ctx, callerID)
-		if err != nil {
-			return err
+	if added != "" {
+		super := false
+		if admin != nil {
+			if super, err = admin.IsSuperadmin(ctx, callerID); err != nil {
+				return false, err
+			}
 		}
-		if super {
-			return nil
+		if !super {
+			return true, apierr.New(http.StatusForbidden,
+				`Only a superadmin may set the expertise tag "`+added+`": `+ReservedExpertisePrefix+`* tags choose the agents that write every account's dreams`)
 		}
 	}
-	return apierr.New(http.StatusForbidden,
-		`Only a superadmin may set the expertise tag "`+added+`": `+ReservedExpertisePrefix+`* tags choose the agents that write every account's dreams`)
+	if _, err := tx.Exec(ctx, "UPDATE actors SET expertise = $1 WHERE id = $2", stored, targetID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
 }
