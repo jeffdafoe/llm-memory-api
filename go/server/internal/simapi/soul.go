@@ -91,12 +91,18 @@ func (s *Service) SynthesizeSoul(ctx context.Context, in SoulInput) (logger.Fiel
 	if err != nil {
 		return nil, err
 	}
-	if agent == "" {
+	if agent.Name == "" {
 		// Node's 503, which its route wrapper answers as a 500.
 		return nil, apierr.New(http.StatusServiceUnavailable, "soul agent (dream-sim-soul) not available")
 	}
 
-	res, err := s.Agents.Invoke(ctx, agent, virtualagent.InvokeOptions{
+	// Loaded by id: the name could change hands between the lookup and
+	// the call (LLM-1286). Its spend counts toward the dream budget
+	// (context "soul"), so the budget refuses it too; the engine keeps the
+	// prior soul and tries again on a later sweep.
+	res, err := s.Agents.Invoke(ctx, agent.Name, virtualagent.InvokeOptions{
+		AgentID:     agent.ID,
+		DreamBudget: true,
 		UserMessage: sim.BuildSoulUserMessage(sim.SoulMessage{
 			CharacterDescription: description, CurrentSoul: current, DaySnapshot: snapshot, Day: day,
 		}),
@@ -107,7 +113,7 @@ func (s *Service) SynthesizeSoul(ctx context.Context, in SoulInput) (logger.Fiel
 		return nil, err
 	}
 	if res.Truncated {
-		s.Log.Log("sim-soul", "truncated-rejected", logger.Fields{{Key: "agent", Value: agent}, {Key: "finishReason", Value: res.FinishReason}})
+		s.Log.Log("sim-soul", "truncated-rejected", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "finishReason", Value: res.FinishReason}})
 		return logger.Fields{{Key: "text", Value: ""}, {Key: "rejected", Value: "truncated"}}, nil
 	}
 	trimmed := ""
@@ -119,13 +125,13 @@ func (s *Service) SynthesizeSoul(ctx context.Context, in SoulInput) (logger.Fiel
 		trimmed = jsutil.Trim(t)
 	}
 	if trimmed == "" {
-		s.Log.Log("sim-soul", "empty-reply", logger.Fields{{Key: "agent", Value: agent}})
+		s.Log.Log("sim-soul", "empty-reply", logger.Fields{{Key: "agent", Value: agent.Name}})
 		return logger.Fields{{Key: "text", Value: ""}, {Key: "rejected", Value: "empty-reply"}}, nil
 	}
 	if marker := dream.DetectReasoningPreamble(trimmed); marker != "" {
-		s.Log.Log("sim-soul", "reasoning-preamble-rejected", logger.Fields{{Key: "agent", Value: agent}, {Key: "marker", Value: marker}})
+		s.Log.Log("sim-soul", "reasoning-preamble-rejected", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "marker", Value: marker}})
 		return logger.Fields{{Key: "text", Value: ""}, {Key: "rejected", Value: "reasoning-preamble"}}, nil
 	}
-	s.Log.Log("sim-soul", "synthesized", logger.Fields{{Key: "agent", Value: agent}, {Key: "bytes", Value: jsutil.UTF16Len(trimmed)}})
+	s.Log.Log("sim-soul", "synthesized", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "bytes", Value: jsutil.UTF16Len(trimmed)}})
 	return logger.Fields{{Key: "text", Value: trimmed}}, nil
 }

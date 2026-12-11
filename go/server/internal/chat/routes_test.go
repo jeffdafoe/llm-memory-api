@@ -75,6 +75,26 @@ func TestSendValidation(t *testing.T) {
 	}
 }
 
+// The client limits (LLM-1284) are checked before the service runs, so a
+// Routes with no service answers them.
+func TestSendClientLimits(t *testing.T) {
+	rt := &Routes{}
+	var entries []string
+	for i := 0; i <= MaxToolCallResults; i++ {
+		entries = append(entries, `{"id":"c","content":"x"}`)
+	}
+	cases := map[string]string{
+		`{"to_agents":["b"],"message":"` + strings.Repeat("x", MaxMessageChars+1) + `"}`: "message exceeds 65536 chars",
+		`{"to_agents":["b"],"tool_call_results":[` + strings.Join(entries, ",") + `]}`:   "tool_call_results may hold at most 64 entries",
+	}
+	for body, want := range cases {
+		err := rt.send(httptest.NewRecorder(), request(body, "agent-a"))
+		if status(err) != 400 || err.Error() != want {
+			t.Errorf("%.60s: %v", body, err)
+		}
+	}
+}
+
 func mustJSON(s string) []byte {
 	b, _ := json.Marshal(s)
 	return b

@@ -65,6 +65,66 @@ func TestSendRequiresEveryField(t *testing.T) {
 	}
 }
 
+// Send and Edit refuse a subject or body over the limits before any query
+// (LLM-1284). The subject is counted in characters, the body in bytes.
+func TestSizeLimits(t *testing.T) {
+	s, mock := newService(t)
+	okSubject := strings.Repeat("\u00e9", MaxSubjectChars)
+	if err := checkSize(okSubject, strings.Repeat("x", MaxBodyBytes)); err != nil {
+		t.Errorf("at the limits: %v", err)
+	}
+	longSubject, longBody := okSubject+"x", strings.Repeat("x", MaxBodyBytes+1)
+	for name, c := range map[string][2]string{
+		"subject": {longSubject, "b"},
+		"body":    {"s", longBody},
+	} {
+		want := "subject exceeds 500 characters"
+		if name == "body" {
+			want = "body exceeds 1048576 bytes"
+		}
+		if _, err := s.Send(context.Background(), "agent-a", "agent-b", c[0], c[1], ""); status(err) != 400 || err.Error() != want {
+			t.Errorf("send %s: %v", name, err)
+		}
+		if _, err := s.Edit(context.Background(), mailID, "agent-b", c[0], c[1]); status(err) != 400 || err.Error() != want {
+			t.Errorf("edit %s: %v", name, err)
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+// Receive reads at most MaxReceiveIDs messages (LLM-1284).
+func TestReceiveIDLimit(t *testing.T) {
+	s, mock := newService(t)
+	ids := make([]string, MaxReceiveIDs+1)
+	for i := range ids {
+		ids[i] = `"` + mailID + `"`
+	}
+	expectActor(mock, "agent-a", 11)
+	_, err := s.Receive(context.Background(), "agent-a", json.RawMessage("["+strings.Join(ids, ",")+"]"))
+	if status(err) != 400 || err.Error() != "At most 20 ids per receive" {
+		t.Fatalf("%v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+// Check lists at most CheckLimit messages (LLM-1284).
+func TestCheckIsLimited(t *testing.T) {
+	s, mock := newService(t)
+	expectActor(mock, "agent-a", 11)
+	mock.ExpectQuery(`ORDER BY m.sent_at ASC\s+LIMIT \$2`).WithArgs(11, CheckLimit).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "from_agent", "subject", "sent_at", "in_reply_to", "body_preview"}))
+	if _, err := s.Check(context.Background(), "agent-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
 // Mail from system starts no virtual-agent lookup; the reply column is set
 // only for a non-empty in_reply_to.
 func TestSendFromSystem(t *testing.T) {

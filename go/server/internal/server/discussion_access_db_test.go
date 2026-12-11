@@ -283,7 +283,10 @@ func TestSystemHandlerIsForTheServerDB(t *testing.T) {
 	})
 	const message = `"message":"{\"type\":\"probe\",\"by\":\"account\"}"`
 	fx.want("norma-token", "/chat/send", `{"to_agents":["system"],`+message+`}`, 200)
-	fx.want("bob-token", "/chat/send", `{"to_agents":["*"],`+message+`}`, 200)
+	// A broadcast reaches system too; only a superadmin may send one
+	// (LLM-1284), so bob's is refused before anything is stored.
+	fx.want("bob-token", "/chat/send", `{"to_agents":["*"],`+message+`}`, 403)
+	fx.want("root-token", "/chat/send", `{"to_agents":["*"],`+message+`}`, 200)
 	fx.want("bob-token", "/chat/send", `{"discussion_id":1,"to_agents":["system"],`+message+`}`, 200)
 	fx.want("root-token", "/chat/send", `{"from_agent":"system","to_agents":["norma","system"],`+message+`}`, 200)
 	fx.wantTool("norma", "chat_send", `{"to":"system",`+message+`}`, "Message sent to system")

@@ -10,10 +10,12 @@ package mcp
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -37,11 +39,14 @@ import (
 
 // Server holds what the tools call.
 type Server struct {
-	DB          db.DB
-	Config      *config.Store
-	Log         *logger.Logger
-	Events      events.Broadcaster
-	Namespaces  *permissions.Namespaces
+	DB         db.DB
+	Config     *config.Store
+	Log        *logger.Logger
+	Events     events.Broadcaster
+	Namespaces *permissions.Namespaces
+	// Admin answers whether a caller is a superadmin, who alone may set a
+	// dream-* expertise tag (LLM-1286). Nil refuses those tags.
+	Admin       *permissions.Admin
 	Shares      *permissions.NoteShares
 	Notes       *notes.Service
 	Memory      *memory.Service
@@ -55,6 +60,9 @@ type Server struct {
 	// Stdout takes the connect log lines (Node's console.log); nil is
 	// os.Stdout.
 	Stdout io.Writer
+
+	// toolSlots bounds each agent's concurrent tool calls (limit.go).
+	toolSlots agentSlots
 
 	// callsDone, for tests, runs once every tool call of a 2025-era POST has
 	// finished and its worker has exited.
@@ -146,6 +154,25 @@ func (s *Server) callTool(ctx context.Context, c caller, name string, args any) 
 	handler, ok := toolHandlers[name]
 	if !ok {
 		return errorResult("No handler for tool: " + name), nil
+	}
+
+	// Taken before the first query, so a call waiting for a slot holds no
+	// database connection. ctx is detached with toolTimeout, so a wait ends
+	// at the latest when the call would have timed out anyway.
+	release, err := s.toolSlots.acquire(ctx, c.agent)
+	if err != nil {
+		if errors.Is(err, errToolCallQueueFull) {
+			return errorResult("Error: " + err.Error()), nil
+		}
+		return errorResult("Error: timed out waiting for a free tool-call slot (at most " +
+			strconv.Itoa(maxAgentToolCalls) + " run at once per agent)"), nil
+	}
+	// A batch worker keeps the slot until its answer has been handed to the
+	// writer (slotHolder in limit.go); any other caller gives it back here.
+	if holder, ok := ctx.Value(slotHolderKey{}).(*slotHolder); ok {
+		holder.release = release
+	} else {
+		defer release()
 	}
 
 	// Signup funnel (LLM-734): a real tool call counts as use, stamped before

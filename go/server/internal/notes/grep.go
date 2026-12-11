@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsregex"
@@ -78,9 +79,36 @@ func contextLines(specific, both json.RawMessage, name string) (int, error) {
 	return int(n), nil
 }
 
+// grepMaxLimit caps how many notes one grep reads (LLM-1284): every
+// candidate note's full text is loaded before the results are written.
+const grepMaxLimit = 100
+
+// grepLimit is the limit as the mail listings take theirs (mail.limitParam):
+// absent or falsy is 20, a value past grepMaxLimit is grepMaxLimit, and one
+// that is not a number is NaN, which Postgres refuses, as before.
+func grepLimit(raw json.RawMessage) (jsutil.Number, error) {
+	n := 20.0
+	if pgbind.Truthy(raw) {
+		var err error
+		if n, err = jsutil.ToNumberE(raw); err != nil {
+			return "", err
+		}
+	}
+	if !math.IsNaN(n) && n > grepMaxLimit {
+		n = grepMaxLimit
+	}
+	return jsutil.Num(n), nil
+}
+
+// likeEscaper escapes LIKE's wildcards and its escape character (a
+// backslash, Postgres's default), so a substring pattern matches literally
+// (LLM-1284). Before, "_" matched any character and "%" any run, so a
+// pattern like "%%%%" matched every note.
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
 // Grep searches live notes for a pattern: Postgres picks the candidate notes
-// (ILIKE '%pattern%', or ~* for a regex; the substring pattern is not
-// escaped, as in Node), then each note's lines are matched with JavaScript's
+// (ILIKE '%pattern%' with the pattern's own % and _ escaped, so they match
+// themselves; or ~* for a regex), then each note's lines are matched with JavaScript's
 // rules (a lowercase substring test, or the regex with the i flag) and
 // returned with their context. A regex is refused when it is over 200
 // characters, invalid in JavaScript, or flagged by the safe-regex check.
@@ -96,10 +124,13 @@ func (s *Service) Grep(ctx context.Context, in GrepInput) ([]GrepResult, error) 
 	if err != nil {
 		return nil, err
 	}
-	limit := pgbind.OrDefault(in.Limit, 20)
+	limit, err := grepLimit(in.Limit)
+	if err != nil {
+		return nil, err
+	}
 
 	var match func(string) (bool, error)
-	sqlPattern, op := "%"+in.Pattern+"%", "ILIKE"
+	sqlPattern, op := "%"+likeEscaper.Replace(in.Pattern)+"%", "ILIKE"
 	if in.Regex {
 		if jsutil.UTF16Len(in.Pattern) > grepRegexMaxLength {
 			return nil, badRequest(fmt.Sprintf("regex pattern exceeds %d characters", grepRegexMaxLength))

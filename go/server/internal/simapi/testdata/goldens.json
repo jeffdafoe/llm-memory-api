@@ -2198,7 +2198,7 @@
    "events": [
     {
      "kind": "query",
-     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text)",
+     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text) AND agc.virtual = TRUE ORDER BY ac.id",
      "params": [
       "dream-sim-soul"
      ]
@@ -2265,7 +2265,7 @@
    "events": [
     {
      "kind": "query",
-     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text)",
+     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text) AND agc.virtual = TRUE ORDER BY ac.id",
      "params": [
       "dream-sim-soul"
      ]
@@ -2334,7 +2334,7 @@
    "events": [
     {
      "kind": "query",
-     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text)",
+     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text) AND agc.virtual = TRUE ORDER BY ac.id",
      "params": [
       "dream-sim-soul"
      ]
@@ -2401,7 +2401,7 @@
    "events": [
     {
      "kind": "query",
-     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text)",
+     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text) AND agc.virtual = TRUE ORDER BY ac.id",
      "params": [
       "dream-sim-soul"
      ]
@@ -2468,7 +2468,7 @@
    "events": [
     {
      "kind": "query",
-     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text)",
+     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text) AND agc.virtual = TRUE ORDER BY ac.id",
      "params": [
       "dream-sim-soul"
      ]
@@ -2537,7 +2537,7 @@
    "events": [
     {
      "kind": "query",
-     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text)",
+     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text) AND agc.virtual = TRUE ORDER BY ac.id",
      "params": [
       "dream-sim-soul"
      ]
@@ -2599,7 +2599,7 @@
    "events": [
     {
      "kind": "query",
-     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text)",
+     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text) AND agc.virtual = TRUE ORDER BY ac.id",
      "params": [
       "dream-sim-soul"
      ]
@@ -2666,7 +2666,7 @@
    "events": [
     {
      "kind": "query",
-     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text)",
+     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text) AND agc.virtual = TRUE ORDER BY ac.id",
      "params": [
       "dream-sim-soul"
      ]
@@ -2714,7 +2714,7 @@
    "events": [
     {
      "kind": "query",
-     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text)",
+     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text) AND agc.virtual = TRUE ORDER BY ac.id",
      "params": [
       "dream-sim-soul"
      ]
@@ -2764,7 +2764,7 @@
    "events": [
     {
      "kind": "query",
-     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text)",
+     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text) AND agc.virtual = TRUE ORDER BY ac.id",
      "params": [
       "dream-sim-soul"
      ]
@@ -2907,7 +2907,7 @@
    "events": [
     {
      "kind": "query",
-     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text)",
+     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text) AND agc.virtual = TRUE ORDER BY ac.id",
      "params": [
       "dream-sim-soul"
      ]
@@ -3050,7 +3050,7 @@
    "events": [
     {
      "kind": "query",
-     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text)",
+     "sql": "SELECT ac.id, ac.name, ac.created_by, agc.provider, agc.model, agc.api_key\n         FROM actors ac\n         JOIN agent_configuration agc ON agc.actor_id = ac.id\n         WHERE ac.expertise @> jsonb_build_array($1::text) AND agc.virtual = TRUE ORDER BY ac.id",
      "params": [
       "dream-sim-soul"
      ]

@@ -91,6 +91,48 @@ type Service struct {
 	Events   events.Broadcaster
 	Agents   VirtualAgents
 	Notifier *system.Notifier
+	// Superadmin reports whether an actor holds the superadmin grant; only
+	// a superadmin may send to "*" (LLM-1284). Nil means nobody does.
+	Superadmin func(ctx context.Context, actorID int) (bool, error)
+}
+
+// Limits on what a client may send (LLM-1284). Agent chat is never purged,
+// and each text row gets one delivery row per recipient, so an unbounded send
+// fills other agents' inboxes. The largest message stored so far is about
+// 36,000 characters (2026-12), so real traffic stays well below the cap.
+const (
+	// MaxMessageChars bounds message and each tool result's content, in
+	// UTF-16 units, as maxContextChars bounds the sim engine's context.
+	MaxMessageChars = 65536
+	// MaxToolCallResults bounds the entries of one tool_call_results send:
+	// each is a text row plus a delivery row per recipient, written one by
+	// one in a single transaction. An NPC turn sends a handful.
+	MaxToolCallResults = 64
+	// MaxRecipients bounds the named to_agents of one send. Every text row
+	// gets a delivery row per recipient, so this and MaxToolCallResults
+	// together bound the rows one send writes. Real sends name one or two.
+	MaxRecipients = 16
+)
+
+// ValidateClientSend checks the limits a client's send must meet. The REST
+// route and the MCP tool call it; the server's own sends (virtual-agent
+// replies, notices) do not go through it.
+func ValidateClientSend(in SendInput) error {
+	if len(in.ToAgents.Names) > MaxRecipients {
+		return badRequest(fmt.Sprintf("to_agents may name at most %d agents", MaxRecipients))
+	}
+	if len(in.ToolCallResults) > MaxToolCallResults {
+		return badRequest(fmt.Sprintf("tool_call_results may hold at most %d entries", MaxToolCallResults))
+	}
+	if in.Message != nil && jsutil.UTF16Len(*in.Message) > MaxMessageChars {
+		return badRequest(fmt.Sprintf("message exceeds %d chars", MaxMessageChars))
+	}
+	for i, r := range in.ToolCallResults {
+		if jsutil.UTF16Len(r.Content) > MaxMessageChars {
+			return badRequest(fmt.Sprintf("tool_call_results[%d].content exceeds %d chars", i, MaxMessageChars))
+		}
+	}
+	return nil
 }
 
 func (s *Service) logChat(action string, details logger.Fields) {
@@ -370,6 +412,21 @@ func (s *Service) Send(ctx context.Context, in SendInput) (sent *Sent, pending P
 		}
 	}
 	if in.ToAgents.everyone() {
+		// A broadcast writes a row for every agent, so it is kept to
+		// superadmins; it has been used once, by one (LLM-1284). Tool results
+		// are one row per entry per recipient, so they never go to everyone.
+		if len(results) > 0 {
+			return nil, nil, badRequest("tool_call_results cannot be sent to \"*\"")
+		}
+		allowed := false
+		if s.Superadmin != nil {
+			if allowed, err = s.Superadmin(ctx, fromActor.ID); err != nil {
+				return nil, nil, err
+			}
+		}
+		if !allowed {
+			return nil, nil, apierr.WithCode(http.StatusForbidden, "FORBIDDEN", "Only a superadmin may send to \"*\"")
+		}
 		names, err := s.queryNames(ctx, `SELECT ac.name AS agent FROM agent_configuration agc
              JOIN actors ac ON ac.id = agc.actor_id
              WHERE ac.name != $1`, in.FromAgent)
@@ -697,9 +754,23 @@ type Received struct {
 	PendingCount int       `json:"pending_count"`
 }
 
-// Receive lists the agent's unacked messages, oldest first: in one
-// discussion, or outside every discussion when discussionID is 0. fromAgent
-// "" is any sender; afterID nil is no lower bound.
+// ReceiveLimit is the most messages one receive returns (LLM-1284). Unacked
+// chat is never purged, so without it any agent could grow another's inbox
+// until every receive loaded all of it. The oldest come first, so a caller
+// that acks what it got and receives again reads the whole backlog.
+const ReceiveLimit = 200
+
+// receiveByteBudget bounds the message text one receive returns. The server's
+// own sends (virtual-agent replies) are not held to MaxMessageChars, so 200
+// rows alone do not bound the answer. A page always holds at least one
+// message, so one larger than the budget can still be read and acked.
+const receiveByteBudget = 2 * 1024 * 1024
+
+// Receive lists the agent's unacked messages, oldest first, at most
+// ReceiveLimit of them: in one discussion, or outside every discussion when
+// discussionID is 0. fromAgent "" is any sender; afterID nil is no lower
+// bound. PendingCount counts every matching message, also those past the
+// limit.
 func (s *Service) Receive(ctx context.Context, agent string, discussionID int64, afterID *float64, fromAgent string) (*Received, error) {
 	if agent == "" {
 		return nil, badRequest("Required field: agent")
@@ -708,8 +779,8 @@ func (s *Service) Receive(ctx context.Context, agent string, discussionID int64,
 	if err != nil {
 		return nil, err
 	}
-	sql := `SELECT cm.id, fa.name AS from_agent, ta.name AS to_agent, cmt.message, cmt.sent_at,
-                        cmt.tool_calls, cmt.tool_call_id
+	// filter is the FROM and WHERE the select and the count share.
+	filter := `
                  FROM chat_messages cm
                  JOIN chat_message_texts cmt ON cmt.id = cm.message_text_id
                  JOIN actors fa ON fa.id = cmt.from_actor_id
@@ -718,9 +789,9 @@ func (s *Service) Receive(ctx context.Context, agent string, discussionID int64,
 	params := []any{actor.ID}
 	if discussionID != 0 {
 		params = append(params, discussionParam(discussionID))
-		sql += fmt.Sprintf(" AND cmt.discussion_id = $%d", len(params))
+		filter += fmt.Sprintf(" AND cmt.discussion_id = $%d", len(params))
 	} else {
-		sql += " AND cmt.discussion_id IS NULL"
+		filter += " AND cmt.discussion_id IS NULL"
 	}
 	if fromAgent != "" {
 		from, err := s.Actors.RequireByName(ctx, fromAgent)
@@ -728,13 +799,16 @@ func (s *Service) Receive(ctx context.Context, agent string, discussionID int64,
 			return nil, err
 		}
 		params = append(params, from.ID)
-		sql += fmt.Sprintf(" AND cmt.from_actor_id = $%d", len(params))
+		filter += fmt.Sprintf(" AND cmt.from_actor_id = $%d", len(params))
 	}
 	if afterID != nil {
 		params = append(params, jsutil.Num(*afterID))
-		sql += fmt.Sprintf(" AND cm.id > $%d", len(params))
+		filter += fmt.Sprintf(" AND cm.id > $%d", len(params))
 	}
-	sql += " ORDER BY cm.id ASC"
+	// One row past the limit tells whether there are more, so the full count
+	// is queried only for an inbox that is really over it.
+	sql := `SELECT cm.id, fa.name AS from_agent, ta.name AS to_agent, cmt.message, cmt.sent_at,
+                        cmt.tool_calls, cmt.tool_call_id` + filter + fmt.Sprintf(" ORDER BY cm.id ASC LIMIT %d", ReceiveLimit+1)
 
 	rows, err := s.DB.Query(ctx, sql, params...)
 	if err != nil {
@@ -743,6 +817,7 @@ func (s *Service) Receive(ctx context.Context, agent string, discussionID int64,
 	defer rows.Close()
 	out := []Message{}
 	ids := []int{}
+	size, overBudget := 0, false
 	for rows.Next() {
 		var m Message
 		var sentAt time.Time
@@ -750,12 +825,34 @@ func (s *Service) Receive(ctx context.Context, agent string, discussionID int64,
 		if err := rows.Scan(&m.ID, &m.FromAgent, &m.ToAgent, &m.Message, &sentAt, &calls, &m.ToolCallID); err != nil {
 			return nil, err
 		}
+		size += len(m.Message) + len(calls)
+		if len(out) > 0 && size > receiveByteBudget {
+			overBudget = true
+			break
+		}
 		m.SentAt, m.ToolCalls = jsTime(&sentAt), calls
 		out = append(out, m)
 		ids = append(ids, m.ID)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	// Closed before the count query: pgx holds the connection until the
+	// rows are closed, and the deferred Close runs only at return.
+	rows.Close()
+	pending := len(out)
+	if overBudget || len(out) > ReceiveLimit {
+		if len(out) > ReceiveLimit {
+			out, ids = out[:ReceiveLimit], ids[:ReceiveLimit]
+		}
+		var total int64
+		if err := s.DB.QueryRow(ctx, "SELECT COUNT(*)"+filter, params...).Scan(&total); err != nil {
+			return nil, err
+		}
+		// The count runs on its own snapshot, so acks in between can make it
+		// smaller than what this page saw. The page is known to be cut short
+		// (a row was left out), so the count is at least one more than it.
+		pending = max(int(total), len(out)+1)
 	}
 
 	var logDiscussion, logAfter any
@@ -766,8 +863,8 @@ func (s *Service) Receive(ctx context.Context, agent string, discussionID int64,
 		logAfter = *afterID
 	}
 	s.logChat("receive", logger.Fields{{Key: "agent", Value: agent}, {Key: "discussion_id", Value: logDiscussion}, {Key: "after_id", Value: logAfter},
-		{Key: "pending_count", Value: len(out)}, {Key: "message_ids", Value: ids}})
-	return &Received{Messages: out, PendingCount: len(out)}, nil
+		{Key: "pending_count", Value: pending}, {Key: "message_ids", Value: ids}})
+	return &Received{Messages: out, PendingCount: pending}, nil
 }
 
 // Acked is the answer to an ack.

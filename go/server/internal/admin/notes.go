@@ -301,7 +301,8 @@ func (rt *ContentRoutes) notesDelete(w http.ResponseWriter, r *http.Request) err
 }
 
 // notesMove is POST /admin/notes/move: rename a note, optionally into
-// another namespace (write access on both).
+// another namespace (write, read and delete on the source, write on the
+// target).
 func (rt *ContentRoutes) notesMove(w http.ResponseWriter, r *http.Request) error {
 	f, ok := httpapi.BodyFields(r)
 	if !ok {
@@ -352,7 +353,9 @@ func (rt *ContentRoutes) notesMove(w http.ResponseWriter, r *http.Request) error
 	}
 	id, name := caller(r)
 	in.Writer = &permissions.Writer{ActorID: id, ActorName: name}
-	if err := rt.requireAccess(r, in.Namespace, permissions.Write); err != nil {
+	// Write, read and delete on the source (permissions.MoveSourceOps says
+	// why), write on the target.
+	if err := rt.Namespaces.RequireAll(r.Context(), id, name, in.Namespace, permissions.MoveSourceOps...); err != nil {
 		return err
 	}
 	if in.NewNamespace != "" && in.NewNamespace != in.Namespace {
