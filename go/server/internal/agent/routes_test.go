@@ -318,8 +318,35 @@ func TestLogoutWithoutAgent(t *testing.T) {
 	if rec.Body.String() != `{"message":"Logged out"}` {
 		t.Errorf("%s", rec.Body)
 	}
-	if c := rt.SessionAuth.(*fakeCache); len(c.tokens) == 0 || c.tokens[0] != token {
-		t.Errorf("token not forgotten: %v", c.tokens)
+	// Nothing was deleted, so the token cache is left alone (LLM-1284).
+	if c := rt.SessionAuth.(*fakeCache); len(c.tokens) != 0 {
+		t.Errorf("token forgotten with no session deleted: %v", c.tokens)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+// Logout of an API session deletes it and drops its cached token, once.
+func TestLogoutDeletesAndForgets(t *testing.T) {
+	rt, mock, _ := newRoutes(t, nil)
+	token, salt := "api-token", "00ff"
+	hash, err := auth.Hash(token, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock.ExpectQuery(regexp.QuoteMeta("token_lookup_hash = $3")).
+		WithArgs(11, "api", auth.TokenLookupHash(token)).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "token_hash", "token_salt"}).AddRow("7", hash, salt))
+	mock.ExpectExec(regexp.QuoteMeta("DELETE FROM sessions WHERE id = $1")).WithArgs("7").
+		WillReturnResult(pgxmock.NewResult("DELETE", 1))
+	r := request(`{}`, "agent-a", 11)
+	r.Header.Set("Authorization", "Bearer "+token)
+	if err := rt.logout(httptest.NewRecorder(), r); err != nil {
+		t.Fatal(err)
+	}
+	if c := rt.SessionAuth.(*fakeCache); len(c.tokens) != 1 || c.tokens[0] != token {
+		t.Errorf("forgotten: %v", c.tokens)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Error(err)

@@ -359,8 +359,9 @@ func (rt *Routes) move(w http.ResponseWriter, r *http.Request) error {
 		in.SourceActorID = sourceFence.NamespaceActorID
 	}
 	in.Writer = &permissions.Writer{ActorID: a.ID, ActorName: a.Name}
-	// Write on the source (to remove) and on the target (to create).
-	if err := rt.Namespaces.RequireAccess(r.Context(), a.ID, a.Name, in.Namespace, permissions.Write); err != nil {
+	// Write, read and delete on the source (permissions.MoveSourceOps says
+	// why), write on the target (to create).
+	if err := rt.Namespaces.RequireAll(r.Context(), a.ID, a.Name, in.Namespace, permissions.MoveSourceOps...); err != nil {
 		return err
 	}
 	if in.NewNamespace != "" && in.NewNamespace != in.Namespace {

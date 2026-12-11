@@ -282,40 +282,44 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 		opts = &providers.RawOpts{Messages: []any{providers.ImageUserMessage(userMessage, images)}}
 	}
 
-	limited, err := s.IsRateLimited(ctx, agent.Name, "")
-	if err != nil {
-		return err
-	}
-	if limited {
+	// admitWithCost checks and counts the call under one lock, takes an
+	// in-flight slot, then checks the cost limit (LLM-1286). Each mail runs
+	// in its own goroutine, so a burst of mail used to pass the check
+	// together before any call was counted.
+	adm, err := s.admitWithCost(ctx, agent, "")
+	var rateLimited *RateLimitedError
+	var overCost *OverCostLimitError
+	switch {
+	case errors.As(err, &rateLimited):
 		s.logVA("direct-mail-rate-limited", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "from", Value: fromAgent}, {Key: "mailId", Value: mailID}})
 		_, err := s.Mail.Send(ctx, fromAgent, agent.Name, subject,
 			"[Error] Rate limited — too many API calls. Please wait before trying again.", mailID)
 		return err
-	}
-
-	reason, err := s.isOverCostLimit(ctx, agent)
-	if err != nil {
-		return err
-	}
-	if reason != "" {
+	case errors.As(err, &overCost):
+		reason := overCost.Reason
 		s.logVA("direct-mail-over-cost-limit", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "from", Value: fromAgent}, {Key: "mailId", Value: mailID}, {Key: "reason", Value: reason}})
 		_, err := s.Mail.Send(ctx, fromAgent, agent.Name, subject, "[Error] "+reason, mailID)
 		return err
+	case err != nil:
+		return err
 	}
+	// Given back when the handler returns, if no attempt has done so.
+	defer adm.release()
 
 	call, err := s.Providers.CreateProvider(provider, model, apiKey, conf)
 	if err != nil {
-		return err
-	}
-	if err := s.RecordCall(agent.Name, ""); err != nil {
+		adm.refund()
 		return err
 	}
 	start := s.now()
-	result, err := retryWithBackoff(ctx, s, agent.Name, func(ctx context.Context) (*providers.Result, error) {
+	// Each retry passes the rate, in-flight and cost checks again. The
+	// successful attempt's slot is held until its usage is written.
+	attempts, held := gatedAttempts(s, agent.Name, adm, s.costGate(agent, ""), func(ctx context.Context) (*providers.Result, error) {
 		return WithActivity(ctx, s, agent.Name, func() (*providers.Result, error) {
 			return call(ctx, system, userMessage, opts)
 		})
-	}, func(err error, info RetryInfo) error {
+	})
+	result, err := retryWithBackoff(ctx, s, agent.Name, attempts, func(err error, info RetryInfo) error {
 		_, sendErr := s.Mail.Send(ctx, fromAgent, agent.Name, subject,
 			"[Retrying] Initial attempt failed: "+err.Error()+"\n\nRetrying "+strconv.Itoa(info.RetriesRemaining)+
 				" more time(s) over the next ~"+formatDuration(info.TotalSeconds)+". You'll receive the final response or a failure notice.",
@@ -327,6 +331,7 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 	}
 	duration := s.now().Sub(start)
 	usageID, err := s.recordUsage(ctx, agent.Name, provider, model, result.Usage, "mail", "", "")
+	held.release()
 	if err != nil {
 		return err
 	}

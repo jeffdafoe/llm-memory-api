@@ -164,10 +164,17 @@ func (rt *Routes) logout(w http.ResponseWriter, r *http.Request) {
 	token := strings.Replace(r.Header.Get("Authorization"), "Bearer ", "", 1)
 	if token != "" {
 		ctx := r.Context()
-		// The cached entry goes even when the delete fails, so a session the
-		// caller asked to end is looked up again on its next request.
-		defer rt.SessionAuth.Forget(token)
-		if _, err := rt.Sessions.DeleteByToken(ctx, token, auth.SessionKindWeb, user.ID); err != nil {
+		deleted, err := rt.Sessions.DeleteByToken(ctx, token, auth.SessionKindWeb, user.ID)
+		// The cached entry goes when the session was deleted, or may have
+		// been (the delete failed), so a session the caller asked to end is
+		// looked up again on its next request. A token that deleted nothing
+		// leaves the cache alone: every drop invalidates the token lookups in
+		// flight server-wide, so a logout loop could fail other clients'
+		// requests (LLM-1284; agent.Routes.logout has the same rule).
+		if err != nil || deleted {
+			rt.SessionAuth.Forget(token)
+		}
+		if err != nil {
 			rt.fail(w, "Admin logout error", "Logout failed", err)
 			return
 		}

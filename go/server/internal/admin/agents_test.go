@@ -15,6 +15,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/auth"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 )
 
 func TestAgentField(t *testing.T) {
@@ -226,7 +227,9 @@ func TestAgentsResetPassphrase(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT password_hash, password_salt")).WithArgs(2).
 		WillReturnRows(pgxmock.NewRows([]string{"password_hash", "password_salt", "oauth_salt"}).AddRow(&passwordHash, &passwordSalt, ""))
 	mock.ExpectBegin()
-	mock.ExpectQuery(regexp.QuoteMeta("UPDATE actors SET token_hash = $1, token_salt = $2, passphrase_rotated_at = NOW() WHERE id = $3 RETURNING id")).
+	// The reset also gives the account a new oauth_salt, which disconnects
+	// its OAuth apps (LLM-1289).
+	mock.ExpectQuery(`UPDATE actors SET token_hash = \$1, token_salt = \$2, passphrase_rotated_at = NOW\(\),\s+oauth_salt = replace\(gen_random_uuid\(\)::text, '-', ''\)\s+WHERE id = \$3 RETURNING id`).
 		WithArgs(currentHashForm{}, pgxmock.AnyArg(), 2).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(2))
 	mock.ExpectExec(regexp.QuoteMeta("DELETE FROM sessions WHERE actor_id = $1 AND kind = $2")).
 		WithArgs(2, auth.SessionKindAPI).WillReturnResult(pgxmock.NewResult("DELETE", 3))
@@ -376,15 +379,17 @@ func TestActorsCreateRefusesANamespaceTakenAfterTheCheck(t *testing.T) {
 	grants(mock, 2, "*", "*")
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name FROM actors WHERE name = $1")).WithArgs("newcomer").
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}))
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT 1 FROM documents WHERE namespace = $1")).WithArgs("newcomer").
-		WillReturnRows(pgxmock.NewRows([]string{"?column?"}))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT EXISTS (SELECT 1 FROM documents WHERE namespace = $1)")).WithArgs("newcomer").
+		WillReturnRows(pgxmock.NewRows([]string{"?column?"}).AddRow(false))
 	mock.ExpectBegin()
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT realms, email FROM actors WHERE id = $1")).WithArgs(2).
 		WillReturnRows(pgxmock.NewRows([]string{"realms", "email"}).AddRow([]string{"contract"}, (*string)(nil)))
 	mock.ExpectExec(regexp.QuoteMeta("SET LOCAL lock_timeout = '5s'")).WillReturnResult(pgxmock.NewResult("SET", 0))
+	mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock($1, hashtext($2))")).WithArgs(memory.MoveFolderLockClass, "newcomer").
+		WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mock.ExpectExec(regexp.QuoteMeta("LOCK TABLE documents IN SHARE MODE")).WillReturnResult(pgxmock.NewResult("LOCK TABLE", 0))
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT 1 FROM documents WHERE namespace = $1")).WithArgs("newcomer").
-		WillReturnRows(pgxmock.NewRows([]string{"?column?"}).AddRow(1))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT EXISTS (SELECT 1 FROM documents WHERE namespace = $1)")).WithArgs("newcomer").
+		WillReturnRows(pgxmock.NewRows([]string{"?column?"}).AddRow(true))
 	mock.ExpectRollback()
 	rec := httptest.NewRecorder()
 	if err := rt.actorsCreate(rec, request(`{"name":"newcomer"}`)); err != nil {

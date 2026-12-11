@@ -15,6 +15,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsonutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/mail"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/sanitize"
 )
 
@@ -82,7 +83,11 @@ func (s *Server) chatSend(ctx context.Context, args *jsutil.Object, c caller) (s
 	}
 	message, _ := str(args, "message")
 	message = sanitize.Content(message)
-	sent, _, err := s.Chat.Send(ctx, chat.SendInput{FromAgent: from, ToAgents: to, DiscussionID: discussionID, Message: &message})
+	in := chat.SendInput{FromAgent: from, ToAgents: to, DiscussionID: discussionID, Message: &message}
+	if err := chat.ValidateClientSend(in); err != nil {
+		return "", err
+	}
+	sent, _, err := s.Chat.Send(ctx, in)
 	if err != nil {
 		return "", err
 	}
@@ -115,7 +120,13 @@ func (s *Server) chatReceive(ctx context.Context, args *jsutil.Object, c caller)
 		ids[i] = strconv.Itoa(m.ID)
 		lines[i] = fmt.Sprintf("[%s] (id:%d, %s): %s", m.FromAgent, m.ID, s.dateText(m.SentAt), m.Message)
 	}
-	return strings.Join(lines, "\n") + "\n\n(ids: [" + strings.Join(ids, ", ") + "] — call chat_ack to mark as read)", nil
+	text := strings.Join(lines, "\n") + "\n\n(ids: [" + strings.Join(ids, ", ") + "] — call chat_ack to mark as read)"
+	if received.PendingCount > len(received.Messages) {
+		// Receive returns at most chat.ReceiveLimit messages, the oldest.
+		text += fmt.Sprintf("\n(showing the oldest %d of %d unread; ack these and call chat_receive again for the rest)",
+			len(received.Messages), received.PendingCount)
+	}
+	return text, nil
 }
 
 func (s *Server) chatAck(ctx context.Context, args *jsutil.Object, c caller) (string, error) {
@@ -491,7 +502,12 @@ func (s *Server) updateExpertise(ctx context.Context, args *jsutil.Object, c cal
 	if err != nil {
 		return "", err
 	}
-	if _, err := s.DB.Exec(ctx, "UPDATE actors SET expertise = $1 WHERE id = $2", string(stored), c.actorID); err != nil {
+	if permissions.HasReservedExpertise(cleaned) {
+		// A dream-* tag needs a superadmin (LLM-1286).
+		if _, err := permissions.SaveReservedExpertise(ctx, s.DB, s.Admin, c.actorID, c.actorID, cleaned, string(stored)); err != nil {
+			return "", err
+		}
+	} else if _, err := s.DB.Exec(ctx, "UPDATE actors SET expertise = $1 WHERE id = $2", string(stored), c.actorID); err != nil {
 		return "", err
 	}
 	list := strings.Join(cleaned, ", ")

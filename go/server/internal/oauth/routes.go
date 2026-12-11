@@ -13,9 +13,10 @@
 //     clients use loopback redirect URIs (loopback.go).
 //
 // The tokens are deterministic HMACs ("agent:hmac_hex", auth.HMACToken) that
-// never expire server-side. Each is computed with the account's own
-// oauth_salt (actors.OAuthHolder), so it is valid only while that account
-// holds the name.
+// never expire server-side, so the token response states no expires_in.
+// Each is computed with the account's own oauth_salt (actors.OAuthHolder),
+// so it is valid only while that account holds the name, and a new salt (a
+// password change, an admin passphrase reset) revokes it.
 package oauth
 
 import (
@@ -45,10 +46,6 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/sanitize"
 )
-
-// tokenTTLSeconds is the advertised lifetime; the token never expires
-// server-side.
-const tokenTTLSeconds = 86400
 
 // KeyFinder resolves an API key (auth.APIKeys).
 type KeyFinder interface {
@@ -553,11 +550,16 @@ func (rt *Routes) authorizePost(w http.ResponseWriter, r *http.Request) {
 	}, body["state"])
 }
 
-// tokenResponse omits expires_in only when it is 0, for a loopback client.
+// tokenResponse has no expires_in (LLM-1289): the token has no time-based
+// expiry and stays valid until it is revoked (a new oauth_salt, or a new
+// mcp_oauth_bearer_secret). RFC 6749 5.1 recommends the field but does not
+// require it. We issue no refresh token, and claude.ai connectors keep their
+// first token for months without calling /oauth/token again. Claude Code
+// drops a token past expires_in when it has no refresh token, which made its
+// users log in again every day.
 type tokenResponse struct {
 	AccessToken string `json:"access_token"`
 	TokenType   string `json:"token_type"`
-	ExpiresIn   int    `json:"expires_in,omitempty"`
 }
 
 // errAgentGone: the account the client proved it is was deleted before the
@@ -572,7 +574,9 @@ var errAgentGone = errors.New("the account was deleted or its password changed")
 // holds the name now if that is a different account. An account deleted
 // just after this read still gets its own token, computed with its own
 // salt; /mcp refuses that token for any later holder of the name. loginSalt
-// is the salt at the password login, nil for an API key.
+// is the salt the credential was checked against: at the password login, or
+// just before the API key check (validateClient). The token is refused if
+// the salt has changed since.
 func (rt *Routes) issueToken(ctx context.Context, actorID int, agent string, loginSalt *string) (tokenResponse, error) {
 	secret, err := rt.Config.Get("mcp_oauth_bearer_secret")
 	if err != nil {
@@ -589,30 +593,44 @@ func (rt *Routes) issueToken(ctx context.Context, actorID int, agent string, log
 	if !found || holder.Name != agent || loginSalt != nil && holder.Salt != *loginSalt {
 		return tokenResponse{}, errAgentGone
 	}
-	return tokenResponse{auth.HMACToken(secret, agent, holder.Salt), "Bearer", tokenTTLSeconds}, nil
+	return tokenResponse{auth.HMACToken(secret, agent, holder.Salt), "Bearer"}, nil
 }
 
 // validateClient checks a client_id + client_secret pair: the agent's
-// unrevoked API keys, by the indexed lookup. Returns the actor, or false on
-// a mismatch. A client_id that is not a string never names an actor here.
-func (rt *Routes) validateClient(ctx context.Context, clientID, secret any) (actors.Actor, bool, error) {
+// unrevoked API keys, by the indexed lookup. Returns the actor and its
+// oauth_salt, or false on a mismatch. A client_id that is not a string never
+// names an actor here.
+//
+// The salt is read BEFORE the key is checked, and the caller passes it to
+// issueToken, which refuses the token if the salt has changed since
+// (LLM-1289). The emergency revoke of a leaked key revokes it and gives the
+// account a new salt in one commit. Whenever that commit lands, this exchange
+// then either finds the key revoked, sees the salt change at issueToken, or
+// signs with the old salt, which the revoke has made worthless. Reading the
+// salt after the key check would let an exchange that passed the check just
+// before the revoke sign with the new salt and get a working token.
+func (rt *Routes) validateClient(ctx context.Context, clientID, secret any) (actors.Actor, string, bool, error) {
 	name, ok := clientID.(string)
 	if !ok {
-		return actors.Actor{}, false, nil
+		return actors.Actor{}, "", false, nil
 	}
 	actor, found, err := rt.Actors.ResolveByName(ctx, name)
 	if err != nil || !found {
-		return actors.Actor{}, false, err
+		return actors.Actor{}, "", false, err
 	}
 	token, ok := secret.(string)
 	if !ok {
-		return actors.Actor{}, false, nil
+		return actors.Actor{}, "", false, nil
+	}
+	holder, found, err := actors.OAuthHolderByID(ctx, rt.DB, actor.ID)
+	if err != nil || !found || holder.Name != actor.Name {
+		return actors.Actor{}, "", false, err
 	}
 	match, err := rt.APIKeys.Find(ctx, token, actor.ID)
 	if err != nil || match == nil {
-		return actors.Actor{}, false, err
+		return actors.Actor{}, "", false, err
 	}
-	return actor, true, nil
+	return actor, holder.Salt, true, nil
 }
 
 // token is the token endpoint for both grant types.
@@ -651,7 +669,7 @@ func (rt *Routes) clientCredentials(w http.ResponseWriter, r *http.Request, body
 		rt.Log.LogError("oauth", "client-credentials", logger.ErrorOpts{Agent: agentText(body["client_id"]), Message: err.Error(), Detail: fmt.Sprintf("%+v", err), StatusCode: 500})
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "Token generation failed")
 	}
-	actor, ok, err := rt.validateClient(r.Context(), body["client_id"], body["client_secret"])
+	actor, salt, ok, err := rt.validateClient(r.Context(), body["client_id"], body["client_secret"])
 	if err != nil {
 		fail(err)
 		return
@@ -660,7 +678,7 @@ func (rt *Routes) clientCredentials(w http.ResponseWriter, r *http.Request, body
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "Invalid client_id or client_secret")
 		return
 	}
-	tok, err := rt.issueToken(r.Context(), actor.ID, actor.Name, nil)
+	tok, err := rt.issueToken(r.Context(), actor.ID, actor.Name, &salt)
 	if errors.Is(err, errAgentGone) {
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "Invalid client_id or client_secret")
 		return
@@ -728,12 +746,6 @@ func (rt *Routes) authorizationCode(w http.ResponseWriter, r *http.Request, body
 			writeOAuthError(w, http.StatusInternalServerError, "server_error", "Token generation failed")
 			return
 		}
-		// Claude Code drops a token past expires_in when it has no refresh
-		// token and makes the user log in again. The token never expires,
-		// so a loopback client is told no lifetime at all.
-		if _, ok := parseLoopback(data.redirectURI); ok {
-			tok.ExpiresIn = 0
-		}
 		httpapi.WriteJSON(w, http.StatusOK, tok)
 		return
 	}
@@ -746,7 +758,7 @@ func (rt *Routes) authorizationCode(w http.ResponseWriter, r *http.Request, body
 		rt.Log.LogError("oauth", "authorization-code", logger.ErrorOpts{Agent: agentText(body["client_id"]), Message: err.Error(), Detail: fmt.Sprintf("%+v", err), StatusCode: 500})
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "Token generation failed")
 	}
-	actor, ok, err := rt.validateClient(r.Context(), data.clientID, body["client_secret"])
+	actor, salt, ok, err := rt.validateClient(r.Context(), data.clientID, body["client_secret"])
 	if err != nil {
 		fail(err)
 		return
@@ -755,7 +767,7 @@ func (rt *Routes) authorizationCode(w http.ResponseWriter, r *http.Request, body
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "Invalid client_secret")
 		return
 	}
-	tok, err := rt.issueToken(r.Context(), actor.ID, actor.Name, nil)
+	tok, err := rt.issueToken(r.Context(), actor.ID, actor.Name, &salt)
 	if errors.Is(err, errAgentGone) {
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "Invalid client_secret")
 		return

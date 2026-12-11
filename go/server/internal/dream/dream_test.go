@@ -295,7 +295,7 @@ func TestBuildPersonUserMessage(t *testing.T) {
 func TestRunPersonContextUpdateRefusesBadPrefix(t *testing.T) {
 	j := &Job{}
 	for _, prefix := range []string{"cons%tance/", "../secrets/"} {
-		_, err := j.RunPersonContextUpdate(context.Background(), "salem-vendor", "dream-sim-people", "josiah-thorne", "Josiah Thorne", "x", "2026-07-15", PersonOptions{SlugPrefix: prefix})
+		_, err := j.RunPersonContextUpdate(context.Background(), "salem-vendor", DreamAgent{ID: 1, Name: "dream-sim-people"}, "josiah-thorne", "Josiah Thorne", "x", "2026-07-15", PersonOptions{SlugPrefix: prefix})
 		if err == nil || !strings.Contains(err.Error(), "invalid slug prefix") {
 			t.Errorf("prefix %q: %v", prefix, err)
 		}
@@ -443,7 +443,7 @@ func TestPrefixedScopeWritesNoSoul(t *testing.T) {
 	agents := &fakeAgents{t: t, s: s, answers: []answer{{Text: json.RawMessage(`"# Day"`)}}}
 	j := &Job{DB: db, Config: storeOf(nil), Log: fakeLog{s}, Notes: &fakeNotes{s: s}, Agents: agents}
 	agent := &agentRow{name: "pool", actorID: 1, dreamMode: "sim-shared", dreamSource: "conversation"}
-	_, err := j.processChunk(context.Background(), agent, agentNames{dream: "d", soul: "soul-writer"},
+	_, err := j.processChunk(context.Background(), agent, agentNames{dream: DreamAgent{ID: 1, Name: "d"}, soul: DreamAgent{ID: 2, Name: "soul-writer"}},
 		chunk{from: testNow.Add(-time.Hour), to: testNow}, scope{prefix: scopePrefix{value: "a/"}, selfName: "A"})
 	if err != nil {
 		t.Fatal(err)

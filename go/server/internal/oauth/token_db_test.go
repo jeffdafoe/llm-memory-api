@@ -295,3 +295,90 @@ func TestAPIKeyGrantsRefusedWhenAccountReplacedBeforeIssue(t *testing.T) {
 		})
 	}
 }
+
+// revokeKeySQL is the emergency revoke for a leaked API key, as the auth
+// codebase note gives it: the key and the account's oauth_salt in one
+// statement. No route revokes a key.
+const revokeKeySQL = `WITH k AS (UPDATE agent_api_keys SET revoked_at = NOW() WHERE id = $1 RETURNING actor_id)
+UPDATE actors SET oauth_salt = replace(gen_random_uuid()::text, '-', '') WHERE id IN (SELECT actor_id FROM k)`
+
+// A token minted from an API key depends on the account's name and salt, not
+// on the key (LLM-1289). Revoking the key alone leaves the token working;
+// the runbook's statement, which also gives the account a new salt, refuses
+// both at once, and the revoked key mints no new token.
+func TestRevokedKeysTokenRefused(t *testing.T) {
+	d := newDBHarness(t)
+	a := d.insertActor("nora")
+	key := d.insertKey(a)
+	var keyID int
+	if err := d.pool.QueryRow(context.Background(), "SELECT id FROM agent_api_keys WHERE actor_id = $1", a).Scan(&keyID); err != nil {
+		t.Fatal(err)
+	}
+	rec := d.do(http.MethodPost, "/oauth/token", formHeader(""), "grant_type=client_credentials&client_id=nora&client_secret="+key)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("token: %d %s", rec.Code, rec.Body.String())
+	}
+	token := decode(t, rec)["access_token"].(string)
+	if got, rec := d.serveMCP(token); got != a {
+		t.Fatalf("token before: actor %d, %d %s", got, rec.Code, rec.Body.String())
+	}
+
+	if _, err := d.pool.Exec(context.Background(), "UPDATE agent_api_keys SET revoked_at = NOW() WHERE id = $1", keyID); err != nil {
+		t.Fatal(err)
+	}
+	if got, rec := d.serveMCP(key); got != 0 || rec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked key: actor %d, %d %s", got, rec.Code, rec.Body.String())
+	}
+	if got, _ := d.serveMCP(token); got != a {
+		t.Fatalf("the key alone should not revoke the token: actor %d", got)
+	}
+
+	if _, err := d.pool.Exec(context.Background(), revokeKeySQL, keyID); err != nil {
+		t.Fatal(err)
+	}
+	if got, rec := d.serveMCP(token); got != 0 || rec.Code != http.StatusUnauthorized {
+		t.Fatalf("token after the runbook: actor %d, %d %s", got, rec.Code, rec.Body.String())
+	}
+	rec = d.do(http.MethodPost, "/oauth/token", formHeader(""), "grant_type=client_credentials&client_id=nora&client_secret="+key)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("new token from the revoked key: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// revokeAfterFind is the API key check with the emergency revoke landing
+// right after it passes: the exchange has checked the key, and the revoke
+// commits before the token is issued.
+type revokeAfterFind struct {
+	inner  KeyFinder
+	revoke func()
+}
+
+func (k revokeAfterFind) Find(ctx context.Context, token string, actorID int) (*auth.APIKeyMatch, error) {
+	match, err := k.inner.Find(ctx, token, actorID)
+	if match != nil {
+		k.revoke()
+	}
+	return match, err
+}
+
+// An exchange that passed the key check just before the emergency revoke
+// committed gets no token (LLM-1289). If it read the salt only after the
+// check, it would sign with the new salt and get a token that works.
+func TestRevokeDuringExchangeGivesNoToken(t *testing.T) {
+	d := newDBHarness(t)
+	a := d.insertActor("nora")
+	key := d.insertKey(a)
+	var keyID int
+	if err := d.pool.QueryRow(context.Background(), "SELECT id FROM agent_api_keys WHERE actor_id = $1", a).Scan(&keyID); err != nil {
+		t.Fatal(err)
+	}
+	d.rt.APIKeys = revokeAfterFind{inner: d.rt.APIKeys, revoke: func() {
+		if _, err := d.pool.Exec(context.Background(), revokeKeySQL, keyID); err != nil {
+			t.Error(err)
+		}
+	}}
+	rec := d.do(http.MethodPost, "/oauth/token", formHeader(""), "grant_type=client_credentials&client_id=nora&client_secret="+key)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("token after a revoke mid-exchange: %d %s", rec.Code, rec.Body.String())
+	}
+}

@@ -233,12 +233,14 @@ func TestClaudeCodeCIMDLoopback(t *testing.T) {
 		t.Fatalf("%d %s", tok.Code, tok.Body.String())
 	}
 
-	// The same client_id on the claude.ai callback still gets the lifetime.
+	// The same client_id on the claude.ai callback gets no lifetime either
+	// (LLM-1289): the token never expires.
 	verifier, challenge = pkce()
 	code, _ = codeFrom(t, hs.login(authorizeParams(claudeCodeCIMDClientID, challenge, nil), "bob", password, ""))
 	hs.expectHolder(8, "bob", "")
 	tok = hs.exchange(url.Values{"code": {code}, "code_verifier": {verifier}, "client_id": {claudeCodeCIMDClientID}, "redirect_uri": {claudeCallback}})
-	if tok.Code != 200 || decode(t, tok)["expires_in"] != float64(tokenTTLSeconds) {
+	body = decode(t, tok)
+	if _, has := body["expires_in"]; tok.Code != 200 || body["access_token"] != expectedToken("bob", "") || has {
 		t.Fatalf("%d %s", tok.Code, tok.Body.String())
 	}
 }

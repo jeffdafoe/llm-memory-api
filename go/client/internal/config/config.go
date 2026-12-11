@@ -5,7 +5,10 @@ package config
 
 import (
     "encoding/json"
+    "errors"
     "fmt"
+    "net"
+    "net/url"
     "os"
 )
 
@@ -38,4 +41,35 @@ func Load(path string) (*AgentConfig, error) {
     }
 
     return &cfg, nil
+}
+
+// CheckAPIURL refuses an api_url that would send the passphrase and the
+// session token in clear text. It must be https, except to a loopback host
+// (localhost, 127.0.0.0/8, ::1), where plain http never leaves the machine:
+// a local dev server or a test server.
+//
+// The errors never quote the value: a URL can carry credentials or a token.
+func CheckAPIURL(apiURL string) error {
+    u, err := url.Parse(apiURL)
+    if err != nil || u.Hostname() == "" {
+        return errors.New("api_url in .agent.json is not a valid URL with a host name")
+    }
+    switch u.Scheme {
+    case "https":
+        return nil
+    case "http":
+        host := u.Hostname()
+        if host == "localhost" {
+            return nil
+        }
+        // ParseIP returns nil for a name, so only a literal loopback
+        // address passes. A name other than localhost could resolve to
+        // anything.
+        if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+            return nil
+        }
+        return errors.New("api_url in .agent.json must use https (plain http is allowed only to localhost)")
+    default:
+        return errors.New("api_url in .agent.json must be an https URL")
+    }
 }
