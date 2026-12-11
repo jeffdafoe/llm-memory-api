@@ -27,8 +27,8 @@ import (
 // it), so the charge is the most the request can bring in. A request the
 // budget cannot take is answered 503 at once and no handler reads its body:
 // it never waits, so it holds nothing while the server is short of memory.
-// (net/http itself may then read and throw away up to 256 KiB of the unread
-// body as it closes the connection; it keeps none of it.)
+// (net/http itself may read and throw away some of the unread body as it
+// closes the connection; it keeps none of it.)
 //
 // At least AdmissionBudget - AdmissionLargeCeiling (16 MiB) is kept for
 // small bodies: a body over AdmissionSmallBody is admitted only while the
@@ -38,11 +38,10 @@ import (
 // only once they hold the rest themselves. A request with no body is charged
 // nothing and never refused.
 //
-// With the budget full (eight 3 MB image mails and sixty-four 256 KiB
-// bodies), the parsed requests held 92 MiB of heap in a measurement, 2.4
-// times their body bytes; image pixel decodes add at most two of about 48 MB
-// each (decodeSlots in internal/mail/attachments.go, which also bound how
-// many sends wait to decode). That is well inside the VPS's free memory.
+// As a workload sample, not a bound: with the budget full (eight 3 MB image
+// mails and sixty-four 256 KiB bodies, all parsed and kept), the requests
+// held 92 MiB of heap, 2.4 times their body bytes. Image pixel decodes come
+// on top; decodeSlots in internal/mail/attachments.go lets two run at once.
 //
 // The limits are far above real traffic. In the week to 2026-12-11 the
 // largest body was a 2.97 MB mail with image attachments, and no two bodies
@@ -146,32 +145,40 @@ func bodyCharge(r *http.Request) int64 {
 	return r.ContentLength
 }
 
-// admissionTicket is one admitted request's charge. It goes back once: when
-// the handler returns, or, if the handler called HoldAdmission, when the
-// work it left running calls the function HoldAdmission gave it.
+// admissionTicket is one admitted request's charge. It goes back once, when
+// the handler has returned and every hold HoldAdmission gave out has been
+// let go, whichever of those comes last.
 type admissionTicket struct {
 	admission *Admission
 	charge    int64
 
-	mu       sync.Mutex
-	held     bool
-	released bool
+	mu              sync.Mutex
+	handlerReturned bool
+	holds           int
+	released        bool
 }
 
 type admissionTicketKey struct{}
 
 func (t *admissionTicket) handlerDone() {
 	t.mu.Lock()
-	held := t.held
+	t.handlerReturned = true
 	t.mu.Unlock()
-	if !held {
-		t.release()
-	}
+	t.releaseIfDone()
 }
 
-func (t *admissionTicket) release() {
+func (t *admissionTicket) letGo() {
 	t.mu.Lock()
-	if t.released {
+	t.holds--
+	t.mu.Unlock()
+	t.releaseIfDone()
+}
+
+// releaseIfDone gives the charge back if nothing needs the input any more,
+// and only the first time that is so.
+func (t *admissionTicket) releaseIfDone() {
+	t.mu.Lock()
+	if t.released || !t.handlerReturned || t.holds > 0 {
 		t.mu.Unlock()
 		return
 	}
@@ -180,22 +187,24 @@ func (t *admissionTicket) release() {
 	t.admission.release(t.charge)
 }
 
-// HoldAdmission keeps the request's charge past the handler's return, for
+// HoldAdmission extends the request's charge past the handler's return, for
 // work that keeps the request's input after the handler returns (a 2025-era
 // MCP batch whose client hung up runs its calls to the end). The handler
 // calls it before it returns; the work calls the returned function when it
-// no longer needs the input. Calling that function more than once is safe.
-// A request with no charge (no body, or no Admission in the chain) gets a
-// function that does nothing.
+// no longer needs the input. The charge goes back when both the handler has
+// returned and every hold is let go, in either order. Calling the returned
+// function more than once lets go once. A request with no charge (no body,
+// or no Admission in the chain) gets a function that does nothing.
 func HoldAdmission(r *http.Request) func() {
 	ticket, _ := r.Context().Value(admissionTicketKey{}).(*admissionTicket)
 	if ticket == nil {
 		return func() {}
 	}
 	ticket.mu.Lock()
-	ticket.held = true
+	ticket.holds++
 	ticket.mu.Unlock()
-	return ticket.release
+	var once sync.Once
+	return func() { once.Do(ticket.letGo) }
 }
 
 // acquire takes charge from the budget if there is room for it. It returns
@@ -229,10 +238,9 @@ func (a *Admission) InFlight() int64 {
 
 func (a *Admission) refuse(w http.ResponseWriter, r *http.Request, charge, inFlight int64) {
 	// Connection: close tells net/http not to drain the unread body to reuse
-	// the connection. It sends the answer first; then, when it closes the
-	// body, it reads and discards what is left only if that is 256 KiB or
-	// less, else it closes the connection at once. Either way nothing of the
-	// body is kept.
+	// the connection. It sends the answer first and closes the connection
+	// after; it may read and discard some of the body on the way, keeping
+	// none of it.
 	w.Header().Set("Connection", "close")
 	w.Header().Set("Retry-After", strconv.Itoa(admissionRetryAfter))
 	if a.Refuse != nil {

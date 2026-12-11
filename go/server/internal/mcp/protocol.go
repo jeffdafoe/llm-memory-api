@@ -1106,7 +1106,8 @@ func (s *Server) serveLegacy(w http.ResponseWriter, r *http.Request, c caller, b
 	ctx, cancel := detached(r)
 	// The workers keep the batch's parsed requests after this handler
 	// returns to a client that went away, so the request's body charge
-	// (httpapi.Admission, LLM-1296) stays taken until they finish.
+	// (httpapi.Admission, LLM-1296) stays taken until both they and this
+	// handler are done.
 	releaseInput := httpapi.HoldAdmission(r)
 	type answer struct {
 		key  string
