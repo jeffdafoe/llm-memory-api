@@ -166,8 +166,8 @@ func (s *Service) loadMailImages(ctx context.Context, mailID string, actorID int
 }
 
 // imageLines names the images in the text of the user message, so the model
-// can refer to each one by name, and so the logged prompt, the transcript and
-// learning extraction (which keep only the text) record that they were there.
+// can refer to each one by name, and so the logged prompt and learning
+// extraction (which keep only the text) record that they were there.
 func imageLines(images []mailImage) string {
 	if len(images) == 0 {
 		return ""
@@ -211,8 +211,10 @@ func (s *Service) mailLive(ctx context.Context, mailID string, actorID int) (boo
 // agent short of settings, rate-limited or over its cost limit sends an
 // [Error] notice instead. A failed call is retried on the backoff, with a
 // [Retrying] notice after the first failure; when it fails for good the
-// mail is acked and a "Delivery failed" notice sent. Learning extraction and
-// the transcript run in the background after the reply.
+// mail is acked and a "Delivery failed" notice sent. Learning extraction
+// runs in the background after the reply. No transcript is saved: a virtual
+// agent's transcripts fed only its dream, which LLM-1298 turned off outside
+// the village, and they held every correspondent's mail.
 //
 // An error is returned only when the agent or the mail cannot be read; the
 // rest is answered in mail. ctx must outlive a slow provider and the retry
@@ -408,7 +410,7 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 		return err
 	}
 	// No row acked: the mail was acked already, or unsent during the call.
-	// An unsent mail gets no reply, and no transcript or learnings keep it.
+	// An unsent mail gets no reply, and no learning keeps it.
 	if ackTag.RowsAffected() == 0 {
 		live, err := s.mailLive(ctx, mailID, agent.ActorID)
 		if err != nil {
@@ -435,16 +437,9 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 	}
 	s.logVA("direct-mail-responded", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "to", Value: fromAgent}, {Key: "mailId", Value: mailID}, {Key: "responseLength", Value: jsutil.UTF16Len(response)}})
 
-	usage := result.Usage
 	db.BackgroundUnbounded(func(ctx context.Context) {
 		if err := s.ExtractLearnings(ctx, agent, system, userMessage, response, "mail", "", actorCounterpart(m.FromActorID)); err != nil {
 			s.logVA("learning-extraction-failed", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "error", Value: err.Error()}})
-		}
-	})
-	db.BackgroundUnbounded(func(ctx context.Context) {
-		if err := s.LogTranscript(ctx, agent, system, userMessage, response, &usage, "mail",
-			TranscriptMeta{RequestingAgent: fromAgent, Model: model}); err != nil {
-			s.logVA("transcript-log-failed", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "error", Value: err.Error()}})
 		}
 	})
 	return nil

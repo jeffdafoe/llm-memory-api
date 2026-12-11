@@ -349,9 +349,6 @@ func runDiscussion(t *testing.T, s *Service, r *recorder, sc *discussionScenario
 }
 
 func TestDiscussionTriggerMatchesNode(t *testing.T) {
-	old := localZone
-	localZone = time.FixedZone("IST", 5*3600+1800)
-	defer func() { localZone = old }()
 	for _, c := range loadDiscussionGoldens(t).Scenarios {
 		t.Run(c.Name, func(t *testing.T) {
 			s, r := newDiscussionService(t, &c)

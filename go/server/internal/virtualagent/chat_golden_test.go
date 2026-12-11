@@ -39,7 +39,7 @@ type chatInput struct {
 type chatScenario struct {
 	scenario
 	// Unordered compares every recording as a multiset: the learning
-	// extraction runs in parallel with the transcript.
+	// extraction runs in parallel with the call log.
 	Unordered bool              `json:"unordered"`
 	Outcomes  []json.RawMessage `json:"outcomes"`
 	Inputs    []chatInput       `json:"inputs"`
@@ -534,9 +534,9 @@ func chatOutcome(reply json.RawMessage, err error) string {
 }
 
 // Work Go does in the background: the call log, the activity spinner's
-// off-switch, the transcript and the learning extraction.
-var backgroundQueries = map[string]bool{"call-insert": true, "active-off": true, "dream-mode": true}
-var backgroundLogs = map[string]bool{"call-log-error": true, "transcript-log-failed": true, "learning-extraction-failed": true}
+// off-switch and the learning extraction.
+var backgroundQueries = map[string]bool{"call-insert": true, "active-off": true}
+var backgroundLogs = map[string]bool{"call-log-error": true, "learning-extraction-failed": true}
 
 func compareChat(t *testing.T, want *chatScenario, r *recorder, got []string) {
 	t.Helper()
@@ -569,7 +569,7 @@ func compareChat(t *testing.T, want *chatScenario, r *recorder, got []string) {
 	}
 
 	// Rows Go writes in the background float: the call log, the spinner's
-	// off-switch (timer-marked) and the transcript; in an unordered
+	// off-switch (timer-marked); in an unordered
 	// scenario, everything.
 	queryLane := func(i, cut int, q queryRec) string {
 		if want.Unordered || q.Timer || backgroundQueries[q.Kind] {
@@ -669,9 +669,6 @@ func TestDirectChatSQLMatchesNode(t *testing.T) {
 }
 
 func TestDirectChatMatchesNode(t *testing.T) {
-	old := localZone
-	localZone = time.FixedZone("IST", 5*3600+1800)
-	defer func() { localZone = old }()
 	for _, c := range loadChatGoldens(t).Chat {
 		t.Run(c.Name, func(t *testing.T) {
 			s, r := newChatService(t, &c)

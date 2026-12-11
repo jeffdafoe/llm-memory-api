@@ -90,9 +90,6 @@ func soulSeen(r *recorder) (inPrompt, read bool) {
 // from every correspondent's transcripts (LLM-1298). Mail and direct chat
 // and discussion all go through loadSoul.
 func TestOldSoulStaysOutOfRepliesOutsideTheVillage(t *testing.T) {
-	old := localZone
-	localZone = time.UTC
-	defer func() { localZone = old }()
 
 	modes := []struct {
 		mode     any

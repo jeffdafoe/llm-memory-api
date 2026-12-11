@@ -47,9 +47,6 @@ func runUnsent(t *testing.T, c scenarioCase) (kinds []string, sent []string, cal
 // runUnsentLogged is runUnsent plus the call-log rows' parameters.
 func runUnsentLogged(t *testing.T, c scenarioCase) (kinds []string, sent []string, calls int, notes int, callLogs [][]string) {
 	t.Helper()
-	old := localZone
-	localZone = time.FixedZone("IST", 5*3600+1800)
-	defer func() { localZone = old }()
 	s, r := newService(t, &c.scenario)
 	if err := s.HandleDirectMail(context.Background(), c.Agent, c.From, c.MailID); err != nil {
 		t.Fatal(err)
@@ -85,11 +82,11 @@ func has(list []string, s string) bool {
 }
 
 // The happy path, as a control: the mail is live, so it is answered and
-// acked, and learning extraction (a second call) and the transcript keep it.
+// acked, and learning extraction (a second call) keeps it.
 func TestLiveMailIsAnswered(t *testing.T) {
 	kinds, sent, calls, notes := runUnsent(t, unsentScenario(t, "happy path", `[{"live": true}]`))
-	if calls != 2 || len(sent) != 1 || !has(kinds, "mail-ack") || notes != 2 {
-		t.Errorf("calls %d, sent %q, kinds %v, notes %d: want the reply and learning calls, one reply, an ack, a learning and a transcript", calls, sent, kinds, notes)
+	if calls != 2 || len(sent) != 1 || !has(kinds, "mail-ack") || notes != 1 {
+		t.Errorf("calls %d, sent %q, kinds %v, notes %d: want the reply and learning calls, one reply, an ack and a learning", calls, sent, kinds, notes)
 	}
 }
 
@@ -216,12 +213,8 @@ func TestRecallIsScopedToTheCounterpart(t *testing.T) {
 }
 
 // A mail's learning names the sender's actor id as its counterpart, so
-// recall offers it only in replies to that actor; the transcript, never
-// recalled, names none.
+// recall offers it only in replies to that actor.
 func TestMailNotesNameTheSender(t *testing.T) {
-	old := localZone
-	localZone = time.FixedZone("IST", 5*3600+1800)
-	defer func() { localZone = old }()
 	c := unsentScenario(t, "happy path", `[{"live": true}]`)
 	s, r := newService(t, &c.scenario)
 	if err := s.HandleDirectMail(context.Background(), c.Agent, c.From, c.MailID); err != nil {
@@ -230,17 +223,11 @@ func TestMailNotesNameTheSender(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.notes) != 2 {
-		t.Fatalf("%d notes, want a learning and a transcript", len(r.notes))
+	if len(r.notes) != 1 || !strings.HasPrefix(r.notes[0].Slug, "learnings/") {
+		t.Fatalf("notes %v, want one learning", r.notes)
 	}
-	for i, n := range r.notes {
-		want := ""
-		if strings.HasPrefix(n.Slug, "learnings/") {
-			want = `{"counterpart":"actor:8"}`
-		}
-		if r.noteMeta[i] != want {
-			t.Errorf("%s metadata %q, want %q", n.Slug, r.noteMeta[i], want)
-		}
+	if want := `{"counterpart":"actor:8"}`; r.noteMeta[0] != want {
+		t.Errorf("%s metadata %q, want %q", r.notes[0].Slug, r.noteMeta[0], want)
 	}
 }
 

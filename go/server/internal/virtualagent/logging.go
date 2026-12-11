@@ -4,11 +4,8 @@ import (
 	"context"
 	"errors"
 	"math"
-	"math/rand/v2"
 	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
@@ -128,115 +125,6 @@ func (s *Service) LogCall(ctx context.Context, c CallLog) {
 	}
 }
 
-// localZone is the server's time zone, which the transcript slug uses (as
-// Node's Date getters did); tests replace it.
-var localZone = time.Local
-
-// TranscriptMeta is the header of a logged transcript.
-type TranscriptMeta struct {
-	RequestingAgent string
-	// DiscussionID is the id as the trigger sent it; "" for none.
-	DiscussionID string
-	Model        string
-}
-
-// maxTranscriptContext bounds the system prompt plus the user message, in
-// UTF-16 units, well under the note size cap.
-const maxTranscriptContext = 100000
-
-// LogTranscript is logTranscript: the interaction saved as a note in the
-// agent's namespace (conversations/<local date>-<time>-<random>). Agents
-// with dream_mode none, sim or sim-shared are skipped: nothing reads their
-// transcripts, and sim payloads are tool-use JSON a dream cannot use (the
-// sim distiller writes their daily note instead). The save checks the
-// agent's id as the caller loaded it before the model call, so an actor
-// delete that commits meanwhile refuses it (notes.SaveInput.NamespaceActorID).
-func (s *Service) LogTranscript(ctx context.Context, agent *Agent, system providers.SystemPrompt, userMessage string, response any, usage *providers.Usage, triggerType string, meta TranscriptMeta) error {
-	agentName := agent.Name
-	var mode string
-	err := s.DB.QueryRow(ctx,
-		`SELECT agc.dream_mode FROM agent_configuration agc
-         JOIN actors ac ON ac.id = agc.actor_id
-         WHERE ac.name = $1`, agentName).Scan(&mode)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return err
-	}
-	if err == nil && (mode == "none" || mode == "sim" || mode == "sim-shared") {
-		return nil
-	}
-
-	now := s.now().In(localZone)
-	datePart := now.Format("20060102")
-	timePart := now.Format("150405")
-	slug := "conversations/" + datePart + "-" + timePart + "-" + randomSuffix()
-
-	systemText := staticText(system)
-	userText := userMessage
-	if jsutil.UTF16Len(systemText)+jsutil.UTF16Len(userText) > maxTranscriptContext {
-		available := maxTranscriptContext - jsutil.UTF16Len(userText)
-		if available > 1000 {
-			systemText = jsutil.TruncateUTF16(systemText, available) + "\n\n[... truncated ...]"
-		} else {
-			systemText = "[truncated — too large]"
-			userText = jsutil.TruncateUTF16(userText, maxTranscriptContext) + "\n\n[... truncated ...]"
-		}
-	}
-
-	var lines []string
-	lines = append(lines, "- **Trigger:** "+triggerType)
-	if meta.RequestingAgent != "" {
-		lines = append(lines, "- **From:** "+meta.RequestingAgent)
-	}
-	if meta.DiscussionID != "" {
-		lines = append(lines, "- **Discussion:** #"+meta.DiscussionID)
-	}
-	if meta.Model != "" {
-		lines = append(lines, "- **Model:** "+meta.Model)
-	}
-	if usage != nil {
-		in, err := orUnknown(usage.InputTokens)
-		if err != nil {
-			return err
-		}
-		out, err := orUnknown(usage.OutputTokens)
-		if err != nil {
-			return err
-		}
-		lines = append(lines, "- **Tokens:** "+in+" in / "+out+" out")
-	}
-	responseText, err := jsutil.ValueString(response)
-	if err != nil {
-		return err
-	}
-	content := "## Metadata\n" + strings.Join(lines, "\n") + "\n\n## System Prompt\n\n" + systemText +
-		"\n\n## User Message\n\n" + userText + "\n\n## Response\n\n" + responseText
-	title := triggerType + " — " + datePart + " " + timePart
-	_, err = s.Notes.Save(ctx, notes.SaveInput{
-		Namespace: agentName, Title: title, Content: content, Slug: slug, CreatedBy: agentName,
-		NamespaceActorID: agent.ActorID,
-	})
-	return err
-}
-
-// orUnknown is `${v || '?'}`.
-func orUnknown(v any) (string, error) {
-	if !jsutil.Truthy(v) {
-		return "?", nil
-	}
-	return jsutil.ValueString(v)
-}
-
-// randomSuffix is Math.random().toString(36).substring(2, 6): four base-36
-// characters.
-func randomSuffix() string {
-	const digits = "0123456789abcdefghijklmnopqrstuvwxyz"
-	b := make([]byte, 4)
-	for i := range b {
-		b[i] = digits[rand.IntN(len(digits))]
-	}
-	return string(b)
-}
-
 // isLearningEnabled: the global toggle is "true" and the agent has not
 // turned learning off.
 func (s *Service) isLearningEnabled(a *Agent) (bool, error) {
@@ -269,7 +157,8 @@ func buildExtractionPrompt(interactionType, contextHint string) string {
 // characters a token), the agent is asked for the facts it learned, and
 // its answer is saved as learnings/<UTC date>-<time> in its namespace. NONE,
 // an empty answer and a truncated answer save nothing. The save checks a's
-// id, as LogTranscript's does.
+// id as the caller loaded it before the model call, so an actor delete
+// that commits meanwhile refuses it (notes.SaveInput.NamespaceActorID).
 //
 // counterpart is who the learning came from (the sender, or the discussion),
 // kept in the note's metadata so recall offers it only to them (LLM-1285).

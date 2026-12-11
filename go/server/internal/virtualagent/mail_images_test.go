@@ -16,7 +16,7 @@ import (
 // golden harness's recorder, which captures the provider call.
 
 // The lines a mail's images add to the text of the user message: what the
-// logged prompt, the transcript and learning extraction keep of them.
+// logged prompt and learning extraction keep of them.
 func TestImageLines(t *testing.T) {
 	if got := imageLines(nil); got != "" {
 		t.Errorf("no images: got %q", got)
@@ -101,9 +101,6 @@ func settle(r *recorder, want *scenario) {
 }
 
 func TestDirectMailWithImagesSendsThemToTheModel(t *testing.T) {
-	old := localZone
-	localZone = time.FixedZone("IST", 5*3600+1800)
-	defer func() { localZone = old }()
 	c, wantSystem := imageScenario(t, "", "")
 	s, r := newService(t, &c.scenario)
 	if err := s.HandleDirectMail(context.Background(), c.Agent, c.From, c.MailID); err != nil {

@@ -25,11 +25,11 @@ const ragMinSimilarity = 0.3
 // (memory.CounterpartKey). Recall keeps a learning only for the counterpart
 // it names, so the agent still remembers each sender's own history.
 //
-// recallExcludedPrefixes are never searched: conversations/ (each
-// transcript saves the whole system prompt, so it holds the soul and
-// whatever was recalled for that reply, from anyone), dreams/ (the dream's
-// summaries across transcripts) and context/ (the soul and the impressions
-// of every person). The soul and the impressions of the current counterpart
+// recallExcludedPrefixes are never searched: conversations/ (a sim NPC's
+// day logs, and a transcript a virtual agent saved before LLM-1298, which
+// holds the whole system prompt and whatever was recalled for that reply,
+// from anyone), dreams/ (the dream's summaries across those logs) and
+// context/ (the soul and the impressions of every person). The soul and the impressions of the current counterpart
 // still reach the prompt, read by name (loadSoul, loadPeopleContext). Sim
 // NPCs skip recall and replay their history instead.
 var (
