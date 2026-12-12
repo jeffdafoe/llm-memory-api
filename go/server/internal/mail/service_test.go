@@ -317,7 +317,7 @@ func TestEditBuildsTheSetClause(t *testing.T) {
 	}
 
 	expectActor(mock, "agent-a", 11)
-	mock.ExpectQuery(`UPDATE mail SET body = \$1\s+WHERE id = \$2 AND from_actor_id = \$3`).WithArgs("new body", mailID, 11).
+	mock.ExpectQuery(`UPDATE mail SET body = \$1, edit_count = edit_count \+ 1\s+WHERE id = \$2 AND from_actor_id = \$3 .*AND edit_count < \$4`).WithArgs("new body", mailID, 11, MaxEditsPerMail).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "subject", "sent_at"}).AddRow(mailID, "S", sentAt))
 	mock.ExpectQuery("SELECT ta.name AS to_agent").WithArgs(mailID).
 		WillReturnRows(pgxmock.NewRows([]string{"to_agent"}).AddRow("agent-b"))
@@ -330,8 +330,11 @@ func TestEditBuildsTheSetClause(t *testing.T) {
 		t.Errorf("got %s", out)
 	}
 
-	mock.ExpectQuery(`UPDATE mail SET subject = \$1, body = \$2\s+WHERE id = \$3 AND from_actor_id = \$4`).WithArgs("S2", "B2", mailID, 11).
+	mock.ExpectQuery(`UPDATE mail SET subject = \$1, body = \$2, edit_count = edit_count \+ 1\s+WHERE id = \$3 AND from_actor_id = \$4 .*AND edit_count < \$5`).WithArgs("S2", "B2", mailID, 11, MaxEditsPerMail).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "subject", "sent_at"}))
+	// No row: the edit asks why. No row again is the 404.
+	mock.ExpectQuery("SELECT edit_count FROM mail").WithArgs(mailID, 11).
+		WillReturnRows(pgxmock.NewRows([]string{"edit_count"}))
 	if _, err := s.Edit(context.Background(), mailID, "agent-a", "S2", "B2"); status(err) != 404 || err.Error() != "Mail not found, not owned by you, or already acked" {
 		t.Errorf("acked: %v", err)
 	}

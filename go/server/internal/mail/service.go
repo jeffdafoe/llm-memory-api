@@ -442,10 +442,24 @@ type Edited struct {
 	SentAt  Time   `json:"sent_at"`
 }
 
+// MaxEditsPerMail is how many times one mail may be edited (LLM-1306
+// follow-up). The daily byte limit keeps an edit from growing a mail, but
+// a same-size edit could be repeated without end, each one rewriting the
+// row (a dead row and WAL until vacuum). Five is room for fixing mistakes;
+// no agent edited mail at all in the request log's 7 days to 2026-12-12.
+// So each mail is rewritten by at most five edits; a replacement (unsend
+// and send again) is charged to the daily send quota like any send.
+const MaxEditsPerMail = 5
+
+// errEditLimit refuses an edit past MaxEditsPerMail. It is 400, not 429:
+// waiting does not help.
+var errEditLimit = badRequest(fmt.Sprintf("Edit limit reached: a mail can be edited at most %d times. Unsend it and send a new one.", MaxEditsPerMail))
+
 // Edit changes the subject and/or body of a message the sender sent and the
 // recipient has not acked. "" leaves a field as it is. Only agents edit
 // (REST and MCP), so the daily byte limit applies: an edit may not grow the
-// mail past it (checkEdit).
+// mail past it (checkEdit). Each edit counts in edit_count, and one past
+// MaxEditsPerMail is refused.
 func (s *Service) Edit(ctx context.Context, id, fromAgent, subject, body string) (*Edited, error) {
 	if id == "" || fromAgent == "" {
 		return nil, badRequest("Required fields: id, from_agent. Optional: subject, body")
@@ -474,15 +488,21 @@ func (s *Service) Edit(ctx context.Context, id, fromAgent, subject, body string)
 		set = append(set, fmt.Sprintf("body = $%d", len(values)))
 		fields = append(fields, "body")
 	}
-	values = append(values, id, fromActor.ID)
+	set = append(set, "edit_count = edit_count + 1")
+	values = append(values, id, fromActor.ID, MaxEditsPerMail)
 	sql := fmt.Sprintf(`UPDATE mail SET %s
          WHERE id = $%d AND from_actor_id = $%d AND acked_at IS NULL AND deleted_at IS NULL
-         RETURNING id, subject, sent_at`, strings.Join(set, ", "), len(values)-1, len(values))
+           AND edit_count < $%d
+         RETURNING id, subject, sent_at`, strings.Join(set, ", "), len(values)-2, len(values)-1, len(values))
 
 	var out Edited
 	var sentAt time.Time
 	update := func(q rowQuerier) error {
-		return q.QueryRow(ctx, sql, values...).Scan(&out.ID, &out.Subject, &sentAt)
+		err := q.QueryRow(ctx, sql, values...).Scan(&out.ID, &out.Subject, &sentAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return noEditReason(ctx, q, id, fromActor.ID)
+		}
+		return err
 	}
 	if err := s.editWithQuota(ctx, fromActor.ID, id, subject, body, update); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -498,6 +518,22 @@ func (s *Service) Edit(ctx context.Context, id, fromAgent, subject, body string)
 		return nil, err
 	}
 	return &out, nil
+}
+
+// noEditReason says why an edit's UPDATE matched no row: the mail is at
+// MaxEditsPerMail edits (errEditLimit), or it is not there, not the
+// sender's, read or unsent (pgx.ErrNoRows, which Edit turns into its 404).
+func noEditReason(ctx context.Context, q rowQuerier, id string, fromID int) error {
+	var edits int
+	err := q.QueryRow(ctx, `SELECT edit_count FROM mail
+         WHERE id = $1 AND from_actor_id = $2 AND acked_at IS NULL AND deleted_at IS NULL`, id, fromID).Scan(&edits)
+	if err != nil {
+		return err
+	}
+	if edits >= MaxEditsPerMail {
+		return errEditLimit
+	}
+	return pgx.ErrNoRows
 }
 
 // rowQuerier is what an edit's UPDATE runs on: the pool or a transaction.
