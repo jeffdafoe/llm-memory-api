@@ -13,7 +13,7 @@
 //	discuss join --config .agent.json [discussion-id]
 //	discuss create --transport --config .agent.json --topic "..." --other <agent>
 //	discuss install-agent --config .agent.json
-//	discuss next <work-dir>/discuss-<id>         (run by the discuss-worker agent)
+//	discuss next <work-dir>/discuss-<id> <token> (run by the discuss-worker agent)
 //	discuss hook --work-dir <work-dir>          (the discuss-worker agent's hook)
 //
 // The --config flag points to .agent.json which provides agent name,
@@ -270,6 +270,15 @@ func runTransport(cfg *discuss.Config, command string, discussionID int, readyFi
 		client.Logout()
 		os.Exit(1)
 	}
+	// A new worker token for this run: the prompt's wait command and write
+	// paths carry it, and the agent hook allows only the current one
+	workerToken, err := paths.StartWorker()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s\n", err)
+		paths.ReleaseLock()
+		client.Logout()
+		os.Exit(1)
+	}
 
 	// Wait for all participants
 	if err := discuss.WaitForReady(client, discussionID, cfg, logger); err != nil {
@@ -304,7 +313,7 @@ func runTransport(cfg *discuss.Config, command string, discussionID int, readyFi
 		client.Logout()
 		os.Exit(1)
 	}
-	nextCmd := discuss.NextCommand(exe, cfg.WorkDir)
+	nextCmd := discuss.NextCommand(exe, cfg.WorkDir, workerToken)
 	if _, err := discuss.GeneratePrompt(cfg, paths, discussionID, nextCmd, logger, embeddedTemplate); err != nil {
 		logger.Log("Generate prompt: %s", err)
 		paths.ReleaseLock()
@@ -806,13 +815,14 @@ func runInstallAgent(cfg *discuss.Config) {
 	os.Exit(0)
 }
 
-// runNext is `discuss next <dir>`: wait for inbox files and print them.
+// runNext is `discuss next <dir> <token>`: wait for inbox files and print
+// them.
 func runNext(args []string) {
-	if len(args) != 1 {
-		fmt.Fprintln(os.Stderr, "Usage: discuss next <work-dir>/discuss-<id>")
+	if len(args) != 2 {
+		fmt.Fprintln(os.Stderr, "Usage: discuss next <work-dir>/discuss-<id> <worker-token>")
 		os.Exit(1)
 	}
-	if _, err := discuss.Next(args[0], discuss.DefaultNextOptions(), os.Stdout); err != nil {
+	if _, err := discuss.Next(args[0], args[1], discuss.DefaultNextOptions(), os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "%s\n", err)
 		os.Exit(1)
 	}

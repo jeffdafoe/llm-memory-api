@@ -1,6 +1,8 @@
 package discuss
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,18 +23,23 @@ import (
 // them:
 //
 //   - Bash: only the exact `NextCommand` for the one live discussion under
-//     the work dir base. The command string must equal what the prompt
-//     printed, byte for byte, so nothing else can ride along.
-//   - Write: only outbox/<name>.txt|.json and result.md of that discussion,
-//     and only through real directories (no symlinked outbox, no symlink
-//     at the target).
+//     the work dir base and its current worker token. The command string
+//     must equal what the prompt printed, byte for byte, so nothing else
+//     can ride along.
+//   - Write: only worker-<token>/outbox/<name>.txt|.json and
+//     worker-<token>/result.md of that discussion, and only through real
+//     directories (no symlinked outbox, no symlink at the target).
 //   - Every other tool, Read included: refused. Anything the worker could
 //     read it could paste into a reply to the other side, so it gets only
 //     what the transport hands it through `discuss next`.
 //
 // "Live" means a transport holds the discussion's lock and touched it
 // recently. If two discussions under one base are live at once the hook
-// refuses both: it cannot tell which worker is which.
+// refuses both: it cannot tell which worker is which. The worker token
+// (Paths.StartWorker) binds the policy to one launch: each transport run
+// draws a new one, so a worker left over from an earlier discussion, or an
+// earlier run of this one, is refused even once its old directory is gone
+// and another discussion is live.
 //
 // The hook runs whatever permission mode the parent session is in: Claude
 // Code ignores an agent file's permissionMode when the parent runs in
@@ -40,10 +47,13 @@ import (
 // would not hold. A hook that refuses (exit 2) does.
 //
 // When it allows the wait command the hook leaves a marker file (see
-// hookMarkerName) that `discuss next` requires before it hands over any
-// text from other agents. A worker started as any other agent type, or
-// from a stale or shadowed agent definition without this hook, never gets
-// that text.
+// hookMarkerName) that `discuss next` claims before it hands over any text
+// from other agents. What that guarantees is narrow: `next` refuses when no
+// fresh marker exists, so a worker started as another agent type, or from
+// a stale or shadowed definition without this hook, following its prompt,
+// gets no remote text. It is not an access boundary between processes of
+// the same user, which could write the file themselves; the boundary that
+// matters is the hook on the worker's own tools, which cannot write it.
 
 // HookInput is the part of Claude Code's PreToolUse hook input we read.
 type HookInput struct {
@@ -84,8 +94,8 @@ var outboxNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}\.(txt|json)$`)
 
 // NextCommand is the exact shell command the worker runs to wait for
 // messages. The prompt prints it and the hook accepts only this string.
-func NextCommand(exe, workDir string) string {
-	return shellQuote(filepath.ToSlash(exe)) + " next " + shellQuote(filepath.ToSlash(workDir))
+func NextCommand(exe, workDir, token string) string {
+	return shellQuote(filepath.ToSlash(exe)) + " next " + shellQuote(filepath.ToSlash(workDir)) + " " + shellQuote(token)
 }
 
 // CheckToolUse decides one tool call of the discuss-worker agent.
@@ -100,13 +110,17 @@ func CheckToolUse(p HookPolicy, in HookInput) HookDecision {
 	if err != nil {
 		return deny(err.Error())
 	}
+	token := readWorkerToken(dir)
+	if token == "" {
+		return deny("the running discussion has no worker token yet")
+	}
 
 	if in.ToolName == "Bash" {
 		var ti struct {
 			Command string `json:"command"`
 		}
 		json.Unmarshal(in.ToolInput, &ti)
-		if ti.Command != NextCommand(p.Exe, dir) {
+		if ti.Command != NextCommand(p.Exe, dir, token) {
 			return deny("the discussion worker may run only the wait command from its prompt, exactly as printed")
 		}
 		return HookDecision{Allow: true, Dir: dir, Next: true}
@@ -116,7 +130,7 @@ func CheckToolUse(p HookPolicy, in HookInput) HookDecision {
 		FilePath string `json:"file_path"`
 	}
 	json.Unmarshal(in.ToolInput, &ti)
-	if err := checkWorkerWrite(ti.FilePath, dir); err != nil {
+	if err := checkWorkerWrite(ti.FilePath, filepath.Join(dir, "worker-"+token)); err != nil {
 		return deny(err.Error())
 	}
 	return HookDecision{Allow: true, Dir: dir}
@@ -153,9 +167,14 @@ func liveDiscussDir(base string) (string, error) {
 }
 
 // checkWorkerWrite allows path only if it is outbox/<name>.txt|.json or
-// result.md in dir, reached through real directories, and not a symlink.
-func checkWorkerWrite(path, dir string) error {
-	refuse := errors.New("the discussion worker may write only outbox/<name>.txt, outbox/<name>.json and result.md in its discussion directory")
+// result.md in workerDir, reached through real directories, and not a
+// symlink.
+func checkWorkerWrite(path, workerDir string) error {
+	refuse := errors.New("the discussion worker may write only outbox/<name>.txt, outbox/<name>.json and result.md in its worker directory")
+	if info, err := os.Lstat(workerDir); err != nil || !info.IsDir() {
+		return refuse
+	}
+	dir := workerDir
 	p := filepath.FromSlash(path)
 	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
 		return refuse
@@ -193,15 +212,26 @@ func writeHookMarker(dir string) error {
 		[]byte(strconv.FormatInt(time.Now().UnixMilli(), 10)), 0600)
 }
 
-// consumeHookMarker removes the marker and reports whether it was there
-// and fresh. Read through the dir's os.Root so a link can't stand in for it.
+// consumeHookMarker claims the marker and reports whether it was there
+// and fresh. The claim is a rename to a name only this call knows: of
+// several concurrent callers only one can win it, and the marker is gone
+// whether or not reading it then works. All through the dir's os.Root, so
+// a link can't stand in for it.
 func consumeHookMarker(root *os.Root) bool {
-	info, err := root.Lstat(hookMarkerName)
+	raw := make([]byte, 8)
+	if _, err := rand.Read(raw); err != nil {
+		return false
+	}
+	claimed := hookMarkerName + ".claimed-" + hex.EncodeToString(raw)
+	if err := root.Rename(hookMarkerName, claimed); err != nil {
+		return false
+	}
+	defer root.Remove(claimed)
+	info, err := root.Lstat(claimed)
 	if err != nil || !info.Mode().IsRegular() {
 		return false
 	}
-	data, err := root.ReadFile(hookMarkerName)
-	root.Remove(hookMarkerName)
+	data, err := root.ReadFile(claimed)
 	if err != nil {
 		return false
 	}

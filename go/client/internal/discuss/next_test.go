@@ -19,6 +19,9 @@ func newNextDir(t *testing.T) *Paths {
 	if err := paths.EnsureDirectories(); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := paths.StartWorker(); err != nil {
+		t.Fatal(err)
+	}
 	return paths
 }
 
@@ -29,7 +32,7 @@ func nextWithHook(t *testing.T, paths *Paths, opts NextOptions, out io.Writer) (
 	if err := writeHookMarker(dir); err != nil {
 		t.Fatal(err)
 	}
-	return Next(dir, opts, out)
+	return Next(dir, readWorkerToken(dir), opts, out)
 }
 
 var fastNext = NextOptions{MaxWait: 50 * time.Millisecond, IdleLimit: time.Hour, Poll: 10 * time.Millisecond}
@@ -92,7 +95,7 @@ func TestNextIdleTimeout(t *testing.T) {
 
 func TestNextRefusesOtherDirs(t *testing.T) {
 	var out bytes.Buffer
-	if _, err := Next(t.TempDir(), fastNext, &out); err == nil {
+	if _, err := Next(t.TempDir(), "x", fastNext, &out); err == nil {
 		t.Fatal("ran on a directory that is not discuss-<id>")
 	}
 }
@@ -104,7 +107,7 @@ func TestNextRefusesWithoutHook(t *testing.T) {
 	paths := newNextDir(t)
 	paths.WriteInboxFile(TopicFileName, "From: transport\n\nhostile topic")
 	var out bytes.Buffer
-	if _, err := Next(filepath.Dir(paths.Inbox), fastNext, &out); !errors.Is(err, ErrNoHook) {
+	if _, err := Next(paths.Dir, readWorkerToken(paths.Dir), fastNext, &out); !errors.Is(err, ErrNoHook) {
 		t.Fatalf("err = %v, want ErrNoHook", err)
 	}
 	if out.Len() != 0 || len(paths.ReadInboxFiles()) != 1 {
@@ -116,7 +119,7 @@ func TestNextRefusesWithoutHook(t *testing.T) {
 	writeHookMarker(dir)
 	old := time.Now().Add(-time.Hour).UnixMilli()
 	os.WriteFile(filepath.Join(dir, hookMarkerName), []byte(strconv.FormatInt(old, 10)), 0600)
-	if _, err := Next(dir, fastNext, &out); !errors.Is(err, ErrNoHook) {
+	if _, err := Next(dir, readWorkerToken(dir), fastNext, &out); !errors.Is(err, ErrNoHook) {
 		t.Fatalf("stale marker accepted: %v", err)
 	}
 
@@ -124,7 +127,7 @@ func TestNextRefusesWithoutHook(t *testing.T) {
 	if status, _ := nextWithHook(t, paths, fastNext, &out); status != NextNewMessages {
 		t.Fatalf("with the hook: %q", status)
 	}
-	if _, err := Next(dir, fastNext, &out); !errors.Is(err, ErrNoHook) {
+	if _, err := Next(dir, readWorkerToken(dir), fastNext, &out); !errors.Is(err, ErrNoHook) {
 		t.Fatal("one marker served two calls")
 	}
 }
@@ -151,5 +154,21 @@ func TestNextKeepsUndeliveredFiles(t *testing.T) {
 	}
 	if files := paths.ReadInboxFiles(); len(files) != 1 || files[0] != "38.txt" {
 		t.Fatalf("inbox after a failed write: %v (want only 38.txt left)", files)
+	}
+}
+
+// A wait command from another run of the discussion (an old token) gets
+// nothing, even with a fresh hook marker.
+func TestNextRefusesOldToken(t *testing.T) {
+	paths := newNextDir(t)
+	old := readWorkerToken(paths.Dir)
+	if _, err := paths.StartWorker(); err != nil {
+		t.Fatal(err)
+	}
+	paths.WriteInboxFile("1.txt", "hello")
+	writeHookMarker(paths.Dir)
+	var out bytes.Buffer
+	if _, err := Next(paths.Dir, old, fastNext, &out); err == nil || out.Len() != 0 {
+		t.Fatalf("old token accepted: %v %q", err, out.String())
 	}
 }

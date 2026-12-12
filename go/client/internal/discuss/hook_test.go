@@ -11,19 +11,25 @@ import (
 )
 
 // hookFixture is a work dir base holding discussion 5 with a live
-// transport lock, and the policy the hook would use.
+// transport lock and a started worker, and the policy the hook would use.
 type hookFixture struct {
 	policy HookPolicy
 	work   string // <base>/discuss-5
+	paths  *Paths // its paths, Outbox and ResultFile in the worker dir
+	token  string // its worker token
 }
 
-// makeDiscussDir creates <base>/discuss-<id> with outbox/, and a transport
-// lock touched age ago (a negative age means no lock).
-func makeDiscussDir(t *testing.T, base string, id int, age time.Duration) string {
+// makeDiscussDir creates <base>/discuss-<id> with a started worker, and a
+// transport lock touched age ago (a negative age means no lock).
+func makeDiscussDir(t *testing.T, base string, id int, age time.Duration) (*Paths, string) {
 	t.Helper()
 	dir := filepath.Join(base, "discuss-"+strconv.Itoa(id))
 	paths := InitPaths(dir)
 	if err := paths.EnsureDirectories(); err != nil {
+		t.Fatal(err)
+	}
+	token, err := paths.StartWorker()
+	if err != nil {
 		t.Fatal(err)
 	}
 	if age >= 0 {
@@ -33,17 +39,19 @@ func makeDiscussDir(t *testing.T, base string, id int, age time.Duration) string
 		at := time.Now().Add(-age)
 		os.Chtimes(paths.LockInfoFile, at, at)
 	}
-	return dir
+	return paths, token
 }
 
 func newHookFixture(t *testing.T) hookFixture {
 	t.Helper()
 	root := t.TempDir()
 	base := filepath.Join(root, "llm")
-	work := makeDiscussDir(t, base, 5, 0)
+	paths, token := makeDiscussDir(t, base, 5, 0)
 	return hookFixture{
 		policy: HookPolicy{Exe: filepath.Join(root, "bin", "discuss.exe"), WorkBase: base},
-		work:   work,
+		work:   paths.Dir,
+		paths:  paths,
+		token:  token,
 	}
 }
 
@@ -55,7 +63,7 @@ func (f hookFixture) check(tool string, input map[string]string) HookDecision {
 // Bash runs only the exact wait command for the live discussion.
 func TestHookBash(t *testing.T) {
 	f := newHookFixture(t)
-	good := NextCommand(f.policy.Exe, f.work)
+	good := NextCommand(f.policy.Exe, f.work, f.token)
 	if d := f.check("Bash", map[string]string{"command": good}); !d.Allow || !d.Next {
 		t.Fatalf("the prompt's own wait command was refused: %q %+v", good, d)
 	}
@@ -70,12 +78,14 @@ func TestHookBash(t *testing.T) {
 		" " + good,
 		good + "\n",
 		"$(" + good + ")",
-		exe + " next '" + base + "/discuss-5/../discuss-5'",
-		exe + " next '" + base + "/discuss-6'",
-		exe + " next '/elsewhere/discuss-5'",
+		exe + " next '" + base + "/discuss-5/../discuss-5' '" + f.token + "'",
+		exe + " next '" + base + "/discuss-6' '" + f.token + "'",
+		exe + " next '/elsewhere/discuss-5' '" + f.token + "'",
+		exe + " next '" + filepath.ToSlash(f.work) + "'",
+		exe + " next '" + filepath.ToSlash(f.work) + "' '000000000000000000000000'",
 		exe + " hook --work-dir '" + base + "'",
-		"'/usr/bin/discuss' next '" + filepath.ToSlash(f.work) + "'",
-		`"` + filepath.ToSlash(f.policy.Exe) + `" next "` + filepath.ToSlash(f.work) + `"`,
+		"'/usr/bin/discuss' next '" + filepath.ToSlash(f.work) + "' '" + f.token + "'",
+		`"` + filepath.ToSlash(f.policy.Exe) + `" next "` + filepath.ToSlash(f.work) + `" "` + f.token + `"`,
 	} {
 		if d := f.check("Bash", map[string]string{"command": cmd}); d.Allow {
 			t.Errorf("allowed: %q", cmd)
@@ -87,8 +97,9 @@ func TestHookBash(t *testing.T) {
 func TestHookWrite(t *testing.T) {
 	f := newHookFixture(t)
 	work := filepath.ToSlash(f.work)
-	for _, p := range []string{work + "/outbox/001.txt", work + "/outbox/002.json", work + "/result.md",
-		filepath.Join(f.work, "outbox", "003.txt")} {
+	worker := filepath.ToSlash(f.paths.WorkerDir)
+	for _, p := range []string{worker + "/outbox/001.txt", worker + "/outbox/002.json", worker + "/result.md",
+		filepath.Join(f.paths.WorkerDir, "outbox", "003.txt")} {
 		if d := f.check("Write", map[string]string{"file_path": filepath.FromSlash(p)}); !d.Allow {
 			t.Errorf("refused: %s (%s)", p, d.Reason)
 		}
@@ -97,10 +108,14 @@ func TestHookWrite(t *testing.T) {
 		work + "/done",
 		work + "/prompt.txt",
 		work + "/hook-ok",
+		work + "/worker-token",
 		work + "/inbox/1.txt",
-		work + "/outbox/../prompt.txt",
-		work + "/outbox/x.sh",
-		work + "/outbox/sub/1.txt",
+		work + "/outbox/001.txt",
+		work + "/result.md",
+		work + "/worker-000000000000000000000000/outbox/001.txt",
+		worker + "/outbox/../../prompt.txt",
+		worker + "/outbox/x.sh",
+		worker + "/outbox/sub/1.txt",
 		filepath.ToSlash(f.policy.WorkBase) + "/discuss-6/outbox/1.txt",
 		filepath.ToSlash(f.policy.WorkBase) + "/x.txt",
 		"outbox/001.txt",
@@ -117,7 +132,7 @@ func TestHookWriteRefusesSymlinks(t *testing.T) {
 	f := newHookFixture(t)
 	victim := filepath.Join(t.TempDir(), "victim.txt")
 	os.WriteFile(victim, []byte("x"), 0600)
-	link := filepath.Join(f.work, "outbox", "001.txt")
+	link := filepath.Join(f.paths.Outbox, "001.txt")
 	if err := os.Symlink(victim, link); err != nil {
 		t.Skip("symlinks unavailable")
 	}
@@ -125,7 +140,7 @@ func TestHookWriteRefusesSymlinks(t *testing.T) {
 		t.Error("allowed a write through a symlinked target")
 	}
 	os.Remove(link)
-	outbox := filepath.Join(f.work, "outbox")
+	outbox := f.paths.Outbox
 	os.RemoveAll(outbox)
 	os.Symlink(t.TempDir(), outbox)
 	if d := f.check("Write", map[string]string{"file_path": filepath.Join(outbox, "002.txt")}); d.Allow {
@@ -137,25 +152,81 @@ func TestHookWriteRefusesSymlinks(t *testing.T) {
 // not reachable, and with two live ones the hook refuses everything.
 func TestHookBindsToTheLiveDiscussion(t *testing.T) {
 	f := newHookFixture(t)
-	stale := makeDiscussDir(t, f.policy.WorkBase, 6, time.Hour)
-	unlocked := makeDiscussDir(t, f.policy.WorkBase, 7, -1)
-	for _, dir := range []string{stale, unlocked} {
-		if d := f.check("Bash", map[string]string{"command": NextCommand(f.policy.Exe, dir)}); d.Allow {
-			t.Errorf("wait command allowed for a discussion with no live transport: %s", dir)
+	stale, staleToken := makeDiscussDir(t, f.policy.WorkBase, 6, time.Hour)
+	unlocked, unlockedToken := makeDiscussDir(t, f.policy.WorkBase, 7, -1)
+	for _, c := range []struct {
+		paths *Paths
+		token string
+	}{{stale, staleToken}, {unlocked, unlockedToken}} {
+		if d := f.check("Bash", map[string]string{"command": NextCommand(f.policy.Exe, c.paths.Dir, c.token)}); d.Allow {
+			t.Errorf("wait command allowed for a discussion with no live transport: %s", c.paths.Dir)
 		}
-		if d := f.check("Write", map[string]string{"file_path": filepath.Join(dir, "outbox", "001.txt")}); d.Allow {
-			t.Errorf("write allowed into a discussion with no live transport: %s", dir)
+		if d := f.check("Write", map[string]string{"file_path": filepath.Join(c.paths.Outbox, "001.txt")}); d.Allow {
+			t.Errorf("write allowed into a discussion with no live transport: %s", c.paths.Dir)
 		}
 	}
 
-	second := makeDiscussDir(t, f.policy.WorkBase, 8, 0)
-	for _, dir := range []string{f.work, second} {
-		if d := f.check("Bash", map[string]string{"command": NextCommand(f.policy.Exe, dir)}); d.Allow {
-			t.Errorf("allowed with two live discussions: %s", dir)
+	second, secondToken := makeDiscussDir(t, f.policy.WorkBase, 8, 0)
+	for _, c := range []struct {
+		paths *Paths
+		token string
+	}{{f.paths, f.token}, {second, secondToken}} {
+		if d := f.check("Bash", map[string]string{"command": NextCommand(f.policy.Exe, c.paths.Dir, c.token)}); d.Allow {
+			t.Errorf("allowed with two live discussions: %s", c.paths.Dir)
 		}
-		if d := f.check("Write", map[string]string{"file_path": filepath.Join(dir, "outbox", "001.txt")}); d.Allow {
-			t.Errorf("write allowed with two live discussions: %s", dir)
+		if d := f.check("Write", map[string]string{"file_path": filepath.Join(c.paths.Outbox, "001.txt")}); d.Allow {
+			t.Errorf("write allowed with two live discussions: %s", c.paths.Dir)
 		}
+	}
+}
+
+// The policy follows one launch, not "whatever is live": when discussion
+// A ends and B starts, A's leftover worker is refused against B (and its
+// own, now dead, discussion), while B's worker is allowed. The same holds
+// for a new run of the same discussion.
+func TestHookLeftoverWorkerDeniedAfterHandoff(t *testing.T) {
+	f := newHookFixture(t) // discussion A = discuss-5, live
+	aCmd := NextCommand(f.policy.Exe, f.work, f.token)
+	aWrite := filepath.Join(f.paths.Outbox, "001.txt")
+	if d := f.check("Bash", map[string]string{"command": aCmd}); !d.Allow {
+		t.Fatalf("A's worker refused while A is live: %s", d.Reason)
+	}
+
+	// A ends: its transport releases the lock. B starts.
+	f.paths.ReleaseLock()
+	b, bToken := makeDiscussDir(t, f.policy.WorkBase, 6, 0)
+
+	for _, cmd := range []string{
+		aCmd,
+		NextCommand(f.policy.Exe, b.Dir, f.token), // A's token against B
+	} {
+		if d := f.check("Bash", map[string]string{"command": cmd}); d.Allow {
+			t.Errorf("A's worker allowed after the handoff: %q", cmd)
+		}
+	}
+	for _, path := range []string{
+		aWrite,
+		filepath.Join(b.Dir, "worker-"+f.token, "outbox", "001.txt"),
+		filepath.Join(b.Dir, "outbox", "001.txt"),
+	} {
+		if d := f.check("Write", map[string]string{"file_path": path}); d.Allow {
+			t.Errorf("A's worker may write after the handoff: %s", path)
+		}
+	}
+	if d := f.check("Bash", map[string]string{"command": NextCommand(f.policy.Exe, b.Dir, bToken)}); !d.Allow {
+		t.Errorf("B's worker refused: %s", d.Reason)
+	}
+	if d := f.check("Write", map[string]string{"file_path": filepath.Join(b.Outbox, "001.txt")}); !d.Allow {
+		t.Errorf("B's worker may not write its outbox: %s", d.Reason)
+	}
+
+	// A new run of B (say, joined again) draws a new token
+	old := NextCommand(f.policy.Exe, b.Dir, bToken)
+	if _, err := b.StartWorker(); err != nil {
+		t.Fatal(err)
+	}
+	if d := f.check("Bash", map[string]string{"command": old}); d.Allow {
+		t.Error("worker of an earlier run of B still allowed")
 	}
 }
 
@@ -183,7 +254,7 @@ func TestRunHookProtocol(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(f.work, hookMarkerName)); err == nil {
 		t.Fatal("a blocked call left the hook marker")
 	}
-	code, out, _ := RunHook(f.policy, input("Bash", "command", NextCommand(f.policy.Exe, f.work)))
+	code, out, _ := RunHook(f.policy, input("Bash", "command", NextCommand(f.policy.Exe, f.work, f.token)))
 	if code != 0 || !strings.Contains(out, `"permissionDecision":"allow"`) || !strings.Contains(out, `"hookEventName":"PreToolUse"`) {
 		t.Errorf("allowed call: %d %q", code, out)
 	}

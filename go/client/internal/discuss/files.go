@@ -1,10 +1,13 @@
 package discuss
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,25 +16,33 @@ import (
 
 // Paths holds all file/directory paths derived from the working directory.
 type Paths struct {
-	Inbox          string
-	Outbox         string
-	LogFile        string
-	StateFile      string
-	DoneFile       string
-	TranscriptFile string
+	Dir             string // the discuss-<id> working directory
+	Inbox           string
+	Outbox          string
+	LogFile         string
+	StateFile       string
+	DoneFile        string
+	TranscriptFile  string
 	IdleTimeoutFile string
-	PromptFile     string
-	SubagentLog    string // written by `discuss next` for diagnostics
-	WaitStart      string // when the worker's current wait began; see Next
-	LockDir        string
-	LockInfoFile   string
-	ResultFile     string
+	PromptFile      string
+	SubagentLog     string // written by `discuss next` for diagnostics
+	WaitStart       string // when the worker's current wait began; see Next
+	LockDir         string
+	LockInfoFile    string
+	ResultFile      string
+	// WorkerTokenFile holds this run's worker token, and WorkerDir is the
+	// worker-<token> directory holding the outbox and result.md the worker
+	// writes (see StartWorker). Empty until StartWorker runs.
+	WorkerTokenFile string
+	WorkerDir       string
 }
 
 // InitPaths creates a Paths struct from the working directory.
 func InitPaths(workDir string) *Paths {
 	lockDir := filepath.Join(workDir, ".lock")
 	return &Paths{
+		Dir:             workDir,
+		WorkerTokenFile: filepath.Join(workDir, "worker-token"),
 		Inbox:           filepath.Join(workDir, "inbox"),
 		Outbox:          filepath.Join(workDir, "outbox"),
 		LogFile:         filepath.Join(workDir, "conversation.log"),
@@ -75,12 +86,71 @@ func (p *Paths) CleanWorkDir() {
 
 	// Remove stale control/log files
 	staleFiles := []string{"done", "idle-timeout", "subagent.log", "conversation.log", "wait-start",
+		"worker-token", hookMarkerName,
 		// left by clients before LLM-1307
 		"poll.sh", "proxy-headers"}
 	workDir := filepath.Dir(p.LogFile)
 	for _, name := range staleFiles {
 		os.Remove(filepath.Join(workDir, name))
 	}
+}
+
+// workerTokenRe matches a worker token: 24 hex digits.
+var workerTokenRe = regexp.MustCompile(`^[0-9a-f]{24}$`)
+
+// StartWorker gives this run of the transport a new random worker token.
+// It removes the worker directories of earlier runs, creates
+// worker-<token>/outbox, points Outbox and ResultFile there, and writes the
+// token to worker-token for the hook and `discuss next`.
+//
+// The token binds a worker to one launch (LLM-1307): the prompt's wait
+// command and write paths carry it, and the hook allows only the live
+// discussion's current token. A worker left over from an earlier
+// discussion, or an earlier run of this one, knows only its old token and
+// is refused everything.
+func (p *Paths) StartWorker() (string, error) {
+	raw := make([]byte, 12)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("generate worker token: %w", err)
+	}
+	token := hex.EncodeToString(raw)
+
+	if entries, err := os.ReadDir(p.Dir); err == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "worker-") && e.Name() != "worker-token" {
+				os.RemoveAll(filepath.Join(p.Dir, e.Name()))
+			}
+		}
+	}
+	workerDir := filepath.Join(p.Dir, "worker-"+token)
+	if err := os.Mkdir(workerDir, 0700); err != nil {
+		return "", fmt.Errorf("create %s: %w", workerDir, err)
+	}
+	if err := os.Mkdir(filepath.Join(workerDir, "outbox"), 0700); err != nil {
+		return "", fmt.Errorf("create outbox: %w", err)
+	}
+	if err := WritePrivateFile(p.WorkerTokenFile, []byte(token), 0600); err != nil {
+		return "", fmt.Errorf("write worker token: %w", err)
+	}
+	p.WorkerDir = workerDir
+	p.Outbox = filepath.Join(workerDir, "outbox")
+	p.ResultFile = filepath.Join(workerDir, "result.md")
+	return token, nil
+}
+
+// readWorkerToken returns the worker token in dir, or "" if there is no
+// valid one. It reads only a plain file.
+func readWorkerToken(dir string) string {
+	path := filepath.Join(dir, "worker-token")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !workerTokenRe.Match(data) {
+		return ""
+	}
+	return string(data)
 }
 
 // IsDone returns true if the done file exists.
@@ -221,11 +291,11 @@ type TransportState struct {
 
 // ConvergenceInfo is the convergence section of the state file.
 type ConvergenceInfo struct {
-	State                 string `json:"state"`
-	RoundTrips            int    `json:"roundTrips"`
-	MaxRounds             int    `json:"maxRounds"`
-	ExchangesSinceLastVote int   `json:"exchangesSinceLastVote"`
-	RejectedConcludes     int    `json:"rejectedConcludes"`
+	State                  string `json:"state"`
+	RoundTrips             int    `json:"roundTrips"`
+	MaxRounds              int    `json:"maxRounds"`
+	ExchangesSinceLastVote int    `json:"exchangesSinceLastVote"`
+	RejectedConcludes      int    `json:"rejectedConcludes"`
 }
 
 // WriteState atomically writes the state file.

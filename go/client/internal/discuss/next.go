@@ -63,7 +63,10 @@ var ErrNoHook = errors.New("refusing: this wait command must run inside the disc
 // printed in name order, each after a "=== name ===" line; their text is
 // written by the transport, with other agents' words fenced as untrusted.
 // An inbox file is deleted only after its text was written out.
-func Next(workDir string, opts NextOptions, out io.Writer) (string, error) {
+//
+// token is the worker token from the prompt's wait command; it must be the
+// discussion's current one (Paths.StartWorker).
+func Next(workDir, token string, opts NextOptions, out io.Writer) (string, error) {
 	if !discussDirNameRe.MatchString(filepath.Base(filepath.Clean(workDir))) {
 		return "", fmt.Errorf("%s is not a discuss-<id> work directory", workDir)
 	}
@@ -77,6 +80,9 @@ func Next(workDir string, opts NextOptions, out io.Writer) (string, error) {
 	defer root.Close()
 	paths := InitPaths(workDir)
 
+	if token == "" || readWorkerToken(workDir) != token {
+		return "", errors.New("refusing: this wait command belongs to another run of the discussion. Stop")
+	}
 	if !consumeHookMarker(root) {
 		logLine(paths, "next: refused, no hook marker")
 		return "", ErrNoHook

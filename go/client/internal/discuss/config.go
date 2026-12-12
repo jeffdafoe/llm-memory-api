@@ -53,9 +53,9 @@ type Config struct {
 	DiscussAllow []string
 
 	// Transport tuning
-	PollInterval      time.Duration
-	SendDelay         time.Duration
-	ResultTimeout     int // seconds to wait for result.md before shutdown
+	PollInterval  time.Duration
+	SendDelay     time.Duration
+	ResultTimeout int // seconds to wait for result.md before shutdown
 }
 
 // DefaultConfig returns a Config with sensible defaults.

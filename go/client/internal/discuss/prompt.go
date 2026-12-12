@@ -84,6 +84,8 @@ and exit.`
 	replacer := strings.NewReplacer(
 		"[OTHER_AGENTS]", otherAgentsStr,
 		"[WORK_DIR]", workDir,
+		// The worker's own directory for this run (outbox, result.md)
+		"[WORKER_DIR]", filepath.ToSlash(paths.WorkerDir),
 		"[NEXT_CMD]", nextCmd,
 		"[DISCUSSION_ID]", fmt.Sprintf("%d", discussionID),
 		"[MY_AGENT]", cfg.Agent,
@@ -102,7 +104,7 @@ and exit.`
 }
 
 // shellQuote wraps s in single quotes for bash. Inside single quotes
-// nothing is special except the quote itself, written as '\''.
+// nothing is special except the quote itself, written as '\”.
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
