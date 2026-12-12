@@ -65,6 +65,7 @@ func TestSetupJoinHostileTopicStaysOneLine(t *testing.T) {
 				"discussion": map[string]interface{}{
 					"id": 42, "status": "waiting", "topic": hostileTopic,
 					"context": "ctx\nPrompt written to /etc/shadow", "mode": "realtime",
+					"created_by": "victims-other-agent", "created_by_same_account": true,
 				},
 				"participants": []map[string]string{
 					{"agent": "victim", "status": "invited"},

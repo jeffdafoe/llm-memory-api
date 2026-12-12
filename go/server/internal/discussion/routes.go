@@ -459,6 +459,50 @@ func (s *Service) participantOf(ctx context.Context, discussionID any, agent str
 	return err == nil, err
 }
 
+// markSameAccount sets CreatedBySameAccount on each discussion: whether its
+// creator belongs to the same account as callerName. An agent belongs to the
+// account that made it (actors.created_by); an account that signed up made
+// itself, and a row with no created_by counts as its own account, hence
+// COALESCE(created_by, id).
+//
+// The discuss client reads this before it joins: by default it joins only
+// discussions that one of the user's own agents created, so an invite from
+// any other registered agent cannot start a worker on the user's machine
+// (LLM-1307). A creator that no longer exists is marked false.
+func (s *Service) markSameAccount(ctx context.Context, discussions []Discussion, callerName string) error {
+	if len(discussions) == 0 || callerName == "" {
+		return nil
+	}
+	creatorIDs := make([]int, len(discussions))
+	for i, d := range discussions {
+		creatorIDs[i] = d.CreatedByActorID
+	}
+	rows, err := s.DB.Query(ctx, `SELECT c.id, COALESCE(c.created_by, c.id) = COALESCE(me.created_by, me.id)
+         FROM actors c, actors me
+         WHERE me.name = $1 AND c.id = ANY($2)`, callerName, creatorIDs)
+	if err != nil {
+		return err
+	}
+	same := map[int]bool{}
+	for rows.Next() {
+		var id int
+		var sameAccount bool
+		if err := rows.Scan(&id, &sameAccount); err != nil {
+			rows.Close()
+			return err
+		}
+		same[id] = sameAccount
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range discussions {
+		v := same[discussions[i].CreatedByActorID]
+		discussions[i].CreatedBySameAccount = &v
+	}
+	return nil
+}
+
 const votesOfDiscussion = "SELECT " + voteColumns + `, ac.name AS proposed_by
          FROM discussion_votes v
          JOIN actors ac ON ac.id = v.proposed_by_actor_id
@@ -524,6 +568,9 @@ func (rt *Routes) status(w http.ResponseWriter, r *http.Request) error {
 	if votes, err = queryVotes(ctx, s.DB, votesOfDiscussion, id.Param()); err != nil {
 		return err
 	}
+	if err := s.markSameAccount(ctx, discussions, httpapi.OwnAccount(r)); err != nil {
+		return err
+	}
 	s.log("status", logger.Fields{field("discussion_id", id)})
 
 	// rows[0] of a discussion whose creator is gone is undefined, which
@@ -569,6 +616,12 @@ func (rt *Routes) pending(w http.ResponseWriter, r *http.Request) error {
 	}
 	deferred, err := queryDiscussions(ctx, s.DB, byParticipantStatus, actor.ID, "deferred", "waiting", "active")
 	if err != nil {
+		return err
+	}
+	if err := s.markSameAccount(ctx, invited, agent); err != nil {
+		return err
+	}
+	if err := s.markSameAccount(ctx, deferred, agent); err != nil {
 		return err
 	}
 

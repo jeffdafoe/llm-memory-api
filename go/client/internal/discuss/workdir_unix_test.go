@@ -80,27 +80,27 @@ func TestEnsurePrivateDirRefusesReplaceableAncestor(t *testing.T) {
 	}
 }
 
-// A symlink planted at poll.sh must not redirect the write.
-func TestWritePollScriptReplacesPlantedSymlink(t *testing.T) {
+// A symlink planted at prompt.txt must not redirect the write.
+func TestWritePrivateFileReplacesPlantedSymlink(t *testing.T) {
 	base := t.TempDir()
 	target := filepath.Join(base, "victim")
 	os.WriteFile(target, []byte("original"), 0600)
 	work := filepath.Join(base, "discuss-6")
 	os.Mkdir(work, 0700)
 	paths := InitPaths(work)
-	if err := os.Symlink(target, paths.PollScript); err != nil {
+	if err := os.Symlink(target, paths.PromptFile); err != nil {
 		t.Skip("symlinks unavailable")
 	}
 
-	if err := paths.WritePollScript(work); err != nil {
+	if err := WritePrivateFile(paths.PromptFile, []byte("prompt"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if data, _ := os.ReadFile(target); string(data) != "original" {
 		t.Fatalf("write followed the symlink: victim now %q", data)
 	}
-	info, err := os.Lstat(paths.PollScript)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0700 {
-		t.Fatalf("poll.sh not a fresh 0700 file: %v %v", info.Mode(), err)
+	info, err := os.Lstat(paths.PromptFile)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		t.Fatalf("prompt.txt not a fresh 0600 file: %v %v", info.Mode(), err)
 	}
 }
 

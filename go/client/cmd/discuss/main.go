@@ -12,6 +12,9 @@
 //	discuss create --config .agent.json --topic "..." --other <agent> [--optional <agent>]
 //	discuss join --config .agent.json [discussion-id]
 //	discuss create --transport --config .agent.json --topic "..." --other <agent>
+//	discuss install-agent --config .agent.json
+//	discuss next <work-dir>/discuss-<id> <token> (run by the discuss-worker agent)
+//	discuss hook --work-dir <work-dir>          (the discuss-worker agent's hook)
 //
 // The --config flag points to .agent.json which provides agent name,
 // passphrase, api_url, and work_dir.
@@ -21,6 +24,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -59,6 +63,17 @@ func main() {
 		os.Exit(0)
 	}
 
+	// The worker's wait command and its hook run many times per discussion
+	// and must answer fast: no self-update check, no config, no network.
+	if len(os.Args) >= 2 {
+		switch os.Args[1] {
+		case "next":
+			runNext(os.Args[2:])
+		case "hook":
+			runHook(os.Args[2:])
+		}
+	}
+
 	// Self-update check
 	selfupdate.Check("discuss")
 
@@ -68,7 +83,7 @@ func main() {
 	}
 
 	command := os.Args[1]
-	if command != "create" && command != "join" {
+	if command != "create" && command != "join" && command != "install-agent" {
 		printUsage()
 		os.Exit(1)
 	}
@@ -106,6 +121,10 @@ func main() {
 		}
 	}
 
+	if command == "install-agent" {
+		runInstallAgent(cfg)
+	}
+
 	// Apply remaining options
 	cfg.Topic = opts.topic
 	cfg.Others = opts.others
@@ -140,7 +159,7 @@ func main() {
 
 // runTransport is the main entry point when running in --transport mode.
 // It handles the full discussion lifecycle: login, create/join, wait,
-// proxy, transport loop, cleanup.
+// transport loop, cleanup.
 //
 // readyFile is set when a launcher started this transport. Once the prompt
 // is written, its path goes into readyFile so the launcher can find it.
@@ -215,7 +234,7 @@ func runTransport(cfg *discuss.Config, command string, discussionID int, readyFi
 
 	// Check the base dir and discuss-N before writing anything into them:
 	// both must be ours (see EnsurePrivateDir), or another user could swap
-	// poll.sh, which the subagent runs. On Unix, EnsurePrivateDir returns
+	// prompt.txt or plant inbox files the worker reads. On Unix, EnsurePrivateDir returns
 	// the real (symlink-free) path it checked and only that path is used
 	// from here on, and discuss-N must be a plain directory, not a link.
 	// (Windows: the path is only made absolute; see workdir_other.go.)
@@ -251,8 +270,11 @@ func runTransport(cfg *discuss.Config, command string, discussionID int, readyFi
 		client.Logout()
 		os.Exit(1)
 	}
-	if err := paths.WritePollScript(cfg.WorkDir); err != nil {
-		fmt.Fprintf(os.Stderr, "Write poll script: %s\n", err)
+	// A new worker token for this run: the prompt's wait command and write
+	// paths carry it, and the agent hook allows only the current one
+	workerToken, err := paths.StartWorker()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s\n", err)
 		paths.ReleaseLock()
 		client.Logout()
 		os.Exit(1)
@@ -271,32 +293,31 @@ func runTransport(cfg *discuss.Config, command string, discussionID int, readyFi
 
 	paths.InitTranscript(cfg.Agent, cfg.OtherAgents())
 
-	// Start proxy server
-	startTime := time.Now()
+	// Convergence detection
 	others := cfg.OtherAgents()
 	convergence := discuss.NewConvergence(
 		append([]string{cfg.Agent}, others...),
 		cfg.MaxRounds, logger, paths,
 	)
 	convergence.DataTag = cfg.DataTag
-	proxy, err := discuss.NewProxyServer(client, discussionID, cfg.Agent,
-		convergence, paths, logger, startTime)
+
+	// Generate prompt. Stop if the write fails: prompt.txt may still hold
+	// an earlier run's prompt, and the launcher must never be told to print
+	// that one. The worker's only shell command is `discuss next` on this
+	// binary and work dir, which the agent hook checks against the same
+	// values (NextCommand).
+	exe, err := os.Executable()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Start proxy: %s\n", err)
+		logger.Log("Find discuss binary: %s", err)
 		paths.ReleaseLock()
 		client.Logout()
 		os.Exit(1)
 	}
-	proxy.Start()
-
-	// Generate prompt. Stop if the write fails: prompt.txt may still hold
-	// an earlier run's prompt, and the launcher must never be told to print
-	// that one.
-	if _, err := discuss.GeneratePrompt(cfg, paths, discussionID, proxy.URL(), logger, embeddedTemplate); err != nil {
+	nextCmd := discuss.NextCommand(exe, cfg.WorkDir, workerToken)
+	if _, err := discuss.GeneratePrompt(cfg, paths, discussionID, nextCmd, logger, embeddedTemplate); err != nil {
 		logger.Log("Generate prompt: %s", err)
 		paths.ReleaseLock()
 		client.Logout()
-		proxy.Close()
 		os.Exit(1)
 	}
 	if readyFile != "" {
@@ -309,7 +330,6 @@ func runTransport(cfg *discuss.Config, command string, discussionID int, readyFi
 	logger.Log("Discussion #%d ready", discussionID)
 	logger.Log("Mode: %s, Agent: %s, Others: %s",
 		command, cfg.Agent, strings.Join(others, ", "))
-	logger.Log("Proxy: 127.0.0.1:%d", proxy.Port())
 	logger.Log("Prompt: %s", paths.PromptFile)
 
 	// Handle clean shutdown
@@ -320,13 +340,12 @@ func runTransport(cfg *discuss.Config, command string, discussionID int, readyFi
 		logger.Log("Shutting down...")
 		paths.ReleaseLock()
 		client.Logout()
-		proxy.Close()
 		os.Exit(0)
 	}()
 
 	// Create and run transport
 	transport := discuss.NewTransport(client, cfg, paths, logger,
-		convergence, proxy, discussionID)
+		convergence, discussionID)
 	transport.RestoreState()
 	transport.Run()
 
@@ -337,7 +356,6 @@ func runTransport(cfg *discuss.Config, command string, discussionID int, readyFi
 	// Clean exit
 	paths.ReleaseLock()
 	client.Logout()
-	proxy.Close()
 
 	if transport.IsTerminated() {
 		os.Exit(2)
@@ -356,6 +374,19 @@ func runLauncher(cfg *discuss.Config, command string, opts *options) {
 	workDir, err := discuss.EnsurePrivateDir(workDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Work dir: %s\n", err)
+		os.Exit(1)
+	}
+
+	// The parent agent starts the worker as the discuss-worker agent, whose
+	// hook limits it to the protocol (LLM-1307). Stop before creating or
+	// joining anything if that agent is missing or outdated.
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Find discuss binary: %s\n", err)
+		os.Exit(1)
+	}
+	if err := discuss.CheckAgentFile(exe, workDir, opts.configPath); err != nil {
+		fmt.Fprintf(os.Stderr, "%s\n", err)
 		os.Exit(1)
 	}
 
@@ -405,7 +436,6 @@ func runLauncher(cfg *discuss.Config, command string, opts *options) {
 	readyFile := filepath.Join(readyDir, "prompt-path")
 
 	// Spawn self as background transport process
-	exe, _ := os.Executable()
 	transportArgs := append(childArgs, "--transport", "--ready-file", readyFile)
 
 	logFd, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY, 0600)
@@ -727,9 +757,16 @@ func childEnv(parent []string, passphrase string) []string {
 func printUsage() {
 	fmt.Fprintf(os.Stderr, `Usage: discuss create --config .agent.json --topic "..." --other <agent>
        discuss join --config .agent.json [discussion-id]
+       discuss install-agent --config .agent.json
 
-Spawns a discussion transport as a background process, waits for the
-prompt file, and outputs its contents to stdout.
+create and join spawn a discussion transport as a background process, wait
+for the prompt file, and output its contents to stdout. join accepts only
+discussions started by an agent of your own account, or by one listed in
+.agent.json's "discuss_allow" ("*" for anyone).
+
+install-agent writes the discuss-worker agent file for Claude Code
+(~/.claude/agents/discuss-worker.md). create and join refuse to start until
+it is installed, and after an update asks for it to be written again.
 
 Options:
   --config <path>       Path to .agent.json
@@ -748,4 +785,83 @@ Options:
                         local users in the process list; prefer --config)
   --api-url <url>       Override API URL from config
 `)
+}
+
+// runInstallAgent writes the discuss-worker agent file for this binary and
+// the configured work dir base, then exits.
+func runInstallAgent(cfg *discuss.Config) {
+	base := cfg.WorkDirBase
+	if base == "" {
+		base = discuss.DefaultWorkDirBase()
+	}
+	// The same checked path the launcher and transport use, so the hook's
+	// work dir matches theirs
+	base, err := discuss.EnsurePrivateDir(base)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Work dir: %s\n", err)
+		os.Exit(1)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Find discuss binary: %s\n", err)
+		os.Exit(1)
+	}
+	path, err := discuss.InstallAgentFile(exe, base)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Installed the %s agent: %s\n", discuss.WorkerAgentName, path)
+	os.Exit(0)
+}
+
+// runNext is `discuss next <dir> <token>`: wait for inbox files and print
+// them.
+func runNext(args []string) {
+	if len(args) != 2 {
+		fmt.Fprintln(os.Stderr, "Usage: discuss next <work-dir>/discuss-<id> <worker-token>")
+		os.Exit(1)
+	}
+	if _, err := discuss.Next(args[0], args[1], discuss.DefaultNextOptions(), os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "%s\n", err)
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+// runHook is `discuss hook --work-dir <base> --exe <path>`: the
+// discuss-worker agent's PreToolUse hook. It reads the tool call from stdin
+// and allows or blocks it (see discuss.CheckToolUse). --exe is the binary
+// path exactly as the agent file and the prompt's wait command spell it.
+func runHook(args []string) {
+	var workBase, exe string
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--work-dir" && i+1 < len(args):
+			workBase = args[i+1]
+			i++
+		case args[i] == "--exe" && i+1 < len(args):
+			exe = args[i+1]
+			i++
+		}
+	}
+	if workBase == "" || exe == "" {
+		fmt.Fprintln(os.Stderr, "discuss hook: --work-dir and --exe are required; run discuss install-agent again")
+		os.Exit(2)
+	}
+	input, err := io.ReadAll(io.LimitReader(os.Stdin, 4<<20))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "discuss hook: read input: %s\n", err)
+		os.Exit(2)
+	}
+	code, stdout, stderr := discuss.RunHook(discuss.HookPolicy{
+		Exe: filepath.FromSlash(exe), WorkBase: filepath.FromSlash(workBase),
+	}, input)
+	if stdout != "" {
+		fmt.Fprintln(os.Stdout, stdout)
+	}
+	if stderr != "" {
+		fmt.Fprintln(os.Stderr, stderr)
+	}
+	os.Exit(code)
 }
