@@ -174,3 +174,50 @@ func TestReadLine(t *testing.T) {
         }
     }
 }
+
+// A name that was a regular file at the scan but is a link when it is opened
+// (here: a link to another session in the same folder, which os.Root alone
+// would follow) is refused, not read.
+func TestPreprocessSessionRefusesSwappedEntry(t *testing.T) {
+    dir := t.TempDir()
+    write(t, filepath.Join(dir, "other.jsonl"), sessionLine("inside text"))
+    if err := os.Symlink("other.jsonl", filepath.Join(dir, sessionLinkIn+".jsonl")); err != nil {
+        t.Skipf("cannot make a file link here: %v", err)
+    }
+    root, err := os.OpenRoot(dir)
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer root.Close()
+
+    messages, _, err := preprocessSession(root, sessionLinkIn+".jsonl", "agent", "user")
+    if err == nil {
+        t.Errorf("read through the link: %+v", messages)
+    }
+    // The file the link leads to reads as before.
+    if messages, _, err := preprocessSession(root, "other.jsonl", "agent", "user"); err != nil || len(messages) != 1 {
+        t.Errorf("other.jsonl: %+v %v", messages, err)
+    }
+}
+
+// A session whose kept text passes the cap is refused (not uploaded), and
+// the sessions under it still upload.
+func TestConversationSyncRefusesTooMuchText(t *testing.T) {
+    old := maxSessionTextBytes
+    maxSessionTextBytes = 100
+    defer func() { maxSessionTextBytes = old }()
+
+    projectDir := t.TempDir()
+    write(t, filepath.Join(projectDir, sessionPlain+".jsonl"), sessionLine("short"))
+    write(t, filepath.Join(projectDir, sessionBig+".jsonl"),
+        sessionLine(strings.Repeat("a", 60))+sessionLine(strings.Repeat("b", 60)))
+
+    offered, uploaded := syncConversations(t, projectDir)
+
+    if len(offered) != 2 {
+        t.Errorf("offered %v, want both", offered)
+    }
+    if len(uploaded) != 1 || !strings.Contains(uploaded[0], "short") {
+        t.Errorf("uploaded %q, want only the short session", uploaded)
+    }
+}

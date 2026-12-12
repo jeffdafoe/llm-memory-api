@@ -16,14 +16,17 @@ import (
 
 var uuidRegex = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
-// Caps on what conversation sync reads. A session file larger than
-// maxSessionFileBytes is skipped (the largest real sessions are around
-// 100 MB), and a single line longer than maxSessionLineBytes (a huge tool
-// result; never conversation text) is dropped. Variables so tests can lower
-// them.
+// Caps on what conversation sync reads and holds. A session file larger
+// than maxSessionFileBytes is skipped (the largest real sessions are around
+// 100 MB). A single line longer than maxSessionLineBytes is dropped, with a
+// note on stderr: in practice a huge tool result. A session whose kept text
+// passes maxSessionTextBytes is refused: the server takes a JSON body of at
+// most 5 MiB (httpapi.MaxBodyBytes), so it could not be uploaded anyway.
+// Variables so tests can lower them.
 var (
     maxSessionFileBytes int64 = 1 << 30
     maxSessionLineBytes       = 64 << 20
+    maxSessionTextBytes       = 5 << 20
 )
 
 // ConversationSync runs Phase 2: upload Claude Code session logs.
@@ -272,34 +275,62 @@ type contentBlock struct {
 // entries. It also returns the file size it read up to, for the upload's
 // metadata (the server compares it to find sessions that grew).
 func preprocessSession(root *os.Root, name string, agentName string, userName string) ([]message, int64, error) {
-    f, err := root.Open(name)
+    // The scan listed only regular files, but the name could have been
+    // replaced since, by a link or a FIFO. A Root keeps the open inside the
+    // folder but follows a link that stays in it, and opening a FIFO blocks.
+    // So: the name itself (not what it leads to) must be a regular file,
+    // the open does not block (sessionOpenFlags), and the file opened must
+    // be the one that was checked.
+    checked, err := root.Lstat(name)
+    if err != nil {
+        return nil, 0, err
+    }
+    if !checked.Mode().IsRegular() {
+        return nil, 0, fmt.Errorf("not a regular file")
+    }
+    f, err := root.OpenFile(name, sessionOpenFlags, 0)
     if err != nil {
         return nil, 0, err
     }
     defer f.Close()
-
-    // The scan listed only regular files, but the name could have been
-    // replaced since; the Root still keeps the open inside the folder.
     info, err := f.Stat()
     if err != nil {
         return nil, 0, err
     }
-    if !info.Mode().IsRegular() {
-        return nil, 0, fmt.Errorf("not a regular file")
+    if !info.Mode().IsRegular() || !os.SameFile(checked, info) {
+        return nil, 0, fmt.Errorf("replaced while it was being opened")
     }
     if info.Size() > maxSessionFileBytes {
         return nil, 0, fmt.Errorf("too large (%d bytes, at most %d)", info.Size(), maxSessionFileBytes)
     }
 
     var messages []message
+    textBytes := 0
+    droppedLines := 0
+    // Kept text over the cap cannot be uploaded (the server takes a body of
+    // at most 5 MiB), so the session is refused rather than held in memory.
+    keep := func(speaker string, ts time.Time, text string) error {
+        if text == "" {
+            return nil
+        }
+        textBytes += len(text)
+        if textBytes > maxSessionTextBytes {
+            return fmt.Errorf("conversation text over %d bytes, more than one upload can hold", maxSessionTextBytes)
+        }
+        messages = append(messages, message{Timestamp: ts, Speaker: speaker, Text: text})
+        return nil
+    }
     // Read no further than the size at open. A session still being written
     // keeps growing; its later lines go up on the next sync, as a stale
     // session, since the size sent here is this one.
     reader := bufio.NewReader(io.LimitReader(f, info.Size()))
 
     for {
-        // A line over the cap comes back empty and is skipped.
-        line, _, err := readLine(reader, maxSessionLineBytes)
+        // A line over the cap comes back empty and is skipped, and counted.
+        line, tooLong, err := readLine(reader, maxSessionLineBytes)
+        if tooLong {
+            droppedLines++
+        }
         if len(line) > 0 {
             // Trim trailing newline/carriage return
             line = bytes.TrimRight(line, "\r\n")
@@ -309,28 +340,17 @@ func preprocessSession(root *os.Root, name string, agentName string, userName st
                 if jsonErr := json.Unmarshal(line, &entry); jsonErr == nil {
                     ts := parseTimestamp(entry.Timestamp)
 
+                    var keepErr error
                     switch entry.Type {
                     case "user":
-                        text := extractUserText(entry.Message)
-                        if text != "" {
-                            messages = append(messages, message{
-                                Timestamp: ts,
-                                Speaker:   userName,
-                                Text:      text,
-                            })
-                        }
-
+                        keepErr = keep(userName, ts, extractUserText(entry.Message))
                     case "assistant":
-                        text := extractAssistantText(entry.Message)
-                        if text != "" {
-                            messages = append(messages, message{
-                                Timestamp: ts,
-                                Speaker:   agentName,
-                                Text:      text,
-                            })
-                        }
+                        keepErr = keep(agentName, ts, extractAssistantText(entry.Message))
                     }
                     // Skip progress, system, queue-operation entries
+                    if keepErr != nil {
+                        return nil, 0, keepErr
+                    }
                 }
                 // Skip malformed JSON lines silently
             }
@@ -343,6 +363,9 @@ func preprocessSession(root *os.Root, name string, agentName string, userName st
         }
     }
 
+    if droppedLines > 0 {
+        fmt.Fprintf(os.Stderr, "  CONV NOTE %s: dropped %d line(s) over %d bytes\n", name, droppedLines, maxSessionLineBytes)
+    }
     return messages, info.Size(), nil
 }
 
