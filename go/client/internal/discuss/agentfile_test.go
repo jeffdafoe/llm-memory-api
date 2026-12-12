@@ -28,7 +28,7 @@ func TestAgentFileInstallAndCheck(t *testing.T) {
 	}
 	// An edited file (say, tools widened) is refused
 	data, _ := os.ReadFile(path)
-	os.WriteFile(path, []byte(strings.Replace(string(data), "tools: Bash, Read, Write", "tools: Bash, Read, Write, WebFetch", 1)), 0644)
+	os.WriteFile(path, []byte(strings.Replace(string(data), "tools: Bash, Write", "tools: Bash, Read, Write, WebFetch", 1)), 0644)
 	if CheckAgentFile(exe, base, "") == nil {
 		t.Error("edited agent file accepted")
 	}
@@ -38,9 +38,9 @@ func TestAgentFileContent(t *testing.T) {
 	got := AgentFileContent("C:/dev/bin/discuss.exe", "C:/tmp/llm")
 	for _, want := range []string{
 		"name: discuss-worker\n",
-		"tools: Bash, Read, Write\n",
+		"tools: Bash, Write\n",
 		"    - matcher: \"*\"\n",
-		`command: "'C:/dev/bin/discuss.exe' hook --work-dir 'C:/tmp/llm'"`,
+		`command: "'C:/dev/bin/discuss.exe' hook --work-dir 'C:/tmp/llm' --exe 'C:/dev/bin/discuss.exe'"`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("agent file lacks %q:\n%s", want, got)

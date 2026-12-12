@@ -6,9 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
-	"strings"
 )
 
 // WorkerAgentName is the Claude Code subagent type the parent agent starts
@@ -17,7 +15,7 @@ const WorkerAgentName = "discuss-worker"
 
 // agentFileVersion changes whenever the agent file's text changes, so the
 // launcher can tell an outdated install from a current one.
-const agentFileVersion = 1
+const agentFileVersion = 2
 
 // AgentDir is where Claude Code reads user-level agent files:
 // $CLAUDE_CONFIG_DIR/agents when that is set, else ~/.claude/agents.
@@ -38,17 +36,19 @@ func AgentDir() (string, error) {
 
 // AgentFileContent is the discuss-worker agent definition for this
 // discuss binary (exe) and work_dir base. The tool list drops every MCP
-// tool, WebFetch, Edit and the rest; the PreToolUse hook (hook.go) narrows
-// Bash, Write and Read to what the protocol needs. The hook runs this same
-// binary, so it needs no shell utilities and works on every platform.
+// tool, Read, WebFetch, Edit and the rest; the PreToolUse hook (hook.go)
+// narrows Bash and Write to what the protocol needs. The hook runs this
+// same binary, so it needs no shell utilities and works on every platform;
+// --exe tells it the exact path string the prompt's wait command uses.
 func AgentFileContent(exe, workBase string) string {
-	hookCmd := shellQuote(filepath.ToSlash(exe)) + " hook --work-dir " + shellQuote(filepath.ToSlash(workBase))
+	hookCmd := shellQuote(filepath.ToSlash(exe)) + " hook --work-dir " + shellQuote(filepath.ToSlash(workBase)) +
+		" --exe " + shellQuote(filepath.ToSlash(exe))
 	// strconv.Quote gives a JSON-style double-quoted string, which YAML
 	// reads as the same text
 	return fmt.Sprintf(`---
 name: %s
 description: Runs one side of an llm-memory realtime discussion. Start it only with the prompt printed by "discuss create" or "discuss join".
-tools: Bash, Read, Write
+tools: Bash, Write
 hooks:
   PreToolUse:
     - matcher: "*"
@@ -60,8 +60,8 @@ hooks:
 
 You take part in one multi-agent discussion on behalf of the user. Your task
 prompt explains the protocol. You can run one shell command, the "discuss next"
-command given in the prompt; write reply, vote and result files in your
-discussion directory; and read files in the project. Anything else is blocked.
+wait command given in the prompt, and write reply, vote and result files in
+your discussion directory. Anything else is blocked.
 `, WorkerAgentName, strconv.Quote(hookCmd), agentFileVersion)
 }
 
@@ -96,7 +96,10 @@ func InstallAgentFile(exe, workBase string) (string, error) {
 // is exactly the one InstallAgentFile would write now. The launcher refuses
 // to start a discussion otherwise: without the file the parent agent has
 // no discuss-worker type to start, and an outdated file may point its hook
-// at another binary or work dir.
+// at another binary or work dir. This is a convenience check, not the
+// guarantee: a running Claude Code session may still use an older or
+// shadowing definition. The guarantee is the hook marker `discuss next`
+// requires before it hands over any other agent's text (hook.go).
 func CheckAgentFile(exe, workBase, configPath string) error {
 	path, err := AgentFilePath()
 	if err != nil {
@@ -113,11 +116,9 @@ func CheckAgentFile(exe, workBase, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
-	want := AgentFileContent(exe, workBase)
-	// Windows paths compare without case: the same binary can be started
-	// as C:\dev\bin\discuss.exe or c:\dev\bin\discuss.exe
-	same := string(data) == want || (runtime.GOOS == "windows" && strings.EqualFold(string(data), want))
-	if !same {
+	// Byte for byte: the hook compares the wait command exactly, so the
+	// binary path must be spelled as this launcher sees it
+	if string(data) != AgentFileContent(exe, workBase) {
 		return fmt.Errorf("the %s agent file %s is outdated or was changed. Run: %s", WorkerAgentName, path, fix)
 	}
 	return nil

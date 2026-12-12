@@ -34,8 +34,8 @@ func TestCheckInviter(t *testing.T) {
 			if (err == nil) != c.ok {
 				t.Fatalf("CheckInviter = %v, want ok=%v", err, c.ok)
 			}
-			if err != nil && !strings.Contains(err.Error(), "discuss_allow") {
-				t.Errorf("error does not say how to allow the creator: %v", err)
+			if err != nil && strings.Contains(err.Error(), "discuss_allow") {
+				t.Errorf("refusal tells the agent how to undo it: %v", err)
 			}
 		})
 	}

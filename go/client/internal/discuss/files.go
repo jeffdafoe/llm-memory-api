@@ -133,6 +133,10 @@ func (p *Paths) InboxFileExists(filename string) bool {
 	return err == nil
 }
 
+// outboxSettle is how long an outbox file must stay unchanged before the
+// transport takes it (a variable so tests can shorten it).
+var outboxSettle = time.Second
+
 // OutboxItem is one file the worker wrote to outbox/: a chat message
 // (*.txt) or an action (*.json, see actions.go).
 type OutboxItem struct {
@@ -146,9 +150,11 @@ type OutboxItem struct {
 // before a vote written as 005.json. Empty messages are dropped. ok is
 // false when the outbox holds nothing to send.
 //
-// The worker can't write a file in one step any more than the transport
-// can; an editor tool writes the whole file at once, though, and a file
-// that does not parse is reported back to the worker (see runAction).
+// The worker has no way to write a file and rename it into place, so a
+// file it is still writing could be read half-done (or empty, and dropped).
+// A file is therefore taken only once it has not changed for outboxSettle;
+// a younger one, and every file after it, waits for the next cycle so the
+// order holds.
 func (p *Paths) NextOutboxItem() (item OutboxItem, ok bool) {
 	entries, err := os.ReadDir(p.Outbox)
 	if err != nil {
@@ -165,6 +171,9 @@ func (p *Paths) NextOutboxItem() (item OutboxItem, ok bool) {
 
 	for _, f := range files {
 		path := filepath.Join(p.Outbox, f)
+		if info, err := os.Lstat(path); err != nil || time.Since(info.ModTime()) < outboxSettle {
+			return OutboxItem{}, false
+		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue

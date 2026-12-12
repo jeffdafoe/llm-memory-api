@@ -62,6 +62,14 @@ func (t *Transport) runAction(item OutboxItem) (concluded bool) {
 		}
 		report(fmt.Sprintf("[RESULT] Vote #%d proposed. Cast your own ballot with a vote_cast action.", id))
 	case "vote_cast":
+		// Only votes this transport learned of through this discussion
+		// (its pending votes, or one it proposed). The server would accept
+		// any vote of any discussion the agent has joined; the worker is
+		// confined to this one.
+		if !t.seenVoteIDs[a.VoteID] {
+			report(fmt.Sprintf("[ERROR] outbox/%s: vote #%d is not a vote of this discussion.", item.Name, a.VoteID))
+			return false
+		}
 		if err := t.castVote(a); err != nil {
 			report(t.actionError(item.Name, err))
 			return false
@@ -111,7 +119,7 @@ func (t *Transport) proposeVote(a workerAction) (int, error) {
 			"discussion_id": t.discussionID,
 		}, &pending); err == nil {
 			for _, v := range pending.OpenVotes {
-				if v.Type != "conclude" {
+				if v.Type != "conclude" || v.DiscussionID != t.discussionID {
 					continue
 				}
 				t.logger.Log("Found existing conclude vote #%d, casting yes instead of proposing", v.ID)
@@ -218,8 +226,12 @@ func (t *Transport) checkWatchedVotes() {
 		// Track rejected conclude votes for convergence detection
 		choices := make(map[int]bool)
 		var lines []string
+		yes := 0
 		for _, b := range result.Ballots {
 			choices[b.Choice] = true
+			if b.Choice == 1 {
+				yes++
+			}
 			reason := ""
 			if b.Reason != "" {
 				reason = ": " + b.Reason
@@ -230,9 +242,18 @@ func (t *Transport) checkWatchedVotes() {
 			t.convergence.TrackConcludeRejected()
 		}
 
+		// The server records only that a vote closed, not whether it
+		// passed, so the notice gives the tally. A conclude vote that
+		// passed ends the discussion on the server; check that at once
+		// rather than at the next periodic status check.
+		outcome := ""
+		if result.Vote.Type == "conclude" {
+			outcome = " If it passed, the discussion is over and the wait command will answer DONE."
+			t.statusCheckCounter = statusCheckInterval
+		}
 		// Ballot reasons and the question are other agents' text: fenced
-		notice := fmt.Sprintf("[VOTE RESULT] Vote #%d (%s, %s) is %s.\n%s",
-			id, SingleLine(result.Vote.Type), SingleLine(result.Vote.Threshold), SingleLine(result.Vote.Status),
+		notice := fmt.Sprintf("[VOTE RESULT] Vote #%d (%s, threshold %s) closed: %d of %d ballots chose 1.%s\n%s",
+			id, SingleLine(result.Vote.Type), SingleLine(result.Vote.Threshold), yes, len(result.Ballots), outcome,
 			FenceUntrusted(t.cfg.DataTag, "vote question and ballots",
 				result.Vote.Question+"\n"+strings.Join(lines, "\n")))
 		t.paths.WriteInboxFile(fmt.Sprintf("vote-result-%d.txt", id), notice)

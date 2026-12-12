@@ -113,8 +113,10 @@ func (t *Transport) Run() error {
 			if msg, ok := t.paths.CheckOutbox(); ok {
 				t.sendMessage(msg)
 			}
-			t.setStatus("DONE")
+			// done tells the worker to write result.md; give it the time
 			t.paths.WriteDone("timeout")
+			t.waitForResult()
+			t.setStatus("DONE")
 			return nil
 		}
 
@@ -171,8 +173,9 @@ func (t *Transport) Run() error {
 		result := t.convergence.Check(t.client, t.discussionID, t.cfg.Agent)
 		if result == "terminate" {
 			t.logger.Log("Convergence termination — exiting transport loop")
-			t.waitForResult()
+			// done first: it is the worker's signal to write result.md
 			t.paths.WriteDone("terminated")
+			t.waitForResult()
 			t.setStatus("TERMINATED")
 			return nil
 		}
@@ -358,14 +361,7 @@ func (t *Transport) ackMessages(ids []int) {
 // --- Vote polling ---
 
 func (t *Transport) checkPendingVotes() {
-	var resp struct {
-		OpenVotes []struct {
-			ID        int    `json:"id"`
-			Type      string `json:"type"`
-			Threshold string `json:"threshold"`
-			Question  string `json:"question"`
-		} `json:"open_votes"`
-	}
+	var resp pendingResponse
 	err := t.client.Post("/discussion/pending", map[string]interface{}{
 		"agent":         t.cfg.Agent,
 		"discussion_id": t.discussionID,
@@ -376,7 +372,9 @@ func (t *Transport) checkPendingVotes() {
 	}
 
 	for _, vote := range resp.OpenVotes {
-		if t.seenVoteIDs[vote.ID] {
+		// /discussion/pending also lists open votes of the agent's async
+		// discussions; only this discussion's belong to this worker
+		if vote.DiscussionID != t.discussionID || t.seenVoteIDs[vote.ID] {
 			continue
 		}
 		t.seenVoteIDs[vote.ID] = true
@@ -457,13 +455,14 @@ func (t *Transport) checkServerStatus() bool {
 }
 
 // finish tells the worker the discussion is over (status is "concluded"
-// or "cancelled"), gives it time to write result.md, then writes the done
-// file, which makes the worker's next `discuss next` answer DONE.
+// or "cancelled") and writes the done file at once, so the worker's next
+// `discuss next` hands over the notice and then answers DONE, which is the
+// worker's signal to write result.md. Only then does it wait for that file.
 func (t *Transport) finish(status string) {
 	notice := fmt.Sprintf("[SYSTEM] This discussion has been %s. Please wrap up and write your result file.", status)
 	t.paths.WriteInboxFile(fmt.Sprintf("%s.txt", status), notice)
-	t.waitForResult()
 	t.paths.WriteDone(status)
+	t.waitForResult()
 	t.setStatus("DONE")
 }
 

@@ -1,8 +1,11 @@
 package discuss
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A vote_cast action file becomes the API call, as the agent, and the
@@ -11,6 +14,7 @@ func TestActionVoteCast(t *testing.T) {
 	tr, fake := newTestTransport(t, routes(map[string]string{
 		"/discussion/vote/cast": `{"vote_status":"open"}`,
 	}))
+	tr.seenVoteIDs[3] = true // announced to the worker by checkPendingVotes
 	writeOutbox(t, tr, "001.json", `{"action":"vote_cast","vote_id":3,"choice":1,"reason":"fine"}`)
 	item, ok := tr.paths.NextOutboxItem()
 	if !ok || !item.Action {
@@ -30,6 +34,53 @@ func TestActionVoteCast(t *testing.T) {
 	}
 	if !tr.watchedVotes[3] {
 		t.Error("cast vote is not watched for its result")
+	}
+}
+
+// A ballot on a vote this discussion never announced is refused before
+// any API call: the worker is confined to its own discussion's votes, and
+// /discussion/pending's votes of other (async) discussions are not
+// announced at all.
+func TestActionVoteCastOnlyThisDiscussion(t *testing.T) {
+	tr, fake := newTestTransport(t, routes(map[string]string{
+		"/discussion/pending": `{"open_votes":[{"id":40,"discussion_id":99,"type":"general","question":"other"},
+			{"id":41,"discussion_id":7,"type":"general","question":"ours"}]}`,
+		"/discussion/vote/cast": `{"vote_status":"open"}`,
+	}))
+	tr.checkPendingVotes()
+	if inboxText(t, tr, "vote-pending-40.txt") != "" || inboxText(t, tr, "vote-pending-41.txt") == "" {
+		t.Fatalf("pending notices: %v", tr.paths.ReadInboxFiles())
+	}
+	writeOutbox(t, tr, "001.json", `{"action":"vote_cast","vote_id":40,"choice":1}`)
+	item, _ := tr.paths.NextOutboxItem()
+	tr.runAction(item)
+	if fake.Called("/discussion/vote/cast") {
+		t.Fatal("cast a ballot on another discussion's vote")
+	}
+	if got := inboxText(t, tr, "action-001.txt"); !strings.Contains(got, "not a vote of this discussion") {
+		t.Errorf("result = %q", got)
+	}
+	writeOutbox(t, tr, "002.json", `{"action":"vote_cast","vote_id":41,"choice":1}`)
+	item, _ = tr.paths.NextOutboxItem()
+	tr.runAction(item)
+	if !fake.Called("/discussion/vote/cast") {
+		t.Error("ballot on this discussion's vote not cast")
+	}
+}
+
+// A file the worker may still be writing is left alone, and so is every
+// file after it, so nothing half-written is sent or dropped.
+func TestOutboxSettles(t *testing.T) {
+	tr, _ := newTestTransport(t, always200)
+	outboxSettle = time.Hour
+	writeOutbox(t, tr, "001.txt", "partial mess")
+	if _, ok := tr.paths.NextOutboxItem(); ok {
+		t.Fatal("took a file that was just written")
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	os.Chtimes(filepath.Join(tr.paths.Outbox, "001.txt"), old, old)
+	if item, ok := tr.paths.NextOutboxItem(); !ok || item.Content != "partial mess" {
+		t.Fatalf("settled file not taken: %+v %v", item, ok)
 	}
 }
 
@@ -121,6 +172,29 @@ func TestActionConclude(t *testing.T) {
 	if !tr.paths.IsDone() {
 		t.Fatal("no done file after conclude")
 	}
+}
+
+// finish writes done before it waits for result.md: done is what tells
+// the worker to write result.md, so waiting first would stall until the
+// result timeout.
+func TestFinishSignalsDoneBeforeWaiting(t *testing.T) {
+	tr, _ := newTestTransport(t, always200)
+	tr.cfg.ResultTimeout = 30
+	finished := make(chan struct{})
+	go func() { tr.finish("concluded"); close(finished) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !tr.paths.IsDone() {
+		if time.Now().After(deadline) {
+			t.Fatal("finish waited for result.md before writing done")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	os.WriteFile(tr.paths.ResultFile, []byte("summary"), 0600)
+	select {
+	case <-finished:
+	case <-time.After(10 * time.Second):
+		t.Fatal("finish did not return once result.md was written")
+	}
 	if got := inboxText(t, tr, "concluded.txt"); !strings.Contains(got, "write your result file") {
 		t.Errorf("worker not told to write result.md: %q", got)
 	}
@@ -136,7 +210,8 @@ func TestCheckWatchedVotesReportsResult(t *testing.T) {
 	tr.watchedVotes[4] = true
 	tr.checkWatchedVotes()
 	got := inboxText(t, tr, "vote-result-4.txt")
-	if !strings.Contains(got, "[VOTE RESULT] Vote #4") || strings.Count(got, "</untrusted-f00dfeed>") != 1 {
+	if !strings.Contains(got, "[VOTE RESULT] Vote #4") || !strings.Contains(got, "1 of 2 ballots chose 1") ||
+		strings.Count(got, "</untrusted-f00dfeed>") != 1 {
 		t.Fatalf("vote result not reported, or the fence was broken: %q", got)
 	}
 	if tr.watchedVotes[4] {

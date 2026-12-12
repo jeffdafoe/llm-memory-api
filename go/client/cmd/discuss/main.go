@@ -819,24 +819,24 @@ func runNext(args []string) {
 	os.Exit(0)
 }
 
-// runHook is `discuss hook --work-dir <base>`: the discuss-worker agent's
-// PreToolUse hook. It reads the tool call from stdin and allows or blocks
-// it (see discuss.CheckToolUse).
+// runHook is `discuss hook --work-dir <base> --exe <path>`: the
+// discuss-worker agent's PreToolUse hook. It reads the tool call from stdin
+// and allows or blocks it (see discuss.CheckToolUse). --exe is the binary
+// path exactly as the agent file and the prompt's wait command spell it.
 func runHook(args []string) {
-	var workBase string
+	var workBase, exe string
 	for i := 0; i < len(args); i++ {
-		if args[i] == "--work-dir" && i+1 < len(args) {
+		switch {
+		case args[i] == "--work-dir" && i+1 < len(args):
 			workBase = args[i+1]
+			i++
+		case args[i] == "--exe" && i+1 < len(args):
+			exe = args[i+1]
 			i++
 		}
 	}
-	if workBase == "" {
-		fmt.Fprintln(os.Stderr, "discuss hook: --work-dir is required")
-		os.Exit(2)
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "discuss hook: %s\n", err)
+	if workBase == "" || exe == "" {
+		fmt.Fprintln(os.Stderr, "discuss hook: --work-dir and --exe are required; run discuss install-agent again")
 		os.Exit(2)
 	}
 	input, err := io.ReadAll(io.LimitReader(os.Stdin, 4<<20))
@@ -845,7 +845,7 @@ func runHook(args []string) {
 		os.Exit(2)
 	}
 	code, stdout, stderr := discuss.RunHook(discuss.HookPolicy{
-		Exe: exe, WorkBase: filepath.FromSlash(workBase), Home: discuss.HomeDir(),
+		Exe: filepath.FromSlash(exe), WorkBase: filepath.FromSlash(workBase),
 	}, input)
 	if stdout != "" {
 		fmt.Fprintln(os.Stdout, stdout)

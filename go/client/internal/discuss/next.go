@@ -1,6 +1,7 @@
 package discuss
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -39,41 +40,71 @@ func DefaultNextOptions() NextOptions {
 // discussDirNameRe matches the per-discussion directory, "discuss-<id>".
 var discussDirNameRe = regexp.MustCompile(`^discuss-[0-9]+$`)
 
+// ErrNoHook is returned when `discuss next` runs without the
+// discuss-worker hook having allowed it just before.
+var ErrNoHook = errors.New("refusing: this wait command must run inside the discuss-worker agent, " +
+	"whose hook was not active. Stop and tell the user to run \"discuss install-agent\" and restart Claude Code")
+
 // Next is `discuss next <work-dir>`, the only shell command the worker may
 // run (LLM-1307; the discuss-worker agent's hook enforces it). It replaces
 // poll.sh, reading and deleting inbox files, and the proxy's /pending: it
 // waits until the transport has put something in inbox/, prints every
 // inbox file, deletes them (which tells the transport they were read), and
-// returns. Votes waiting for a ballot and vote results already arrive as
-// inbox files, so the worker needs nothing else to follow the discussion.
+// returns. The topic, votes waiting for a ballot and vote results all
+// arrive as inbox files, so the worker needs nothing else.
+//
+// It hands over nothing unless the hook just allowed this call (the marker
+// in hook.go): a worker running without the hook (another agent type, a
+// stale or shadowed definition) gets ErrNoHook and no text from other
+// agents. Files are read through an os.Root on the work dir, which refuses
+// symlinks that lead outside it.
 //
 // The first output line is one of the Next* results. Inbox files are
 // printed in name order, each after a "=== name ===" line; their text is
 // written by the transport, with other agents' words fenced as untrusted.
+// An inbox file is deleted only after its text was written out.
 func Next(workDir string, opts NextOptions, out io.Writer) (string, error) {
 	if !discussDirNameRe.MatchString(filepath.Base(filepath.Clean(workDir))) {
 		return "", fmt.Errorf("%s is not a discuss-<id> work directory", workDir)
 	}
-	if info, err := os.Stat(workDir); err != nil || !info.IsDir() {
+	if info, err := os.Lstat(workDir); err != nil || !info.IsDir() {
 		return "", fmt.Errorf("work directory %s not found", workDir)
 	}
+	root, err := os.OpenRoot(workDir)
+	if err != nil {
+		return "", fmt.Errorf("open %s: %w", workDir, err)
+	}
+	defer root.Close()
 	paths := InitPaths(workDir)
+
+	if !consumeHookMarker(root) {
+		logLine(paths, "next: refused, no hook marker")
+		return "", ErrNoHook
+	}
 	logLine(paths, "next: waiting")
 
 	waitStart := readWaitStart(paths)
 	deadline := time.Now().Add(opts.MaxWait)
 	for {
 		if files := paths.ReadInboxFiles(); len(files) > 0 {
-			fmt.Fprintln(out, NextNewMessages)
+			if _, err := fmt.Fprintln(out, NextNewMessages); err != nil {
+				return "", err
+			}
 			delivered := 0
 			for _, name := range files {
-				path := filepath.Join(paths.Inbox, name)
-				data, err := os.ReadFile(path)
+				rel := filepath.Join("inbox", name)
+				if info, err := root.Lstat(rel); err != nil || !info.Mode().IsRegular() {
+					continue
+				}
+				data, err := root.ReadFile(rel)
 				if err != nil {
 					continue
 				}
-				fmt.Fprintf(out, "=== %s ===\n%s\n\n", name, strings.TrimRight(string(data), "\n"))
-				os.Remove(path)
+				if _, err := fmt.Fprintf(out, "=== %s ===\n%s\n\n", name, strings.TrimRight(string(data), "\n")); err != nil {
+					// Not delivered: leave it (and the rest) for the next call
+					return "", err
+				}
+				root.Remove(rel)
 				delivered++
 			}
 			// The wait is over: the next WAITING streak starts afresh

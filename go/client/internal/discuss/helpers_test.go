@@ -72,6 +72,10 @@ func newTestTransport(t *testing.T, route func(path string) (int, string)) (*Tra
 	cfg.WorkDir = workDir
 	cfg.DataTag = "f00dfeed"
 	cfg.ResultTimeout = 0 // finish() must not wait for result.md in tests
+	// Take outbox files at once; TestOutboxSettles covers the delay
+	saved := outboxSettle
+	outboxSettle = 0
+	t.Cleanup(func() { outboxSettle = saved })
 	paths := InitPaths(workDir)
 	if err := paths.EnsureDirectories(); err != nil {
 		t.Fatal(err)

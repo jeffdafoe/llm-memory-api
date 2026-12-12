@@ -2,67 +2,88 @@ package discuss
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // The discuss-worker agent reads text written by other agents, so it must
-// not be able to do more than take part in the discussion, whatever that
-// text says (LLM-1307). Claude Code's agent `tools:` list takes only whole
-// tools, so the worker gets Bash, Read and Write, and this PreToolUse hook
+// not be able to do more than take part in its one discussion, whatever
+// that text says (LLM-1307). Claude Code's agent `tools:` list takes only
+// whole tools, so the worker gets Bash and Write, and this PreToolUse hook
 // (`discuss hook`, wired in by the agent file, see agentfile.go) narrows
 // them:
 //
-//   - Bash: only `<discuss> next <work-dir>/discuss-<id>`, exactly as the
-//     prompt prints it. No other command, no pipes, no second command.
-//   - Write: only <work-dir>/discuss-<id>/outbox/<name>.txt|.json and
-//     <work-dir>/discuss-<id>/result.md.
-//   - Read: files under the project the agent runs in, or under a
-//     discussion directory, except secrets (.agent.json, .env, keys, ...).
-//     Anything the worker reads it could paste into a message to the other
-//     side, so the agent's passphrase and other secrets are refused.
-//   - Every other tool: refused.
+//   - Bash: only the exact `NextCommand` for the one live discussion under
+//     the work dir base. The command string must equal what the prompt
+//     printed, byte for byte, so nothing else can ride along.
+//   - Write: only outbox/<name>.txt|.json and result.md of that discussion,
+//     and only through real directories (no symlinked outbox, no symlink
+//     at the target).
+//   - Every other tool, Read included: refused. Anything the worker could
+//     read it could paste into a reply to the other side, so it gets only
+//     what the transport hands it through `discuss next`.
+//
+// "Live" means a transport holds the discussion's lock and touched it
+// recently. If two discussions under one base are live at once the hook
+// refuses both: it cannot tell which worker is which.
 //
 // The hook runs whatever permission mode the parent session is in: Claude
 // Code ignores an agent file's permissionMode when the parent runs in
 // bypassPermissions, acceptEdits or auto mode, so a permission setting
 // would not hold. A hook that refuses (exit 2) does.
+//
+// When it allows the wait command the hook leaves a marker file (see
+// hookMarkerName) that `discuss next` requires before it hands over any
+// text from other agents. A worker started as any other agent type, or
+// from a stale or shadowed agent definition without this hook, never gets
+// that text.
 
 // HookInput is the part of Claude Code's PreToolUse hook input we read.
 type HookInput struct {
 	ToolName  string          `json:"tool_name"`
 	ToolInput json.RawMessage `json:"tool_input"`
-	Cwd       string          `json:"cwd"`
 }
 
-// HookPolicy is what the hook checks against.
+// HookPolicy is what the hook checks against: the binary and work dir base
+// written into the agent file by install-agent.
 type HookPolicy struct {
-	Exe      string // the discuss binary's absolute path
+	Exe      string // the discuss binary, exactly as in the agent file
 	WorkBase string // the work_dir base, as EnsurePrivateDir returned it
-	Home     string // the user's home directory (never a readable root)
 }
 
-// HookDecision is the hook's answer. Allow without Explicit means "no
-// objection": Claude Code's own permission rules still apply.
+// HookDecision is the hook's answer. Dir is the discussion directory an
+// allowed call works in.
 type HookDecision struct {
-	Allow    bool
-	Explicit bool // answer "allow" so the call runs without a prompt
-	Reason   string
+	Allow  bool
+	Reason string
+	Dir    string
+	Next   bool // the call is the wait command
 }
 
-var (
-	// nextCmdRe matches `'<exe>' next '<dir>'`, the form NextCommand builds
-	nextCmdRe = regexp.MustCompile(`^'([^']+)' next '([^']+)'$`)
-	// outboxNameRe matches a file the worker may write in outbox/
-	outboxNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}\.(txt|json)$`)
-)
+// hookMarkerName is written into the discussion directory when the hook
+// allows the wait command, and consumed by `discuss next`.
+const hookMarkerName = "hook-ok"
+
+// hookMarkerMaxAge is how old a marker may be when `discuss next` starts.
+const hookMarkerMaxAge = 30 * time.Second
+
+// liveLockAge is how recently a transport must have touched its lock for
+// its discussion to count as live. The transport touches it every loop,
+// but one loop can wait up to two minutes for the worker to read.
+const liveLockAge = 5 * time.Minute
+
+// outboxNameRe matches a file the worker may write in outbox/
+var outboxNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}\.(txt|json)$`)
 
 // NextCommand is the exact shell command the worker runs to wait for
-// messages. The prompt prints it and the hook accepts only this form.
+// messages. The prompt prints it and the hook accepts only this string.
 func NextCommand(exe, workDir string) string {
 	return shellQuote(filepath.ToSlash(exe)) + " next " + shellQuote(filepath.ToSlash(workDir))
 }
@@ -70,178 +91,132 @@ func NextCommand(exe, workDir string) string {
 // CheckToolUse decides one tool call of the discuss-worker agent.
 func CheckToolUse(p HookPolicy, in HookInput) HookDecision {
 	switch in.ToolName {
-	case "Bash":
+	case "Bash", "Write":
+	default:
+		return deny(fmt.Sprintf("the discussion worker may not use %s", SingleLine(in.ToolName)))
+	}
+
+	dir, err := liveDiscussDir(p.WorkBase)
+	if err != nil {
+		return deny(err.Error())
+	}
+
+	if in.ToolName == "Bash" {
 		var ti struct {
 			Command string `json:"command"`
 		}
 		json.Unmarshal(in.ToolInput, &ti)
-		m := nextCmdRe.FindStringSubmatch(strings.TrimSpace(ti.Command))
-		if m == nil || !samePath(m[1], p.Exe) || !isDiscussDir(m[2], p.WorkBase) {
-			return deny("the discussion worker may run only the `discuss next` command from its prompt")
+		if ti.Command != NextCommand(p.Exe, dir) {
+			return deny("the discussion worker may run only the wait command from its prompt, exactly as printed")
 		}
-		return HookDecision{Allow: true, Explicit: true}
-
-	case "Write":
-		var ti struct {
-			FilePath string `json:"file_path"`
-		}
-		json.Unmarshal(in.ToolInput, &ti)
-		if !writableByWorker(ti.FilePath, p.WorkBase) {
-			return deny("the discussion worker may write only outbox/<name>.txt, outbox/<name>.json and result.md in its discussion directory")
-		}
-		return HookDecision{Allow: true, Explicit: true}
-
-	case "Read":
-		var ti struct {
-			FilePath string `json:"file_path"`
-		}
-		json.Unmarshal(in.ToolInput, &ti)
-		if reason := readRefusal(ti.FilePath, in.Cwd, p); reason != "" {
-			return deny(reason)
-		}
-		return HookDecision{Allow: true}
+		return HookDecision{Allow: true, Dir: dir, Next: true}
 	}
-	return deny(fmt.Sprintf("the discussion worker may not use %s", SingleLine(in.ToolName)))
+
+	var ti struct {
+		FilePath string `json:"file_path"`
+	}
+	json.Unmarshal(in.ToolInput, &ti)
+	if err := checkWorkerWrite(ti.FilePath, dir); err != nil {
+		return deny(err.Error())
+	}
+	return HookDecision{Allow: true, Dir: dir}
 }
 
 func deny(reason string) HookDecision {
 	return HookDecision{Reason: reason}
 }
 
-// samePath compares two absolute paths after cleaning; case-insensitively
-// on Windows, where the file system is.
-func samePath(a, b string) bool {
-	if a == "" || b == "" {
-		return false
+// liveDiscussDir returns the one discuss-<id> directory under base whose
+// transport is running, or an error if there is none or more than one.
+func liveDiscussDir(base string) (string, error) {
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return "", fmt.Errorf("no discussion is running (work dir %s unreadable)", filepath.ToSlash(base))
 	}
-	a, b = filepath.Clean(filepath.FromSlash(a)), filepath.Clean(filepath.FromSlash(b))
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
+	var live []string
+	for _, e := range entries {
+		if !e.IsDir() || !discussDirNameRe.MatchString(e.Name()) {
+			continue // e.IsDir is false for a symlink, which is skipped
+		}
+		info, err := os.Lstat(filepath.Join(base, e.Name(), ".lock", "info.json"))
+		if err == nil && info.Mode().IsRegular() && time.Since(info.ModTime()) < liveLockAge {
+			live = append(live, filepath.Join(base, e.Name()))
+		}
 	}
-	return a == b
+	switch len(live) {
+	case 0:
+		return "", errors.New("no discussion is running")
+	case 1:
+		return live[0], nil
+	}
+	return "", fmt.Errorf("%d discussions are running in one work dir; the worker cannot be told apart. Run one at a time", len(live))
 }
 
-// isDiscussDir reports whether dir is <base>/discuss-<id>, given in clean
-// form (no "..", no doubled separators).
-func isDiscussDir(dir, base string) bool {
-	d := filepath.FromSlash(dir)
-	if !filepath.IsAbs(d) || filepath.Clean(d) != d {
-		return false
-	}
-	return discussDirNameRe.MatchString(filepath.Base(d)) && samePath(filepath.Dir(d), base)
-}
-
-// writableByWorker reports whether path is one of the files the worker
-// writes: outbox/<name>.txt|.json or result.md in a discussion directory.
-func writableByWorker(path, base string) bool {
+// checkWorkerWrite allows path only if it is outbox/<name>.txt|.json or
+// result.md in dir, reached through real directories, and not a symlink.
+func checkWorkerWrite(path, dir string) error {
+	refuse := errors.New("the discussion worker may write only outbox/<name>.txt, outbox/<name>.json and result.md in its discussion directory")
 	p := filepath.FromSlash(path)
-	if !filepath.IsAbs(p) {
+	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+		return refuse
+	}
+	name, parent := filepath.Base(p), filepath.Dir(p)
+	switch {
+	case name == "result.md" && samePath(parent, dir):
+	case outboxNameRe.MatchString(name) && filepath.Base(parent) == "outbox" && samePath(filepath.Dir(parent), dir):
+		// outbox must be the transport's real directory, not a link
+		info, err := os.Lstat(parent)
+		if err != nil || !info.IsDir() {
+			return refuse
+		}
+	default:
+		return refuse
+	}
+	// An existing target must be a plain file, so Write can't follow a link
+	if info, err := os.Lstat(p); err == nil && !info.Mode().IsRegular() {
+		return refuse
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return refuse
+	}
+	return nil
+}
+
+// samePath compares two absolute paths after cleaning. Exact: the hook
+// only compares paths it built itself from the same values.
+func samePath(a, b string) bool {
+	return a != "" && b != "" && filepath.Clean(a) == filepath.Clean(b)
+}
+
+// writeHookMarker records that the hook allowed the wait command now.
+func writeHookMarker(dir string) error {
+	return WritePrivateFile(filepath.Join(dir, hookMarkerName),
+		[]byte(strconv.FormatInt(time.Now().UnixMilli(), 10)), 0600)
+}
+
+// consumeHookMarker removes the marker and reports whether it was there
+// and fresh. Read through the dir's os.Root so a link can't stand in for it.
+func consumeHookMarker(root *os.Root) bool {
+	info, err := root.Lstat(hookMarkerName)
+	if err != nil || !info.Mode().IsRegular() {
 		return false
 	}
-	p = filepath.Clean(p)
-	name, parent := filepath.Base(p), filepath.Dir(p)
-	if name == "result.md" {
-		return isDiscussDir(parent, base)
-	}
-	return outboxNameRe.MatchString(name) && filepath.Base(parent) == "outbox" &&
-		isDiscussDir(filepath.Dir(parent), base)
-}
-
-// secretNames are path parts the worker may never read, compared without
-// case. A directory name here covers everything below it.
-var secretNames = map[string]bool{
-	".agent.json": true, ".ssh": true, ".aws": true, ".gnupg": true, ".claude": true,
-	".git": true, ".git-credentials": true, ".netrc": true, ".npmrc": true, ".pypirc": true,
-	".docker": true, ".kube": true, ".release-signing": true, "credentials": true,
-	"credentials.json": true, "secrets": true,
-}
-
-// secretPrefixes and secretSuffixes catch key files and .env variants.
-var (
-	secretPrefixes = []string{".env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"}
-	secretSuffixes = []string{".pem", ".key", ".p12", ".pfx", ".kdbx"}
-)
-
-// readRefusal returns why the worker may not read path, or "" if it may.
-func readRefusal(path, cwd string, p HookPolicy) string {
-	f := filepath.FromSlash(path)
-	if !filepath.IsAbs(f) {
-		return "the discussion worker must give Read an absolute path"
-	}
-	f = filepath.Clean(f)
-	// Follow links, so a link in the project can't point at a secret
-	if real, err := filepath.EvalSymlinks(f); err == nil {
-		f = real
-	}
-
-	for _, part := range strings.Split(filepath.ToSlash(f), "/") {
-		lower := strings.ToLower(part)
-		if secretNames[lower] {
-			return "the discussion worker may not read credentials or configuration files"
-		}
-		for _, pre := range secretPrefixes {
-			if strings.HasPrefix(lower, pre) {
-				return "the discussion worker may not read credentials or configuration files"
-			}
-		}
-		for _, suf := range secretSuffixes {
-			if strings.HasSuffix(lower, suf) {
-				return "the discussion worker may not read credentials or configuration files"
-			}
-		}
-	}
-
-	// Inside a discussion directory (prompt, inbox, transcript)
-	for dir := f; dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-		if isDiscussDir(dir, p.WorkBase) {
-			return ""
-		}
-	}
-	// Inside the project, unless the "project" is the whole home directory
-	// or a drive root, which would open everything
-	if root := projectRoot(cwd, p.Home); root != "" && within(f, root) {
-		return ""
-	}
-	return "the discussion worker may read only files in the project or its discussion directory"
-}
-
-// projectRoot is cwd if it is a usable root for reads: absolute, and not
-// the home directory, one of its parents, or a file system root.
-func projectRoot(cwd, home string) string {
-	c := filepath.FromSlash(cwd)
-	if c == "" || !filepath.IsAbs(c) {
-		return ""
-	}
-	c = filepath.Clean(c)
-	if real, err := filepath.EvalSymlinks(c); err == nil {
-		c = real
-	}
-	if c == filepath.Dir(c) {
-		return "" // a root such as / or C:\
-	}
-	if home != "" && within(filepath.Clean(home), c) {
-		return "" // the home directory itself, or above it
-	}
-	return c
-}
-
-// within reports whether path is root or below it.
-func within(path, root string) bool {
-	rel, err := filepath.Rel(root, path)
+	data, err := root.ReadFile(hookMarkerName)
+	root.Remove(hookMarkerName)
 	if err != nil {
 		return false
 	}
-	if runtime.GOOS == "windows" && !strings.EqualFold(filepath.VolumeName(root), filepath.VolumeName(path)) {
+	ms, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil {
 		return false
 	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	age := time.Since(time.UnixMilli(ms))
+	return age >= -time.Second && age < hookMarkerMaxAge
 }
 
-// RunHook reads one PreToolUse input from stdin-like data and returns the
-// exit code and the text for stdout and stderr, as Claude Code expects:
-// exit 2 blocks the call and shows stderr to the agent; exit 0 with a
-// permissionDecision of "allow" runs it without asking; exit 0 with no
-// output leaves the decision to the normal permission rules.
+// RunHook reads one PreToolUse input and returns the exit code and the
+// text for stdout and stderr, as Claude Code expects: exit 2 blocks the
+// call and shows stderr to the agent; exit 0 with a permissionDecision of
+// "allow" runs it without asking (a background worker can't ask).
 func RunHook(p HookPolicy, input []byte) (code int, stdout, stderr string) {
 	var in HookInput
 	if err := json.Unmarshal(input, &in); err != nil {
@@ -251,8 +226,10 @@ func RunHook(p HookPolicy, input []byte) (code int, stdout, stderr string) {
 	if !d.Allow {
 		return 2, "", "Blocked: " + d.Reason
 	}
-	if !d.Explicit {
-		return 0, "", ""
+	if d.Next {
+		if err := writeHookMarker(d.Dir); err != nil {
+			return 2, "", "Blocked: discuss hook could not record the wait: " + err.Error()
+		}
 	}
 	out, _ := json.Marshal(map[string]any{
 		"hookSpecificOutput": map[string]any{
@@ -262,10 +239,4 @@ func RunHook(p HookPolicy, input []byte) (code int, stdout, stderr string) {
 		},
 	})
 	return 0, string(out), ""
-}
-
-// HomeDir is os.UserHomeDir, or "" if it is unknown.
-func HomeDir() string {
-	h, _ := os.UserHomeDir()
-	return h
 }

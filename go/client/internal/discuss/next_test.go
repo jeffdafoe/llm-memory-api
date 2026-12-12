@@ -2,6 +2,8 @@ package discuss
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -20,6 +22,16 @@ func newNextDir(t *testing.T) *Paths {
 	return paths
 }
 
+// nextWithHook runs Next as it runs after the hook allowed the call.
+func nextWithHook(t *testing.T, paths *Paths, opts NextOptions, out io.Writer) (string, error) {
+	t.Helper()
+	dir := filepath.Dir(paths.Inbox)
+	if err := writeHookMarker(dir); err != nil {
+		t.Fatal(err)
+	}
+	return Next(dir, opts, out)
+}
+
 var fastNext = NextOptions{MaxWait: 50 * time.Millisecond, IdleLimit: time.Hour, Poll: 10 * time.Millisecond}
 
 // next prints every inbox file and deletes it, which is how the transport
@@ -31,7 +43,7 @@ func TestNextDeliversAndDeletesInbox(t *testing.T) {
 	os.WriteFile(filepath.Join(paths.Inbox, "38.txt.tmp"), []byte("half"), 0600)
 
 	var out bytes.Buffer
-	status, err := Next(filepath.Dir(paths.Inbox), fastNext, &out)
+	status, err := nextWithHook(t, paths, fastNext, &out)
 	if err != nil || status != NextNewMessages {
 		t.Fatalf("status %q, %v", status, err)
 	}
@@ -50,13 +62,12 @@ func TestNextDeliversAndDeletesInbox(t *testing.T) {
 
 func TestNextDoneAndWaiting(t *testing.T) {
 	paths := newNextDir(t)
-	dir := filepath.Dir(paths.Inbox)
 	var out bytes.Buffer
-	if status, _ := Next(dir, fastNext, &out); status != NextWaiting {
+	if status, _ := nextWithHook(t, paths, fastNext, &out); status != NextWaiting {
 		t.Fatalf("empty inbox: %q", status)
 	}
 	paths.WriteDone("concluded")
-	if status, _ := Next(dir, fastNext, &out); status != NextDone {
+	if status, _ := nextWithHook(t, paths, fastNext, &out); status != NextDone {
 		t.Fatalf("after done: %q", status)
 	}
 }
@@ -71,7 +82,7 @@ func TestNextIdleTimeout(t *testing.T) {
 	opts := fastNext
 	opts.IdleLimit = 5 * time.Minute
 	var out bytes.Buffer
-	if status, _ := Next(filepath.Dir(paths.Inbox), opts, &out); status != NextIdleTimeout {
+	if status, _ := nextWithHook(t, paths, opts, &out); status != NextIdleTimeout {
 		t.Fatalf("status %q", status)
 	}
 	if !paths.IsIdleTimeout() {
@@ -83,5 +94,62 @@ func TestNextRefusesOtherDirs(t *testing.T) {
 	var out bytes.Buffer
 	if _, err := Next(t.TempDir(), fastNext, &out); err == nil {
 		t.Fatal("ran on a directory that is not discuss-<id>")
+	}
+}
+
+// Without the hook's marker (a worker that isn't the discuss-worker agent,
+// or one whose definition lacks the hook) next hands over nothing, and the
+// inbox stays for a worker that is.
+func TestNextRefusesWithoutHook(t *testing.T) {
+	paths := newNextDir(t)
+	paths.WriteInboxFile(TopicFileName, "From: transport\n\nhostile topic")
+	var out bytes.Buffer
+	if _, err := Next(filepath.Dir(paths.Inbox), fastNext, &out); !errors.Is(err, ErrNoHook) {
+		t.Fatalf("err = %v, want ErrNoHook", err)
+	}
+	if out.Len() != 0 || len(paths.ReadInboxFiles()) != 1 {
+		t.Fatalf("handed over text without the hook: %q", out.String())
+	}
+
+	// A stale marker (left from an earlier call) doesn't count either
+	dir := filepath.Dir(paths.Inbox)
+	writeHookMarker(dir)
+	old := time.Now().Add(-time.Hour).UnixMilli()
+	os.WriteFile(filepath.Join(dir, hookMarkerName), []byte(strconv.FormatInt(old, 10)), 0600)
+	if _, err := Next(dir, fastNext, &out); !errors.Is(err, ErrNoHook) {
+		t.Fatalf("stale marker accepted: %v", err)
+	}
+
+	// The marker is used up by one call
+	if status, _ := nextWithHook(t, paths, fastNext, &out); status != NextNewMessages {
+		t.Fatalf("with the hook: %q", status)
+	}
+	if _, err := Next(dir, fastNext, &out); !errors.Is(err, ErrNoHook) {
+		t.Fatal("one marker served two calls")
+	}
+}
+
+// failWriter accepts n writes, then fails.
+type failWriter struct{ n int }
+
+func (w *failWriter) Write(p []byte) (int, error) {
+	if w.n <= 0 {
+		return 0, errors.New("broken pipe")
+	}
+	w.n--
+	return len(p), nil
+}
+
+// A file whose text could not be written out is not deleted: deleting it
+// would tell the transport the worker had read it.
+func TestNextKeepsUndeliveredFiles(t *testing.T) {
+	paths := newNextDir(t)
+	paths.WriteInboxFile("37.txt", "first")
+	paths.WriteInboxFile("38.txt", "second")
+	if _, err := nextWithHook(t, paths, fastNext, &failWriter{n: 2}); err == nil {
+		t.Fatal("no error for a failed write")
+	}
+	if files := paths.ReadInboxFiles(); len(files) != 1 || files[0] != "38.txt" {
+		t.Fatalf("inbox after a failed write: %v (want only 38.txt left)", files)
 	}
 }

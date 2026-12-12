@@ -34,10 +34,11 @@ type pendingResponse struct {
 		CreatedBySameAccount *bool `json:"created_by_same_account"`
 	} `json:"invited_discussions"`
 	OpenVotes []struct {
-		ID        int    `json:"id"`
-		Type      string `json:"type"`
-		Threshold string `json:"threshold"`
-		Question  string `json:"question"`
+		ID           int    `json:"id"`
+		DiscussionID int    `json:"discussion_id"`
+		Type         string `json:"type"`
+		Threshold    string `json:"threshold"`
+		Question     string `json:"question"`
 	} `json:"open_votes"`
 }
 

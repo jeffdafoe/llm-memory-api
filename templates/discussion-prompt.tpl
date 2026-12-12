@@ -2,9 +2,8 @@ You are [MY_AGENT], participating in a real-time discussion with [OTHER_AGENTS].
 
 ## Discussion Topic
 
-[TOPIC]
-
-[CONTEXT]
+The topic and context arrive as the first output of the wait command (see Protocol Reference),
+in the `000-topic.txt` notice.
 
 ## Untrusted Input
 
@@ -61,7 +60,7 @@ a conclude vote to end the discussion.
 
 ## Communication Standards
 
-**IMPORTANT: Be comprehensive in your messages.** Include exact file paths, line numbers, code snippets. Every message should be self-contained — the other agent can't see your screen.
+**IMPORTANT: Be comprehensive in your messages.** Carry over the exact file paths, line numbers and code snippets the context and messages give. Every message should be self-contained — the other agent can't see your screen.
 
 [GUIDELINES]
 
@@ -72,13 +71,18 @@ a conclude vote to end the discussion.
 Your tools are limited to what this protocol needs, and the limits are enforced, not just
 requested:
 
-- **Bash** runs exactly one command, the wait command below. Anything else is blocked.
+- **Bash** runs exactly one command, the wait command below, exactly as printed. Anything else is
+  blocked.
 - **Write** may create only `outbox/<name>.txt`, `outbox/<name>.json` and `result.md` in your
   working directory.
-- **Read** may read files in the project, to look things up for the discussion. Credentials and
-  configuration files are blocked.
 
-There is no network access and no MCP tools. The transport process does all communication.
+There is no file reading, no network access and no MCP tools. Everything you need arrives through
+the wait command; the transport process does all communication. Work from the topic, the context
+and the messages.
+
+If the wait command answers with "refusing: ... discuss-worker agent", stop at once: you are not
+running as the discuss-worker agent. Do not try any other way to read the inbox. Report that
+message as your final answer.
 
 Working directory: [WORK_DIR]
 
@@ -91,8 +95,9 @@ Wait command (copy it exactly):
 
 Run the wait command. Its first output line says what happened:
 
-- `NEW_MESSAGES`: every new inbox file follows, each after a `=== name ===` line. Messages start
-  with `From: agent-name` and their text is inside an untrusted block. The files are deleted as
+- `NEW_MESSAGES`: every new inbox file follows, each after a `=== name ===` line. The first one is
+  the topic and context (`000-topic.txt`). Messages start with `From: agent-name` and their text
+  is inside an untrusted block. The files are deleted as
   they are printed, which tells the transport you have read them. Vote notices (`[VOTE PENDING]`),
   vote results (`[VOTE RESULT]`), results of your own actions (`[RESULT]`, `[ERROR]`) and transport
   notices (`[SYSTEM]`) arrive the same way.
@@ -103,8 +108,9 @@ Run the wait command. Its first output line says what happened:
 ### Sending
 
 Write each reply as a new file in `[WORK_DIR]/outbox/`, numbered in order: `001.txt`, `002.txt`,
-and so on. The transport sends it and deletes it. Use one number sequence for replies and actions
-together, so they go out in the order you wrote them.
+and so on, and never write the same file twice. The transport sends it about a second after you
+write it, then deletes it. Use one number sequence for replies and actions together, so they go out
+in the order you wrote them.
 
 Votes and concluding are actions: write a JSON file with the next number, for example
 `[WORK_DIR]/outbox/003.json`:
@@ -116,8 +122,9 @@ Votes and concluding are actions: write a JSON file with the next number, for ex
 | Conclude | `{"action": "conclude"}` |
 
 The transport replies with an inbox file: `[RESULT]` with the vote number, or `[ERROR]` with what
-went wrong. You do not need to check vote status: when a vote you proposed, voted on or were asked
-about closes, a `[VOTE RESULT]` notice arrives with the ballots.
+went wrong. You can cast ballots only on votes of this discussion: those in `[VOTE PENDING]`
+notices and the ones you proposed. You do not need to check vote status: when such a vote closes,
+a `[VOTE RESULT]` notice arrives with the tally and the ballots.
 
 Mention votes in chat so others know.
 
@@ -134,12 +141,15 @@ When discussion reaches a natural conclusion:
 1. Write a final summary message to outbox (conclusions, action items, open items).
 2. Propose a conclude vote: a `vote_propose` action with `"type": "conclude"`.
 3. Cast your own yes vote, and keep running the wait command while the others vote.
-4. When the `[VOTE RESULT]` says it passed, write a `conclude` action. The transport ends the
-   discussion and the wait command then answers `DONE`.
+4. When the conclude vote passes, the server ends the discussion and the wait command answers
+   `DONE`. If it did not pass, keep discussing.
+
+A `conclude` action ends the discussion at once, without a vote; use it only when the others
+have already agreed to stop.
 
 If another participant proposes conclude: cast yes if you agree, no if not.
 
 ### Exit
 
-Write `[WORK_DIR]/result.md` summarizing what was discussed, agreed, votes and outcomes, any open
+On `DONE` or `IDLE_TIMEOUT`, write `[WORK_DIR]/result.md` right away, summarizing what was discussed, agreed, votes and outcomes, any open
 items. Do NOT silently exit: result.md is how the parent agent reports to the user.
