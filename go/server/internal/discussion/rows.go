@@ -56,6 +56,10 @@ type DiscussionRow struct {
 type Discussion struct {
 	DiscussionRow
 	CreatedBy *string `json:"created_by"`
+	// CreatedBySameAccount is set only by the routes the discuss client
+	// reads before it joins (/discussion/pending, /discussion/status); see
+	// markSameAccount. Other responses leave it out.
+	CreatedBySameAccount *bool `json:"created_by_same_account,omitempty"`
 }
 
 func scanDiscussionRow(row pgx.Row, extra ...any) (DiscussionRow, error) {

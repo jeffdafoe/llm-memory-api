@@ -3,12 +3,14 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/auth"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/discussion"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/system"
@@ -336,5 +338,79 @@ func TestAgentMayVoteDB(t *testing.T) {
 		if err != nil || got != c.want {
 			t.Errorf("%+v: %v %v", c, got, err)
 		}
+	}
+}
+
+// /discussion/pending and /discussion/status say whether a discussion's
+// creator is on the caller's own account, so the discuss client can refuse
+// invites from anyone else's agents (LLM-1307). An agent's account is
+// actors.created_by; a signed-up account is its own.
+func TestDiscussionCreatedBySameAccountDB(t *testing.T) {
+	fx := newDiscussionFixture(t)
+	// bobs-agent (10) was made by bob; norma (2) is another account.
+	fx.exec(`INSERT INTO actors (id, name, created_by) VALUES (10, 'bobs-agent', 3)`)
+	fx.exec(`INSERT INTO discussions (id, topic, status, created_by_actor_id) VALUES
+	    (10, 'from bobs agent', 'waiting', 10), (11, 'from norma', 'waiting', 2)`)
+	fx.setParticipant(10, 3, "invited")
+	fx.setParticipant(11, 3, "invited")
+
+	code, body := fx.post("bob-token", "/discussion/pending", `{"agent":"bob"}`)
+	if code != 200 {
+		t.Fatalf("pending: %d %s", code, body)
+	}
+	var pending struct {
+		Invited []struct {
+			ID   int   `json:"id"`
+			Same *bool `json:"created_by_same_account"`
+		} `json:"invited_discussions"`
+	}
+	if err := json.Unmarshal([]byte(body), &pending); err != nil {
+		t.Fatal(err)
+	}
+	want := map[int]bool{10: true, 11: false}
+	if len(pending.Invited) != len(want) {
+		t.Fatalf("invited = %s", body)
+	}
+	for _, d := range pending.Invited {
+		if d.Same == nil || *d.Same != want[d.ID] {
+			t.Errorf("pending: discussion %d created_by_same_account = %v, want %v", d.ID, d.Same, want[d.ID])
+		}
+	}
+
+	for id, same := range map[int]bool{1: true, 10: true, 11: false} {
+		fx.want("bob-token", "/discussion/status", fmt.Sprintf(`{"discussion_id":%d}`, id), 200,
+			fmt.Sprintf(`"created_by_same_account":%v`, same))
+	}
+	// Seen from the other account, bobs-agent's discussion is foreign.
+	fx.setParticipant(10, 2, "invited")
+	fx.want("norma-token", "/discussion/status", `{"discussion_id":10}`, 200, `"created_by_same_account":false`)
+
+	// The same, asked by a delegated agent with its own session: a sibling
+	// agent (bobs-other, also made by bob) and the owner itself count as
+	// the same account; norma does not.
+	fx.exec(`INSERT INTO actors (id, name, created_by) VALUES (12, 'bobs-other', 3)`)
+	fx.exec(`INSERT INTO discussions (id, topic, status, created_by_actor_id) VALUES (12, 'from sibling', 'waiting', 12)`)
+	fx.addSession(10, auth.SessionKindAPI, "bobs-agent-token")
+	for _, id := range []int{1, 11, 12} {
+		fx.setParticipant(id, 10, "invited")
+	}
+	code, body = fx.post("bobs-agent-token", "/discussion/pending", `{"agent":"bobs-agent"}`)
+	if code != 200 {
+		t.Fatalf("pending as bobs-agent: %d %s", code, body)
+	}
+	pending.Invited = nil
+	if err := json.Unmarshal([]byte(body), &pending); err != nil {
+		t.Fatal(err)
+	}
+	want = map[int]bool{1: true, 11: false, 12: true}
+	if len(pending.Invited) != len(want) {
+		t.Fatalf("bobs-agent invited = %s", body)
+	}
+	for _, d := range pending.Invited {
+		if d.Same == nil || *d.Same != want[d.ID] {
+			t.Errorf("pending as bobs-agent: discussion %d created_by_same_account = %v, want %v", d.ID, d.Same, want[d.ID])
+		}
+		fx.want("bobs-agent-token", "/discussion/status", fmt.Sprintf(`{"discussion_id":%d}`, d.ID), 200,
+			fmt.Sprintf(`"created_by_same_account":%v`, want[d.ID]))
 	}
 }

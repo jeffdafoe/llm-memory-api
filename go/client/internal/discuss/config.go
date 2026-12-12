@@ -48,10 +48,16 @@ type Config struct {
 	WorkDirBase string // base directory (discuss-<id> appended)
 	WorkDir     string // full path including discuss-<id>
 
+	// DiscussAllow names agents of other accounts whose discussions this
+	// agent may join, from .agent.json's discuss_allow ("*" = anyone).
+	// Discussions created by the agent's own account need no entry; see
+	// CheckInviter (LLM-1307).
+	DiscussAllow []string
+
 	// Transport tuning
-	PollInterval      time.Duration
-	SendDelay         time.Duration
-	ResultTimeout     int // seconds to wait for result.md before shutdown
+	PollInterval  time.Duration
+	SendDelay     time.Duration
+	ResultTimeout int // seconds to wait for result.md before shutdown
 }
 
 // DefaultConfig returns a Config with sensible defaults.
@@ -82,6 +88,8 @@ func (c *Config) LoadAgentConfig(path string) error {
 		Passphrase string `json:"passphrase"`
 		APIURL     string `json:"api_url"`
 		WorkDir    string `json:"work_dir"`
+		// Optional list of other accounts' agents whose invites to accept
+		DiscussAllow []string `json:"discuss_allow"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("failed to parse config %s: %w", path, err)
@@ -100,6 +108,7 @@ func (c *Config) LoadAgentConfig(path string) error {
 	if c.WorkDirBase == "" && raw.WorkDir != "" {
 		c.WorkDirBase = raw.WorkDir
 	}
+	c.DiscussAllow = raw.DiscussAllow
 
 	return nil
 }

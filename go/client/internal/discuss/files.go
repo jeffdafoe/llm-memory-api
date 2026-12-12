@@ -1,10 +1,13 @@
 package discuss
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,25 +16,33 @@ import (
 
 // Paths holds all file/directory paths derived from the working directory.
 type Paths struct {
-	Inbox          string
-	Outbox         string
-	LogFile        string
-	StateFile      string
-	DoneFile       string
-	TranscriptFile string
+	Dir             string // the discuss-<id> working directory
+	Inbox           string
+	Outbox          string
+	LogFile         string
+	StateFile       string
+	DoneFile        string
+	TranscriptFile  string
 	IdleTimeoutFile string
-	PromptFile     string
-	PollScript     string
-	ProxyHeaderFile string // proxy token header, read by curl -H @file
-	LockDir        string
-	LockInfoFile   string
-	ResultFile     string
+	PromptFile      string
+	SubagentLog     string // written by `discuss next` for diagnostics
+	WaitStart       string // when the worker's current wait began; see Next
+	LockDir         string
+	LockInfoFile    string
+	ResultFile      string
+	// WorkerTokenFile holds this run's worker token, and WorkerDir is the
+	// worker-<token> directory holding the outbox and result.md the worker
+	// writes (see StartWorker). Empty until StartWorker runs.
+	WorkerTokenFile string
+	WorkerDir       string
 }
 
 // InitPaths creates a Paths struct from the working directory.
 func InitPaths(workDir string) *Paths {
 	lockDir := filepath.Join(workDir, ".lock")
 	return &Paths{
+		Dir:             workDir,
+		WorkerTokenFile: filepath.Join(workDir, "worker-token"),
 		Inbox:           filepath.Join(workDir, "inbox"),
 		Outbox:          filepath.Join(workDir, "outbox"),
 		LogFile:         filepath.Join(workDir, "conversation.log"),
@@ -40,8 +51,8 @@ func InitPaths(workDir string) *Paths {
 		TranscriptFile:  filepath.Join(workDir, "transcript.md"),
 		IdleTimeoutFile: filepath.Join(workDir, "idle-timeout"),
 		PromptFile:      filepath.Join(workDir, "prompt.txt"),
-		PollScript:      filepath.Join(workDir, "poll.sh"),
-		ProxyHeaderFile: filepath.Join(workDir, "proxy-headers"),
+		SubagentLog:     filepath.Join(workDir, "subagent.log"),
+		WaitStart:       filepath.Join(workDir, "wait-start"),
 		LockDir:         lockDir,
 		LockInfoFile:    filepath.Join(lockDir, "info.json"),
 		ResultFile:      filepath.Join(workDir, "result.md"),
@@ -74,11 +85,72 @@ func (p *Paths) CleanWorkDir() {
 	}
 
 	// Remove stale control/log files
-	staleFiles := []string{"done", "idle-timeout", "subagent.log", "conversation.log"}
+	staleFiles := []string{"done", "idle-timeout", "subagent.log", "conversation.log", "wait-start",
+		"worker-token", hookMarkerName,
+		// left by clients before LLM-1307
+		"poll.sh", "proxy-headers"}
 	workDir := filepath.Dir(p.LogFile)
 	for _, name := range staleFiles {
 		os.Remove(filepath.Join(workDir, name))
 	}
+}
+
+// workerTokenRe matches a worker token: 24 hex digits.
+var workerTokenRe = regexp.MustCompile(`^[0-9a-f]{24}$`)
+
+// StartWorker gives this run of the transport a new random worker token.
+// It removes the worker directories of earlier runs, creates
+// worker-<token>/outbox, points Outbox and ResultFile there, and writes the
+// token to worker-token for the hook and `discuss next`.
+//
+// The token binds a worker to one launch (LLM-1307): the prompt's wait
+// command and write paths carry it, and the hook allows only the live
+// discussion's current token. A worker left over from an earlier
+// discussion, or an earlier run of this one, knows only its old token and
+// is refused everything.
+func (p *Paths) StartWorker() (string, error) {
+	raw := make([]byte, 12)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("generate worker token: %w", err)
+	}
+	token := hex.EncodeToString(raw)
+
+	if entries, err := os.ReadDir(p.Dir); err == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "worker-") && e.Name() != "worker-token" {
+				os.RemoveAll(filepath.Join(p.Dir, e.Name()))
+			}
+		}
+	}
+	workerDir := filepath.Join(p.Dir, "worker-"+token)
+	if err := os.Mkdir(workerDir, 0700); err != nil {
+		return "", fmt.Errorf("create %s: %w", workerDir, err)
+	}
+	if err := os.Mkdir(filepath.Join(workerDir, "outbox"), 0700); err != nil {
+		return "", fmt.Errorf("create outbox: %w", err)
+	}
+	if err := WritePrivateFile(p.WorkerTokenFile, []byte(token), 0600); err != nil {
+		return "", fmt.Errorf("write worker token: %w", err)
+	}
+	p.WorkerDir = workerDir
+	p.Outbox = filepath.Join(workerDir, "outbox")
+	p.ResultFile = filepath.Join(workerDir, "result.md")
+	return token, nil
+}
+
+// readWorkerToken returns the worker token in dir, or "" if there is no
+// valid one. It reads only a plain file.
+func readWorkerToken(dir string) string {
+	path := filepath.Join(dir, "worker-token")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !workerTokenRe.Match(data) {
+		return ""
+	}
+	return string(data)
 }
 
 // IsDone returns true if the done file exists.
@@ -98,9 +170,15 @@ func (p *Paths) WriteDone(reason string) error {
 	return os.WriteFile(p.DoneFile, []byte(reason), 0600)
 }
 
-// WriteInboxFile writes a message file to the inbox directory.
+// WriteInboxFile writes a message file to the inbox directory. It writes a
+// temporary name without the .txt suffix and renames it, so `discuss next`,
+// which reads only *.txt, never sees a half-written file.
 func (p *Paths) WriteInboxFile(filename, content string) error {
-	return os.WriteFile(filepath.Join(p.Inbox, filename), []byte(content), 0600)
+	tmp := filepath.Join(p.Inbox, filename+".tmp")
+	if err := os.WriteFile(tmp, []byte(content), 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(p.Inbox, filename))
 }
 
 // ReadInboxFiles returns the list of .txt files in the inbox directory.
@@ -125,18 +203,37 @@ func (p *Paths) InboxFileExists(filename string) bool {
 	return err == nil
 }
 
-// CheckOutbox reads and removes the first .txt file from the outbox.
-// Returns the file content and true if a file was found, or empty string
-// and false if the outbox is empty.
-func (p *Paths) CheckOutbox() (string, bool) {
+// outboxSettle is how long an outbox file must stay unchanged before the
+// transport takes it (a variable so tests can shorten it).
+var outboxSettle = time.Second
+
+// OutboxItem is one file the worker wrote to outbox/: a chat message
+// (*.txt) or an action (*.json, see actions.go).
+type OutboxItem struct {
+	Name    string // file name, e.g. "003.json"
+	Content string
+	Action  bool // true for *.json
+}
+
+// NextOutboxItem reads and removes the first outbox file, messages and
+// actions together in name order, so a reply written as 004.txt goes out
+// before a vote written as 005.json. Empty messages are dropped. ok is
+// false when the outbox holds nothing to send.
+//
+// The worker has no way to write a file and rename it into place, so a
+// file it is still writing could be read half-done (or empty, and dropped).
+// A file is therefore taken only once it has not changed for outboxSettle;
+// a younger one, and every file after it, waits for the next cycle so the
+// order holds.
+func (p *Paths) NextOutboxItem() (item OutboxItem, ok bool) {
 	entries, err := os.ReadDir(p.Outbox)
 	if err != nil {
-		return "", false
+		return OutboxItem{}, false
 	}
 
 	var files []string
 	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".txt") {
+		if e.Type().IsRegular() && (strings.HasSuffix(e.Name(), ".txt") || strings.HasSuffix(e.Name(), ".json")) {
 			files = append(files, e.Name())
 		}
 	}
@@ -144,41 +241,37 @@ func (p *Paths) CheckOutbox() (string, bool) {
 
 	for _, f := range files {
 		path := filepath.Join(p.Outbox, f)
+		if info, err := os.Lstat(path); err != nil || time.Since(info.ModTime()) < outboxSettle {
+			return OutboxItem{}, false
+		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue
 		}
 		os.Remove(path)
-		msg := string(data)
-		if strings.TrimSpace(msg) != "" {
-			return msg, true
+		content := string(data)
+		if strings.TrimSpace(content) == "" {
+			continue
 		}
+		return OutboxItem{Name: f, Content: content, Action: strings.HasSuffix(f, ".json")}, true
 	}
 
-	return "", false
+	return OutboxItem{}, false
 }
 
-// WritePollScript writes the bash polling script that the subagent
-// uses to wait for new inbox messages or control signals. The subagent
-// runs this file, so it is written with WritePrivateFile.
-func (p *Paths) WritePollScript(workDir string) error {
-	// Forward slashes for bash on Windows; quoted so a path with spaces or
-	// quotes stays one word (the globs after it stay unquoted on purpose)
-	wd := shellQuote(filepath.ToSlash(workDir))
-	script := fmt.Sprintf(`#!/bin/bash
-# Poll for new inbox messages, done file, or idle timeout.
-# Outputs: NEW_MESSAGES, DONE, or IDLE_TIMEOUT
-idle_count=0
-while true; do
-  files=$(ls %s/inbox/*.txt 2>/dev/null)
-  if [ -n "$files" ]; then echo "NEW_MESSAGES"; echo "$files"; break; fi
-  if [ -f %s/done ]; then echo "DONE"; break; fi
-  idle_count=$((idle_count + 1))
-  if [ $idle_count -ge 60 ]; then echo "IDLE_TIMEOUT"; break; fi
-  sleep 5
-done
-`, wd, wd)
-	return WritePrivateFile(p.PollScript, []byte(script), 0700)
+// CheckOutbox returns the next chat message in the outbox and drops any
+// action files before it. It is used while shutting down, when only a
+// final message still matters.
+func (p *Paths) CheckOutbox() (string, bool) {
+	for {
+		item, ok := p.NextOutboxItem()
+		if !ok {
+			return "", false
+		}
+		if !item.Action {
+			return item.Content, true
+		}
+	}
 }
 
 // --- State file ---
@@ -187,7 +280,6 @@ done
 type TransportState struct {
 	Status          string          `json:"status"`
 	PID             int             `json:"pid"`
-	Port            int             `json:"port"`
 	Heartbeat       string          `json:"heartbeat"`
 	TurnCount       int             `json:"turnCount"`
 	LastDeliveredID int             `json:"lastDeliveredId"`
@@ -199,11 +291,11 @@ type TransportState struct {
 
 // ConvergenceInfo is the convergence section of the state file.
 type ConvergenceInfo struct {
-	State                 string `json:"state"`
-	RoundTrips            int    `json:"roundTrips"`
-	MaxRounds             int    `json:"maxRounds"`
-	ExchangesSinceLastVote int   `json:"exchangesSinceLastVote"`
-	RejectedConcludes     int    `json:"rejectedConcludes"`
+	State                  string `json:"state"`
+	RoundTrips             int    `json:"roundTrips"`
+	MaxRounds              int    `json:"maxRounds"`
+	ExchangesSinceLastVote int    `json:"exchangesSinceLastVote"`
+	RejectedConcludes      int    `json:"rejectedConcludes"`
 }
 
 // WriteState atomically writes the state file.
