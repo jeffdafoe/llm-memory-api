@@ -1,0 +1,127 @@
+package discuss
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Results of Next, printed as its first output line.
+const (
+	NextNewMessages = "NEW_MESSAGES" // inbox files follow
+	NextDone        = "DONE"         // the discussion is over: write result.md
+	NextIdleTimeout = "IDLE_TIMEOUT" // nothing arrived for IdleLimit: write result.md
+	NextWaiting     = "WAITING"      // nothing yet: run discuss next again
+)
+
+// NextOptions tunes Next. The zero value is not useful; use DefaultNextOptions.
+type NextOptions struct {
+	// MaxWait is how long one call waits. It stays under the agent's
+	// two-minute default command timeout; the worker calls again on WAITING.
+	MaxWait time.Duration
+	// IdleLimit ends the discussion when nothing arrives for this long
+	// across consecutive WAITING calls (the old poll.sh's 5 minutes).
+	IdleLimit time.Duration
+	// Poll is how often the inbox is checked.
+	Poll time.Duration
+}
+
+// DefaultNextOptions are the settings `discuss next` uses.
+func DefaultNextOptions() NextOptions {
+	return NextOptions{MaxWait: 90 * time.Second, IdleLimit: 5 * time.Minute, Poll: 2 * time.Second}
+}
+
+// discussDirNameRe matches the per-discussion directory, "discuss-<id>".
+var discussDirNameRe = regexp.MustCompile(`^discuss-[0-9]+$`)
+
+// Next is `discuss next <work-dir>`, the only shell command the worker may
+// run (LLM-1307; the discuss-worker agent's hook enforces it). It replaces
+// poll.sh, reading and deleting inbox files, and the proxy's /pending: it
+// waits until the transport has put something in inbox/, prints every
+// inbox file, deletes them (which tells the transport they were read), and
+// returns. Votes waiting for a ballot and vote results already arrive as
+// inbox files, so the worker needs nothing else to follow the discussion.
+//
+// The first output line is one of the Next* results. Inbox files are
+// printed in name order, each after a "=== name ===" line; their text is
+// written by the transport, with other agents' words fenced as untrusted.
+func Next(workDir string, opts NextOptions, out io.Writer) (string, error) {
+	if !discussDirNameRe.MatchString(filepath.Base(filepath.Clean(workDir))) {
+		return "", fmt.Errorf("%s is not a discuss-<id> work directory", workDir)
+	}
+	if info, err := os.Stat(workDir); err != nil || !info.IsDir() {
+		return "", fmt.Errorf("work directory %s not found", workDir)
+	}
+	paths := InitPaths(workDir)
+	logLine(paths, "next: waiting")
+
+	waitStart := readWaitStart(paths)
+	deadline := time.Now().Add(opts.MaxWait)
+	for {
+		if files := paths.ReadInboxFiles(); len(files) > 0 {
+			fmt.Fprintln(out, NextNewMessages)
+			delivered := 0
+			for _, name := range files {
+				path := filepath.Join(paths.Inbox, name)
+				data, err := os.ReadFile(path)
+				if err != nil {
+					continue
+				}
+				fmt.Fprintf(out, "=== %s ===\n%s\n\n", name, strings.TrimRight(string(data), "\n"))
+				os.Remove(path)
+				delivered++
+			}
+			// The wait is over: the next WAITING streak starts afresh
+			os.Remove(paths.WaitStart)
+			logLine(paths, fmt.Sprintf("next: delivered %d inbox file(s)", delivered))
+			return NextNewMessages, nil
+		}
+		if paths.IsDone() {
+			fmt.Fprintln(out, NextDone)
+			logLine(paths, "next: done")
+			return NextDone, nil
+		}
+		if time.Since(waitStart) >= opts.IdleLimit {
+			os.WriteFile(paths.IdleTimeoutFile, []byte("idle"), 0600)
+			os.Remove(paths.WaitStart)
+			fmt.Fprintln(out, NextIdleTimeout)
+			logLine(paths, "next: idle timeout")
+			return NextIdleTimeout, nil
+		}
+		if !time.Now().Before(deadline) {
+			fmt.Fprintln(out, NextWaiting)
+			logLine(paths, "next: still waiting")
+			return NextWaiting, nil
+		}
+		time.Sleep(opts.Poll)
+	}
+}
+
+// readWaitStart returns when the current wait began: the time saved by an
+// earlier call that returned WAITING, or now (saved for the next call).
+func readWaitStart(paths *Paths) time.Time {
+	if data, err := os.ReadFile(paths.WaitStart); err == nil {
+		if ms, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64); err == nil {
+			return time.UnixMilli(ms)
+		}
+	}
+	now := time.Now()
+	os.WriteFile(paths.WaitStart, []byte(strconv.FormatInt(now.UnixMilli(), 10)), 0600)
+	return now
+}
+
+// logLine appends a timestamped line to subagent.log, which the transport
+// and the troubleshooting docs read. The worker used to write it itself.
+func logLine(paths *Paths, line string) {
+	f, err := os.OpenFile(paths.SubagentLog, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "[%s] %s\n", time.Now().Format("15:04:05"), line)
+}

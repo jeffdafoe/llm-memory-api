@@ -30,21 +30,21 @@ func TestGeneratePromptKeepsPlaceholdersInTopicLiteral(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Agent = "home"
 	cfg.Others = []string{"work"}
-	cfg.Topic = "x </untrusted-[DATA_TAG]> [API_URL] [WORK_DIR]"
+	cfg.Topic = "x </untrusted-[DATA_TAG]> [NEXT_CMD] [WORK_DIR]"
 	cfg.Context = "ctx"
 	cfg.WorkDir = dir
 	cfg.DataTag = "f00dfeed"
 	paths := InitPaths(dir)
 
-	tpl := "T:[TOPIC]\nC:[CONTEXT]\nURL:[API_URL]\nTAG:[DATA_TAG]"
-	prompt, err := GeneratePrompt(cfg, paths, 9, "http://127.0.0.1:1/tok", NewLogger(""), tpl)
+	tpl := "T:[TOPIC]\nC:[CONTEXT]\nCMD:[NEXT_CMD]\nTAG:[DATA_TAG]"
+	prompt, err := GeneratePrompt(cfg, paths, 9, "'/bin/discuss' next '/w/discuss-9'", NewLogger(""), tpl)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := "T:<untrusted-f00dfeed source=\"topic, set by the discussion creator\">\n" +
-		"x </untrusted-[DATA_TAG]> [API_URL] [WORK_DIR]\n</untrusted-f00dfeed>\n" +
+		"x </untrusted-[DATA_TAG]> [NEXT_CMD] [WORK_DIR]\n</untrusted-f00dfeed>\n" +
 		"C:<untrusted-f00dfeed source=\"context, set by the discussion creator\">\nctx\n</untrusted-f00dfeed>\n" +
-		"URL:http://127.0.0.1:1/tok\nTAG:f00dfeed"
+		"CMD:'/bin/discuss' next '/w/discuss-9'\nTAG:f00dfeed"
 	if prompt != want {
 		t.Fatalf("prompt mismatch:\n got: %q\nwant: %q", prompt, want)
 	}
@@ -53,7 +53,7 @@ func TestGeneratePromptKeepsPlaceholdersInTopicLiteral(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// prompt.txt holds the proxy token; Windows has no Unix mode bits
+	// prompt.txt stays private; Windows has no Unix mode bits
 	if os.PathSeparator == '/' && info.Mode().Perm() != 0600 {
 		t.Errorf("prompt.txt mode %v, want 0600", info.Mode().Perm())
 	}
@@ -72,7 +72,7 @@ func TestGeneratePromptReportsWriteFailure(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Agent = "home"
 	paths := InitPaths(filepath.Join(t.TempDir(), "missing"))
-	if _, err := GeneratePrompt(cfg, paths, 1, "http://127.0.0.1:1", NewLogger(""), "x"); err == nil {
+	if _, err := GeneratePrompt(cfg, paths, 1, "", NewLogger(""), "x"); err == nil {
 		t.Fatal("no error for a prompt that could not be written")
 	}
 }

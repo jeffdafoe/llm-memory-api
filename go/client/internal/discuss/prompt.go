@@ -8,8 +8,9 @@ import (
 
 // GeneratePrompt takes the template content (typically embedded in the
 // binary), performs variable substitution, writes the result to prompt.txt,
-// and returns the content.
-func GeneratePrompt(cfg *Config, paths *Paths, discussionID int, proxyURL string, logger *Logger, templateContent string) (string, error) {
+// and returns the content. nextCmd is the worker's `discuss next` command
+// (NextCommand), the only shell command its agent hook allows.
+func GeneratePrompt(cfg *Config, paths *Paths, discussionID int, nextCmd string, logger *Logger, templateContent string) (string, error) {
 
 	// Build human-readable participant list
 	others := cfg.OtherAgents()
@@ -31,8 +32,8 @@ func GeneratePrompt(cfg *Config, paths *Paths, discussionID int, proxyURL string
 	if cfg.Initiator {
 		firstContact = `## First Contact
 
-You are the CREATOR of this discussion. Send your opening message immediately after completing
-your setup steps (defining helper functions). Do not wait for the other side to message first.
+You are the CREATOR of this discussion. Send your opening message immediately, before your first
+wait. Do not wait for the other side to message first.
 Your opening message should introduce the topic and your initial position.
 
 If no reply arrives within 90 seconds of your opening message, write a diagnostic to outbox:
@@ -43,11 +44,10 @@ Exiting." to outbox and exit.`
 	} else {
 		firstContact = `## First Contact
 
-You are JOINING this discussion. After completing your setup steps (defining helper functions),
-begin your polling loop. Your inbox may be empty initially — this is normal, the creator may
-still be launching.
+You are JOINING this discussion. Begin your loop right away. Your first waits may return nothing;
+this is normal, the creator may still be launching.
 
-If no message arrives within 90 seconds of your first poll, write a diagnostic to outbox:
+If no message arrives within 90 seconds of your first wait, write a diagnostic to outbox:
 "Joined and waiting — is the creator side running?"
 
 If no contact after 5 minutes total, write "No contact after 5 minutes. Exiting." to outbox
@@ -60,7 +60,7 @@ and exit.`
 		contextStr = "(none)"
 	}
 
-	// Use forward slashes for bash compatibility
+	// Forward slashes: the Write tool takes them on every platform
 	workDir := filepath.ToSlash(cfg.WorkDir)
 
 	// strings.NewReplacer substitutes every placeholder in one pass over the
@@ -70,16 +70,12 @@ and exit.`
 	replacer := strings.NewReplacer(
 		"[OTHER_AGENTS]", otherAgentsStr,
 		"[TOPIC]", FenceUntrusted(cfg.DataTag, "topic, set by the discussion creator", cfg.Topic),
-		"[WORK_DIR]", workDir, // for display only; shell snippets use [WORK_DIR_SH]
-		"[WORK_DIR_SH]", shellQuote(workDir),
+		"[WORK_DIR]", workDir,
+		"[NEXT_CMD]", nextCmd,
 		"[DISCUSSION_ID]", fmt.Sprintf("%d", discussionID),
-		"[API_URL]", proxyURL,
-		"[API_KEY]", "", // proxy handles auth
 		"[MY_AGENT]", cfg.Agent,
 		"[CONTEXT]", FenceUntrusted(cfg.DataTag, "context, set by the discussion creator", contextStr),
 		"[DATA_TAG]", cfg.DataTag,
-		// One shell word, so a work dir with spaces still works in curl -H
-		"[PROXY_HEADER_ARG]", shellQuote("@"+filepath.ToSlash(paths.ProxyHeaderFile)),
 		"[GUIDELINES]", "", // not loading from repo — subagent gets guidelines via its own bootstrap
 		"[FIRST_CONTACT]", firstContact,
 	)

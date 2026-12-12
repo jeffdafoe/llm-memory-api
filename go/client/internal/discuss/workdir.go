@@ -10,8 +10,8 @@ import (
 // .agent.json's work_dir is set. It is the per-user cache directory
 // (~/.cache on Linux, ~/Library/Caches on macOS, %LocalAppData% on Windows),
 // not the shared system temp dir: on a multi-user Unix machine another user
-// could pre-create /tmp/llm/discuss-N and swap poll.sh, which the subagent
-// runs. The temp dir is only a fallback for an environment with no home
+// could pre-create /tmp/llm/discuss-N and swap prompt.txt or plant inbox
+// files the worker trusts as coming from the transport. The temp dir is only a fallback for an environment with no home
 // directory, and EnsurePrivateDir still refuses it if someone else owns it.
 func DefaultWorkDirBase() string {
 	if dir, err := os.UserCacheDir(); err == nil {
@@ -71,8 +71,8 @@ func EnsurePrivateSubdir(base, name string) (string, error) {
 
 // WritePrivateFile replaces path with a new file holding data. It removes
 // whatever is there first and creates the file with O_EXCL, which fails
-// on an existing name, symlinks included. So a link planted at poll.sh or
-// proxy-headers can't redirect the write somewhere else, and the new file
+// on an existing name, symlinks included. So a link planted at prompt.txt
+// or an agent file can't redirect the write somewhere else, and the new file
 // gets perm even if an old file had a wider mode.
 func WritePrivateFile(path string, data []byte, perm os.FileMode) error {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {

@@ -21,8 +21,8 @@ type Paths struct {
 	TranscriptFile string
 	IdleTimeoutFile string
 	PromptFile     string
-	PollScript     string
-	ProxyHeaderFile string // proxy token header, read by curl -H @file
+	SubagentLog    string // written by `discuss next` for diagnostics
+	WaitStart      string // when the worker's current wait began; see Next
 	LockDir        string
 	LockInfoFile   string
 	ResultFile     string
@@ -40,8 +40,8 @@ func InitPaths(workDir string) *Paths {
 		TranscriptFile:  filepath.Join(workDir, "transcript.md"),
 		IdleTimeoutFile: filepath.Join(workDir, "idle-timeout"),
 		PromptFile:      filepath.Join(workDir, "prompt.txt"),
-		PollScript:      filepath.Join(workDir, "poll.sh"),
-		ProxyHeaderFile: filepath.Join(workDir, "proxy-headers"),
+		SubagentLog:     filepath.Join(workDir, "subagent.log"),
+		WaitStart:       filepath.Join(workDir, "wait-start"),
 		LockDir:         lockDir,
 		LockInfoFile:    filepath.Join(lockDir, "info.json"),
 		ResultFile:      filepath.Join(workDir, "result.md"),
@@ -74,7 +74,9 @@ func (p *Paths) CleanWorkDir() {
 	}
 
 	// Remove stale control/log files
-	staleFiles := []string{"done", "idle-timeout", "subagent.log", "conversation.log"}
+	staleFiles := []string{"done", "idle-timeout", "subagent.log", "conversation.log", "wait-start",
+		// left by clients before LLM-1307
+		"poll.sh", "proxy-headers"}
 	workDir := filepath.Dir(p.LogFile)
 	for _, name := range staleFiles {
 		os.Remove(filepath.Join(workDir, name))
@@ -98,9 +100,15 @@ func (p *Paths) WriteDone(reason string) error {
 	return os.WriteFile(p.DoneFile, []byte(reason), 0600)
 }
 
-// WriteInboxFile writes a message file to the inbox directory.
+// WriteInboxFile writes a message file to the inbox directory. It writes a
+// temporary name without the .txt suffix and renames it, so `discuss next`,
+// which reads only *.txt, never sees a half-written file.
 func (p *Paths) WriteInboxFile(filename, content string) error {
-	return os.WriteFile(filepath.Join(p.Inbox, filename), []byte(content), 0600)
+	tmp := filepath.Join(p.Inbox, filename+".tmp")
+	if err := os.WriteFile(tmp, []byte(content), 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(p.Inbox, filename))
 }
 
 // ReadInboxFiles returns the list of .txt files in the inbox directory.
@@ -125,18 +133,31 @@ func (p *Paths) InboxFileExists(filename string) bool {
 	return err == nil
 }
 
-// CheckOutbox reads and removes the first .txt file from the outbox.
-// Returns the file content and true if a file was found, or empty string
-// and false if the outbox is empty.
-func (p *Paths) CheckOutbox() (string, bool) {
+// OutboxItem is one file the worker wrote to outbox/: a chat message
+// (*.txt) or an action (*.json, see actions.go).
+type OutboxItem struct {
+	Name    string // file name, e.g. "003.json"
+	Content string
+	Action  bool // true for *.json
+}
+
+// NextOutboxItem reads and removes the first outbox file, messages and
+// actions together in name order, so a reply written as 004.txt goes out
+// before a vote written as 005.json. Empty messages are dropped. ok is
+// false when the outbox holds nothing to send.
+//
+// The worker can't write a file in one step any more than the transport
+// can; an editor tool writes the whole file at once, though, and a file
+// that does not parse is reported back to the worker (see runAction).
+func (p *Paths) NextOutboxItem() (item OutboxItem, ok bool) {
 	entries, err := os.ReadDir(p.Outbox)
 	if err != nil {
-		return "", false
+		return OutboxItem{}, false
 	}
 
 	var files []string
 	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".txt") {
+		if e.Type().IsRegular() && (strings.HasSuffix(e.Name(), ".txt") || strings.HasSuffix(e.Name(), ".json")) {
 			files = append(files, e.Name())
 		}
 	}
@@ -149,36 +170,29 @@ func (p *Paths) CheckOutbox() (string, bool) {
 			continue
 		}
 		os.Remove(path)
-		msg := string(data)
-		if strings.TrimSpace(msg) != "" {
-			return msg, true
+		content := string(data)
+		if strings.TrimSpace(content) == "" {
+			continue
 		}
+		return OutboxItem{Name: f, Content: content, Action: strings.HasSuffix(f, ".json")}, true
 	}
 
-	return "", false
+	return OutboxItem{}, false
 }
 
-// WritePollScript writes the bash polling script that the subagent
-// uses to wait for new inbox messages or control signals. The subagent
-// runs this file, so it is written with WritePrivateFile.
-func (p *Paths) WritePollScript(workDir string) error {
-	// Forward slashes for bash on Windows; quoted so a path with spaces or
-	// quotes stays one word (the globs after it stay unquoted on purpose)
-	wd := shellQuote(filepath.ToSlash(workDir))
-	script := fmt.Sprintf(`#!/bin/bash
-# Poll for new inbox messages, done file, or idle timeout.
-# Outputs: NEW_MESSAGES, DONE, or IDLE_TIMEOUT
-idle_count=0
-while true; do
-  files=$(ls %s/inbox/*.txt 2>/dev/null)
-  if [ -n "$files" ]; then echo "NEW_MESSAGES"; echo "$files"; break; fi
-  if [ -f %s/done ]; then echo "DONE"; break; fi
-  idle_count=$((idle_count + 1))
-  if [ $idle_count -ge 60 ]; then echo "IDLE_TIMEOUT"; break; fi
-  sleep 5
-done
-`, wd, wd)
-	return WritePrivateFile(p.PollScript, []byte(script), 0700)
+// CheckOutbox returns the next chat message in the outbox and drops any
+// action files before it. It is used while shutting down, when only a
+// final message still matters.
+func (p *Paths) CheckOutbox() (string, bool) {
+	for {
+		item, ok := p.NextOutboxItem()
+		if !ok {
+			return "", false
+		}
+		if !item.Action {
+			return item.Content, true
+		}
+	}
 }
 
 // --- State file ---
@@ -187,7 +201,6 @@ done
 type TransportState struct {
 	Status          string          `json:"status"`
 	PID             int             `json:"pid"`
-	Port            int             `json:"port"`
 	Heartbeat       string          `json:"heartbeat"`
 	TurnCount       int             `json:"turnCount"`
 	LastDeliveredID int             `json:"lastDeliveredId"`
