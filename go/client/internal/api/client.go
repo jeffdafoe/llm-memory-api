@@ -54,7 +54,7 @@ func New(cfg *config.AgentConfig) (*Client, error) {
     // Checked here, before the login sends the passphrase, so that every
     // tool that uses this client (memory-sync, mail-send) gets the check.
     if err := config.CheckAPIURL(cfg.APIURL); err != nil {
-        return nil, err
+        return nil, fmt.Errorf(".agent.json: %w", err)
     }
     c := &Client{
         baseURL: cfg.APIURL,
