@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"time"
+
+	"github.com/jeffdafoe/llm-memory-api/go/client/internal/config"
 )
 
 // Config holds all settings for a discussion transport session.
@@ -121,6 +123,14 @@ func (c *Config) Validate() error {
 	}
 	if c.APIURL == "" {
 		return fmt.Errorf("missing api_url (set in .agent.json or via --api-url)")
+	}
+	// The same check memory-sync and mail-send make (api.New): the
+	// passphrase and the session token must not go out in clear text, so the
+	// URL is https, or plain http only to a loopback host. Validate runs
+	// before the first request, for both create and join and for the
+	// transport process, which gets the URL as --api-url.
+	if err := config.CheckAPIURL(c.APIURL); err != nil {
+		return fmt.Errorf(".agent.json or --api-url: %w", err)
 	}
 	return nil
 }

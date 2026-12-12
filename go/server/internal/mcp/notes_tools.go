@@ -613,8 +613,20 @@ func (s *Server) moveFolder(ctx context.Context, args *jsutil.Object, c caller) 
 	// the colliding notes (a half-moved folder), as move_note and save_note
 	// refuse a collision.
 	if len(in.OverwriteSlugs) == 0 {
+		// The refusal names the colliding slugs, so this preview is a read
+		// too and runs inside the read fence, as the dry run does: a grant
+		// cached before the namespace changed hands, or the caller's own
+		// account deleted and its name registered again, must not list the
+		// new account's slugs (LLM-1308).
+		readFence, err := s.startRead(ctx, c, targetNs)
+		if err != nil {
+			return "", err
+		}
 		preview, err := s.Notes.PreviewMovePrefix(ctx, in)
 		if err != nil {
+			return "", err
+		}
+		if err := readFence.Check(ctx, permissions.ReadItem{Namespace: targetNs}); err != nil {
 			return "", err
 		}
 		if len(preview.Conflicts) > 0 {

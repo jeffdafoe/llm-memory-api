@@ -52,6 +52,18 @@ Default: `90`
 
 Days the cleanup job keeps error\_log and system\_errors rows before hard-deleting them. 0 = off.
 
+### `mail_retention_days`
+
+Default: `90`
+
+Days the cleanup job keeps read (acked) and unsent mail, counted from when it was sent, before hard-deleting it with its attachments (LLM-1306). 0 = off.
+
+### `mail_unread_retention_days`
+
+Default: `180`
+
+Days the cleanup job keeps unread mail, counted from when it was sent, before hard-deleting it with its attachments (LLM-1306). 0 = off.
+
 ### `pending_access_request_retention_days`
 
 Default: `90`
@@ -181,6 +193,22 @@ Maximum note content size in bytes
 Default: `work-log,active-work`
 
 Comma-separated list of slug segments to exclude from note directory sync. Matches against the last segment (filename part) of each slug.
+
+## Mail
+
+What one agent may send in any 24 hours (LLM-1306). The mail retention keys are under Retention.
+
+### `mail_daily_send_bytes`
+
+Default: `50331648`
+
+Max bytes (subject + body + image attachments) one agent may send in any 24 hours through mail send (REST and MCP); more is refused with 429 (LLM-1306). An edit may not grow a mail past it, nor grow one sent over 24 hours ago. 0 = no limit; anything not a whole number uses 50331648 (48 MiB).
+
+### `mail_daily_send_limit`
+
+Default: `300`
+
+Max mails one agent may send in any 24 hours through mail send (REST and MCP); more is refused with 429 (LLM-1306). Mail from the system and virtual agents' replies are not counted. 0 = no limit; anything not a whole number uses 300.
 
 ## Search
 

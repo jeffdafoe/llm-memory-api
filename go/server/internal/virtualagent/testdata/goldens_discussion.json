@@ -24666,6 +24666,12 @@
      ]
     },
     {
+     "kind": "cost-sums",
+     "params": [
+      "7"
+     ]
+    },
+    {
      "kind": "active-on",
      "params": [
       "7"

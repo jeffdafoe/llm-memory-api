@@ -130,6 +130,22 @@ func (rt *Routes) actorsCreate(w http.ResponseWriter, r *http.Request) error {
 	if emailIsString && jsutil.UTF16Len(jsutil.Trim(email)) > maxEmailLength {
 		return httpapi.BadRequest(w, "email must be 255 characters or less")
 	}
+	// A welcome template is copied into the new agent (its startup
+	// instructions, a mail, a note), which the creator then reads, so naming
+	// one is a read of that template: it needs templates:read, as the
+	// template routes do. The route itself needs only agents:write
+	// (LLM-1308). Before any write or model call, and only when the
+	// template would be used: a virtual agent gets none.
+	if (f.Truthy("welcome_template_id") || f.Truthy("welcome_note_template_id")) && !f.Truthy("virtual") {
+		canRead, err := rt.Admin.HasPermission(r.Context(), User(r).ID, "templates", "read")
+		if err != nil {
+			return err
+		}
+		if !canRead {
+			httpapi.WriteError(w, http.StatusForbidden, "FORBIDDEN", "Applying a welcome template requires templates:read")
+			return nil
+		}
+	}
 	super, err := rt.Admin.IsSuperadmin(r.Context(), User(r).ID)
 	if err != nil {
 		return err
