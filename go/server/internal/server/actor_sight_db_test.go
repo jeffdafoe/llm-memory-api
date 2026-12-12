@@ -300,7 +300,12 @@ func TestWildcardGrantWaitsForARealmChangeDB(t *testing.T) {
 			    AND query LIKE 'SELECT id FROM actors WHERE id = $1 FOR %'`) != 1 {
 				if time.Now().After(deadline) {
 					holder.Rollback(bg)
-					<-done
+					// Bounded: a save stuck for another reason must not hang
+					// the test.
+					select {
+					case <-done:
+					case <-time.After(30 * time.Second):
+					}
 					t.Fatal("the save did not wait for the realm change")
 				}
 				time.Sleep(20 * time.Millisecond)
