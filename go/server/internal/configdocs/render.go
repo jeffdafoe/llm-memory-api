@@ -48,6 +48,11 @@ var groups = []group{
 		prefixes: []string{"note_"},
 	},
 	{
+		title:    "Mail",
+		intro:    "What one agent may send in any 24 hours (LLM-1306). The mail retention keys are under Retention.",
+		prefixes: []string{"mail_"},
+	},
+	{
 		title:    "Search",
 		prefixes: []string{"search_", "embedding_"},
 	},

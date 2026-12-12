@@ -14,6 +14,7 @@ import (
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
@@ -304,6 +305,10 @@ func TestAck(t *testing.T) {
 
 func TestEditBuildsTheSetClause(t *testing.T) {
 	s, mock := newService(t)
+	// The byte limit off: the edit is the bare UPDATE. With it on
+	// (quota_db_test.go), the UPDATE runs after checkEdit in a transaction.
+	s.Config = config.NewStore()
+	s.Config.Set(DailySendBytesKey, "0")
 	if _, err := s.Edit(context.Background(), mailID, "agent-a", "", ""); status(err) != 400 || err.Error() != "At least one of subject or body must be provided" {
 		t.Errorf("nothing to change: %v", err)
 	}

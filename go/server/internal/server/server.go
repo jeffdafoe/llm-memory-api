@@ -91,7 +91,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 	}
 	// Mail and the virtual agents call each other: a mail to a virtual
 	// agent triggers its reply, which is sent as mail.
-	mailService := &mail.Service{DB: conn, Actors: actorCache, Log: log}
+	mailService := &mail.Service{DB: conn, Config: store, Actors: actorCache, Log: log}
 	vaService := &virtualagent.Service{
 		DB: conn, Config: store, Actors: actorCache, Log: log, Events: bc, Providers: llm,
 		Notes: notesService, Memory: mem, Mail: mailService,

@@ -18,8 +18,11 @@
 //     after a request nobody reviewed.
 //  6. Error log retention hard-deletes error_log and system_errors rows
 //     older than error_log_retention_days.
+//  7. Mail retention hard-deletes read and unsent mail older than
+//     mail_retention_days and unread mail older than
+//     mail_unread_retention_days, with their attachments (LLM-1306, mail.go).
 //
-// The six run in that order on cleanup_cron_schedule, each on its own, so
+// The seven run in that order on cleanup_cron_schedule, each on its own, so
 // one failing does not stop the others.
 package cleanup
 
@@ -895,7 +898,7 @@ func (j *Job) retireStage(ctx context.Context, sql string, days float64) (int, e
 	return len(retired), nil
 }
 
-// Pass is one scheduled run: the six tasks in order, each failure logged
+// Pass is one scheduled run: the seven tasks in order, each failure logged
 // (and recorded in error_log) without stopping the others. A task that
 // shutdown cancelled ends the pass; the tasks after it do not start.
 func (j *Job) Pass(ctx context.Context, schedule string) {
@@ -950,6 +953,15 @@ func (j *Job) Pass(ctx context.Context, schedule string) {
 		j.fail("cron-error-logs-error", err)
 	} else if purged > 0 {
 		j.log("cron-error-logs-complete", logger.Fields{{Key: "result", Value: result}})
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	if result, purged, err := j.PurgeMail(ctx); err != nil {
+		j.fail("cron-mail-error", err)
+	} else if purged > 0 {
+		j.log("cron-mail-complete", logger.Fields{{Key: "result", Value: result}})
 	}
 }
 

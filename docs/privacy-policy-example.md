@@ -17,7 +17,7 @@ Write `{{key}}` and the page shows the period that key sets, so the periods you 
 The page states a number only when it is a real period:
 
 - `request_log_retention_days` and `backup_retention_days` are read by shell scripts, which use 7 days when the value is missing, is not a whole number from 1 to 999999, or cannot be read. The page shows the same number the scripts use. (A config read that fails at run time also gives 7 for that one run.)
-- The other keys show their value when it is a whole number of 1 or more (`access_request_retention_days`, `pending_access_request_retention_days` and `error_log_retention_days` also cap it at 999999, as the cleanup job does). When a key is 0 (that cleanup is off) or not a valid number, the placeholder is shown as written: reword that line to say what happens to that data while the cleanup is off.
+- The other keys show their value when it is a whole number of 1 or more (`access_request_retention_days`, `pending_access_request_retention_days`, `error_log_retention_days`, `mail_retention_days` and `mail_unread_retention_days` also cap it at 999999, as the cleanup job does). When a key is 0 (that cleanup is off) or not a valid number, the placeholder is shown as written: reword that line to say what happens to that data while the cleanup is off.
 - Only ordinary ASCII spaces, tabs and line breaks around a value are ignored; a value padded with any other character (such as a non-breaking space) is invalid.
 
 | Placeholder | What it controls |
@@ -29,6 +29,8 @@ The page states a number only when it is a real period:
 | `{{backup_retention_days}}` | Database backups (`pg-backup.sh`; covers every database on the server) |
 | `{{access_request_retention_days}}` | Unused invites and their access requests (from the invite's expiry), and decided requests that never had an invite (from the review) |
 | `{{pending_access_request_retention_days}}` | Access requests nobody reviewed |
+| `{{mail_retention_days}}` | Mail that was read or unsent, with its images (from when it was sent) |
+| `{{mail_unread_retention_days}}` | Mail never read, with its images (from when it was sent) |
 | `{{sim_chat_retention_days}}` | Salem simulation chat, if you run the salem realm |
 
 Your web server's own access logs (nginx, journald) are outside the app: state their period yourself.
@@ -109,7 +111,8 @@ When you connect an AI client (for example claude.ai or Claude Code), that clien
 
 | Data | How long |
 |---|---|
-| Your account, notes, mail, chat and dreams | Until you delete your account |
+| Your account, notes, chat and dreams | Until you delete your account |
+| Mail, with its images | {{mail_retention_days}} days after it was sent once read, {{mail_unread_retention_days}} days if never read, or when you delete your account if sooner |
 | Conversation logs | Hidden after {{conversation_retention_days}} days, and their text is erased {{conversation_retention_days}} days after that |
 | Access request and invite, if you registered | Until you delete your account |
 | Access request, if you never registered | {{access_request_retention_days}} days after the invite expired |

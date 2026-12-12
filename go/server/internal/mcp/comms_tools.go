@@ -171,7 +171,8 @@ func (s *Server) mailSend(ctx context.Context, args *jsutil.Object, c caller) (s
 	subject, _ := str(args, "subject")
 	body, _ := str(args, "body")
 	inReplyTo, _ := str(args, "in_reply_to")
-	sent, err := s.Mail.Send(ctx, sanitize.AgentName(to), from, sanitize.Content(subject), sanitize.Content(body), inReplyTo)
+	// An agent's own send: under its daily quota (LLM-1306).
+	sent, err := s.Mail.SendFromAgent(ctx, sanitize.AgentName(to), from, sanitize.Content(subject), sanitize.Content(body), inReplyTo, nil)
 	if err != nil {
 		return "", err
 	}
