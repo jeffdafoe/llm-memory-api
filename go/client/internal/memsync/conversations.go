@@ -19,15 +19,20 @@ var uuidRegex = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 // Caps on what conversation sync reads and holds. A session file larger
 // than maxSessionFileBytes is skipped (the largest real sessions are around
 // 100 MB). A single line longer than maxSessionLineBytes is dropped, with a
-// note on stderr: in practice a huge tool result. A session whose kept text
-// passes maxSessionTextBytes is refused: the server takes a JSON body of at
-// most 5 MiB (httpapi.MaxBodyBytes), so it could not be uploaded anyway.
-// Variables so tests can lower them.
+// note on stderr: in practice a huge tool result. maxUploadBytes is the
+// server's JSON body limit (5 MiB, httpapi.MaxBodyBytes): a session whose
+// note would not fit in one upload is refused, both while it is read (so the
+// kept messages stay bounded) and, exactly, before it is sent. Variables so
+// tests can lower them.
 var (
     maxSessionFileBytes int64 = 1 << 30
     maxSessionLineBytes       = 64 << 20
-    maxSessionTextBytes       = 5 << 20
+    maxUploadBytes            = 5 << 20
 )
+
+// testHookBeforeSessionOpen runs between the check of a session's name and
+// its open, so a test can swap the entry in that window.
+var testHookBeforeSessionOpen = func(name string) {}
 
 // ConversationSync runs Phase 2: upload Claude Code session logs.
 // Scans the project directory for .jsonl files, diffs against the server,
@@ -195,14 +200,23 @@ func ConversationSync(client *api.Client, projectDir string, agentName string, u
             },
         }
 
-        var uploadResult struct {
-            Conversations *conversationConfig `json:"conversations"`
-        }
-        err = client.Post("/agent/memory/sync", map[string]interface{}{
+        body := map[string]interface{}{
             "conversations": map[string]interface{}{
                 "uploads": []conversationUpload{upload},
             },
-        }, &uploadResult)
+        }
+        // The exact size, as client.Post encodes it: the budget kept while
+        // reading counts only the message lines, not the header and metadata.
+        if encoded, err := json.Marshal(body); err != nil || len(encoded) > maxUploadBytes {
+            fmt.Fprintf(os.Stderr, "  CONV ERROR %s: the upload would be over %d bytes, the server's limit\n", sessionID, maxUploadBytes)
+            convErrors++
+            continue
+        }
+
+        var uploadResult struct {
+            Conversations *conversationConfig `json:"conversations"`
+        }
+        err = client.Post("/agent/memory/sync", body, &uploadResult)
         if err != nil {
             fmt.Fprintf(os.Stderr, "  CONV UPLOAD ERROR %s: %s\n", sessionID, err)
             convErrors++
@@ -288,6 +302,7 @@ func preprocessSession(root *os.Root, name string, agentName string, userName st
     if !checked.Mode().IsRegular() {
         return nil, 0, fmt.Errorf("not a regular file")
     }
+    testHookBeforeSessionOpen(name)
     f, err := root.OpenFile(name, sessionOpenFlags, 0)
     if err != nil {
         return nil, 0, err
@@ -297,6 +312,9 @@ func preprocessSession(root *os.Root, name string, agentName string, userName st
     if err != nil {
         return nil, 0, err
     }
+    // SameFile compares file identity, so this refuses reading any file
+    // other than the one checked. A link put in place in the window that
+    // leads back to that same file would pass, and reads the same bytes.
     if !info.Mode().IsRegular() || !os.SameFile(checked, info) {
         return nil, 0, fmt.Errorf("replaced while it was being opened")
     }
@@ -305,19 +323,22 @@ func preprocessSession(root *os.Root, name string, agentName string, userName st
     }
 
     var messages []message
-    textBytes := 0
+    encodedBytes := 0
     droppedLines := 0
-    // Kept text over the cap cannot be uploaded (the server takes a body of
-    // at most 5 MiB), so the session is refused rather than held in memory.
+    // Each kept message is budgeted at what its line costs in the upload:
+    // the line formatConversation writes, JSON-escaped, plus the separator.
+    // A session over the server's limit could not be uploaded, so it is
+    // refused here rather than held in memory.
     keep := func(speaker string, ts time.Time, text string) error {
         if text == "" {
             return nil
         }
-        textBytes += len(text)
-        if textBytes > maxSessionTextBytes {
-            return fmt.Errorf("conversation text over %d bytes, more than one upload can hold", maxSessionTextBytes)
+        msg := message{Timestamp: ts, Speaker: speaker, Text: text}
+        encodedBytes += encodedLen(formatMessageLine(msg)) + len(`\n`)
+        if encodedBytes > maxUploadBytes {
+            return fmt.Errorf("conversation over %d bytes once encoded, more than one upload can hold", maxUploadBytes)
         }
-        messages = append(messages, message{Timestamp: ts, Speaker: speaker, Text: text})
+        messages = append(messages, msg)
         return nil
     }
     // Read no further than the size at open. A session still being written
@@ -479,14 +500,26 @@ func formatConversation(sessionID string, projectDir string, messages []message)
         if i > 0 {
             b.WriteString("\n")
         }
-        timeStr := ""
-        if !msg.Timestamp.IsZero() {
-            timeStr = msg.Timestamp.Format("15:04")
-        }
-        fmt.Fprintf(&b, "[%s %s] %s\n", timeStr, msg.Speaker, msg.Text)
+        b.WriteString(formatMessageLine(msg))
     }
 
     return b.String()
+}
+
+// formatMessageLine is one message's line in the conversation note.
+func formatMessageLine(msg message) string {
+    timeStr := ""
+    if !msg.Timestamp.IsZero() {
+        timeStr = msg.Timestamp.Format("15:04")
+    }
+    return fmt.Sprintf("[%s %s] %s\n", timeStr, msg.Speaker, msg.Text)
+}
+
+// encodedLen is how many bytes s takes inside a JSON string as json.Marshal
+// writes it: escapes counted, the quotes not.
+func encodedLen(s string) int {
+    b, _ := json.Marshal(s)
+    return len(b) - 2
 }
 
 // parseTimestamp tries to parse an ISO 8601 timestamp string.

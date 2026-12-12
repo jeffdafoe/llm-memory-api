@@ -200,24 +200,89 @@ func TestPreprocessSessionRefusesSwappedEntry(t *testing.T) {
     }
 }
 
-// A session whose kept text passes the cap is refused (not uploaded), and
-// the sessions under it still upload.
-func TestConversationSyncRefusesTooMuchText(t *testing.T) {
-    old := maxSessionTextBytes
-    maxSessionTextBytes = 100
-    defer func() { maxSessionTextBytes = old }()
+// A session that would not fit in one upload is refused and not posted, and
+// the session under the limit still uploads. Three ways over: long text;
+// many short messages whose text is small but whose encoded lines are not
+// (caught while reading); and a message that fits but whose upload, with the
+// header and metadata, does not (caught by the exact check before sending).
+func TestConversationSyncRefusesOversizedUploads(t *testing.T) {
+    old := maxUploadBytes
+    maxUploadBytes = 2000
+    defer func() { maxUploadBytes = old }()
 
+    const (
+        sessionLongText = sessionBig
+        sessionMany     = "55555555-5555-5555-5555-555555555555"
+        sessionEnvelope = "66666666-6666-6666-6666-666666666666"
+    )
     projectDir := t.TempDir()
     write(t, filepath.Join(projectDir, sessionPlain+".jsonl"), sessionLine("short"))
-    write(t, filepath.Join(projectDir, sessionBig+".jsonl"),
-        sessionLine(strings.Repeat("a", 60))+sessionLine(strings.Repeat("b", 60)))
+    write(t, filepath.Join(projectDir, sessionLongText+".jsonl"),
+        sessionLine(strings.Repeat("a", 1200))+sessionLine(strings.Repeat("b", 1200)))
+    // 300 bytes of text, about 6 KB of lines.
+    write(t, filepath.Join(projectDir, sessionMany+".jsonl"), strings.Repeat(sessionLine("x"), 300))
+    write(t, filepath.Join(projectDir, sessionEnvelope+".jsonl"), sessionLine(strings.Repeat("e", 1900)))
 
     offered, uploaded := syncConversations(t, projectDir)
 
-    if len(offered) != 2 {
-        t.Errorf("offered %v, want both", offered)
+    if len(offered) != 4 {
+        t.Errorf("offered %v, want all four", offered)
     }
     if len(uploaded) != 1 || !strings.Contains(uploaded[0], "short") {
-        t.Errorf("uploaded %q, want only the short session", uploaded)
+        t.Errorf("uploaded %d note(s), want only the short session", len(uploaded))
+    }
+}
+
+// The name is a regular file when it is checked, and is swapped for a link
+// to another file in the folder before the open: the open follows the link
+// (os.Root does, inside the folder) and SameFile refuses what it opened.
+func TestPreprocessSessionRefusesEntrySwappedBeforeOpen(t *testing.T) {
+    dir := t.TempDir()
+    name := sessionPlain + ".jsonl"
+    write(t, filepath.Join(dir, name), sessionLine("checked text"))
+    write(t, filepath.Join(dir, "other.jsonl"), sessionLine("other text"))
+    probe := filepath.Join(dir, "probe")
+    if err := os.Symlink("other.jsonl", probe); err != nil {
+        t.Skipf("cannot make a file link here: %v", err)
+    }
+    os.Remove(probe)
+    root, err := os.OpenRoot(dir)
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer root.Close()
+
+    defer func() { testHookBeforeSessionOpen = func(string) {} }()
+    testHookBeforeSessionOpen = func(string) {
+        if err := os.Remove(filepath.Join(dir, name)); err != nil {
+            t.Fatal(err)
+        }
+        if err := os.Symlink("other.jsonl", filepath.Join(dir, name)); err != nil {
+            t.Fatal(err)
+        }
+    }
+
+    messages, _, err := preprocessSession(root, name, "agent", "user")
+    if err == nil {
+        t.Errorf("read the swapped-in file: %+v", messages)
+    }
+}
+
+// The budget kept while reading counts the encoded lines, not the raw text:
+// many short messages are refused before they are all held.
+func TestPreprocessSessionBudgetsEncodedLines(t *testing.T) {
+    old := maxUploadBytes
+    maxUploadBytes = 2000
+    defer func() { maxUploadBytes = old }()
+
+    dir := t.TempDir()
+    write(t, filepath.Join(dir, "many.jsonl"), strings.Repeat(sessionLine("x"), 300))
+    root, err := os.OpenRoot(dir)
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer root.Close()
+    if messages, _, err := preprocessSession(root, "many.jsonl", "agent", "user"); err == nil {
+        t.Errorf("kept %d messages over the budget", len(messages))
     }
 }
