@@ -11,6 +11,8 @@ DELETE FROM config WHERE key IN (
 );
 
 DROP INDEX IF EXISTS idx_mail_from_actor_sent;
+DROP INDEX IF EXISTS idx_mail_sent_at;
+DROP INDEX IF EXISTS idx_mail_in_reply_to;
 
 ALTER TABLE mail DROP CONSTRAINT mail_in_reply_to_fkey;
 ALTER TABLE mail ADD CONSTRAINT mail_in_reply_to_fkey

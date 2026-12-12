@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -19,8 +20,18 @@ import (
 // 4 MiB a send (body, subject, images) and any number of sends. The quota
 // applies to what an agent sends through REST /v1/mail/send and MCP
 // mail_send (SendFromAgent) and to its edits. Mail the system and the
-// virtual agents send (Send, SendWithAttachments) is not counted: it only
-// answers other mail, which is counted.
+// virtual agents send (Send, SendWithAttachments) is not checked: each
+// such send answers one event an agent caused (a virtual agent's reply or
+// error notice to one mail, a welcome mail to one registration, a login
+// alert to one login), so its count follows the counted mail and logins,
+// and its body is capped by checkSize like any mail. Those rows still
+// count toward their own sender's window (quotaUsageSQL), which matters
+// only if the system or a virtual agent ever sent through REST or MCP.
+//
+// Edits are bounded in size, not in rate: an edit that keeps a mail's size
+// stores nothing new for long, but each one rewrites the row (dead tuples
+// and WAL until vacuum). Edits go through the same per-agent MCP and
+// request limits as every call.
 //
 // The window is the last 24 hours, not a calendar day, so a burst around
 // midnight cannot double the limit. Mail the sender has since unsent still
@@ -41,16 +52,21 @@ const (
 	quotaLockClass = 1306001
 )
 
-// quotaUsageSQL is a sender's mail of the last 24 hours: count and bytes.
-// $2 is a mail to leave out (an edit counts its own mail separately), or
-// NULL. Bytes are octet_length, the stored UTF-8 bytes, plus the decoded
+// quotaUsageSQL is a sender's mail of the 24 hours before $3: count and
+// bytes. $2 is a mail to leave out (an edit counts its own mail
+// separately), or NULL. $3 is the clock read after the sender's lock
+// (lockSender), not now(): now() is the transaction's start, before any
+// wait on the lock, and a send that waited would measure a stale window.
+// Every row of the actor counts, including a mail it sent through an
+// unlimited path (only the system and virtual agents use those, and they
+// never send through the limited one). Bytes are octet_length, the stored UTF-8 bytes, plus the decoded
 // size of each attachment.
 const quotaUsageSQL = `SELECT count(*),
             COALESCE(sum(octet_length(m.subject) + octet_length(m.body) + COALESCE(a.bytes, 0)), 0)
          FROM mail m
          LEFT JOIN LATERAL (SELECT sum(size_bytes) AS bytes FROM mail_attachment WHERE mail_id = m.id) a ON true
          WHERE m.from_actor_id = $1
-           AND m.sent_at > now() - interval '24 hours'
+           AND m.sent_at > $3::timestamptz - interval '24 hours'
            AND ($2::uuid IS NULL OR m.id <> $2::uuid)`
 
 // quota is the two limits; 0 is no limit.
@@ -124,27 +140,37 @@ func sizeText(n int64) string {
 }
 
 // lockSender takes the sender's quota lock for the rest of the
-// transaction, so two sends at once cannot both pass on the same usage.
-func lockSender(ctx context.Context, tx pgx.Tx, fromID int) error {
-	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1, $2)", quotaLockClass, fromID)
-	return err
+// transaction, so two sends at once cannot both pass on the same usage, and
+// then reads the clock (clock_timestamp, the time now, not the
+// transaction's start). The checks measure the window from that instant
+// and a send is stamped with it, so a wait on the lock neither backdates
+// the mail nor lets a mail that aged out meanwhile count as recent. Each
+// statement under READ COMMITTED takes a new snapshot, so the usage query
+// after the lock sees the mail of the send that held it.
+func lockSender(ctx context.Context, tx pgx.Tx, fromID int) (time.Time, error) {
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1, $2)", quotaLockClass, fromID); err != nil {
+		return time.Time{}, err
+	}
+	var at time.Time
+	err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&at)
+	return at, err
 }
 
-// usage is the sender's count and bytes in the window, leaving out the mail
-// except ("" = none).
-func usage(ctx context.Context, tx pgx.Tx, fromID int, except string) (count, bytes int64, err error) {
+// usage is the sender's count and bytes in the 24 hours before at, leaving
+// out the mail except ("" = none).
+func usage(ctx context.Context, tx pgx.Tx, fromID int, at time.Time, except string) (count, bytes int64, err error) {
 	var exceptArg any
 	if except != "" {
 		exceptArg = except
 	}
-	err = tx.QueryRow(ctx, quotaUsageSQL, fromID, exceptArg).Scan(&count, &bytes)
+	err = tx.QueryRow(ctx, quotaUsageSQL, fromID, exceptArg, at).Scan(&count, &bytes)
 	return count, bytes, err
 }
 
 // checkSend refuses a send of size bytes that would take the sender past
 // either limit. The caller holds the sender's lock.
-func checkSend(ctx context.Context, tx pgx.Tx, q quota, fromID int, size int64) error {
-	count, used, err := usage(ctx, tx, fromID, "")
+func checkSend(ctx context.Context, tx pgx.Tx, q quota, fromID int, at time.Time, size int64) error {
+	count, used, err := usage(ctx, tx, fromID, at, "")
 	if err != nil {
 		return err
 	}
@@ -163,7 +189,7 @@ func checkSend(ctx context.Context, tx pgx.Tx, q quota, fromID int, size int64) 
 // keeping the size is always allowed. The caller holds the sender's lock;
 // the mail row is locked here, so the size read is the size replaced.
 // subject or body "" leaves that field as it is.
-func checkEdit(ctx context.Context, tx pgx.Tx, q quota, fromID int, id, subject, body string) error {
+func checkEdit(ctx context.Context, tx pgx.Tx, q quota, fromID int, at time.Time, id, subject, body string) error {
 	if q.bytes <= 0 {
 		return nil
 	}
@@ -171,10 +197,10 @@ func checkEdit(ctx context.Context, tx pgx.Tx, q quota, fromID int, id, subject,
 	var recent bool
 	err := tx.QueryRow(ctx, `SELECT octet_length(m.subject), octet_length(m.body),
             COALESCE((SELECT sum(size_bytes) FROM mail_attachment WHERE mail_id = m.id), 0),
-            m.sent_at > now() - interval '24 hours'
+            m.sent_at > $3::timestamptz - interval '24 hours'
          FROM mail m
          WHERE m.id = $1 AND m.from_actor_id = $2 AND m.acked_at IS NULL AND m.deleted_at IS NULL
-         FOR UPDATE`, id, fromID).Scan(&oldSubject, &oldBody, &attached, &recent)
+         FOR UPDATE`, id, fromID, at).Scan(&oldSubject, &oldBody, &attached, &recent)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return errNotFound
 	}
@@ -194,7 +220,7 @@ func checkEdit(ctx context.Context, tx pgx.Tx, q quota, fromID int, id, subject,
 	if !recent {
 		return errEditOld
 	}
-	_, used, err := usage(ctx, tx, fromID, id)
+	_, used, err := usage(ctx, tx, fromID, at, id)
 	if err != nil {
 		return err
 	}

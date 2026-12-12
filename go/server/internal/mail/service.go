@@ -176,18 +176,27 @@ func (s *Service) send(ctx context.Context, toAgent, fromAgent, subject, body, i
 // attachments, the row and the attachments share a transaction: a failure
 // part way leaves neither. With a quota (not off), the transaction also
 // holds the sender's quota lock from the usage check to the commit, so
-// sends at once are counted one after another.
+// sends at once are counted one after another, and the mail is stamped
+// with the clock read after the lock (lockSender), the same instant its
+// usage check measured the window from.
 func (s *Service) insertMail(ctx context.Context, toID, fromID int, subject, body, inReplyTo string, attachments []Attachment, limits quota) (string, time.Time, error) {
-	insert := "INSERT INTO mail (to_actor_id, from_actor_id, subject, body) VALUES ($1, $2, $3, $4) RETURNING id, sent_at"
+	columns := []string{"to_actor_id", "from_actor_id", "subject", "body"}
 	args := []any{toID, fromID, subject, body}
 	if inReplyTo != "" {
-		insert = "INSERT INTO mail (to_actor_id, from_actor_id, subject, body, in_reply_to) VALUES ($1, $2, $3, $4, $5) RETURNING id, sent_at"
+		columns = append(columns, "in_reply_to")
 		args = append(args, inReplyTo)
+	}
+	insert := func() string {
+		marks := make([]string, len(args))
+		for i := range marks {
+			marks[i] = fmt.Sprintf("$%d", i+1)
+		}
+		return fmt.Sprintf("INSERT INTO mail (%s) VALUES (%s) RETURNING id, sent_at", strings.Join(columns, ", "), strings.Join(marks, ", "))
 	}
 	var id string
 	var sentAt time.Time
 	if len(attachments) == 0 && limits.off() {
-		err := s.DB.QueryRow(ctx, insert, args...).Scan(&id, &sentAt)
+		err := s.DB.QueryRow(ctx, insert(), args...).Scan(&id, &sentAt)
 		return id, sentAt, err
 	}
 	tx, err := s.DB.Begin(ctx)
@@ -198,14 +207,17 @@ func (s *Service) insertMail(ctx context.Context, toID, fromID int, subject, bod
 	// transaction that returned early.
 	defer tx.Rollback(ctx)
 	if !limits.off() {
-		if err := lockSender(ctx, tx, fromID); err != nil {
+		at, err := lockSender(ctx, tx, fromID)
+		if err != nil {
 			return "", time.Time{}, err
 		}
-		if err := checkSend(ctx, tx, limits, fromID, mailBytes(subject, body, attachments)); err != nil {
+		if err := checkSend(ctx, tx, limits, fromID, at, mailBytes(subject, body, attachments)); err != nil {
 			return "", time.Time{}, err
 		}
+		columns = append(columns, "sent_at")
+		args = append(args, at)
 	}
-	if err := tx.QueryRow(ctx, insert, args...).Scan(&id, &sentAt); err != nil {
+	if err := tx.QueryRow(ctx, insert(), args...).Scan(&id, &sentAt); err != nil {
 		return "", time.Time{}, err
 	}
 	if err := insertAttachments(ctx, tx, id, attachments); err != nil {
@@ -507,10 +519,11 @@ func (s *Service) editWithQuota(ctx context.Context, fromID int, id, subject, bo
 	}
 	// Rollback after a Commit is a no-op.
 	defer tx.Rollback(ctx)
-	if err := lockSender(ctx, tx, fromID); err != nil {
+	at, err := lockSender(ctx, tx, fromID)
+	if err != nil {
 		return err
 	}
-	if err := checkEdit(ctx, tx, limits, fromID, id, subject, body); err != nil {
+	if err := checkEdit(ctx, tx, limits, fromID, at, id, subject, body); err != nil {
 		return err
 	}
 	if err := update(tx); err != nil {

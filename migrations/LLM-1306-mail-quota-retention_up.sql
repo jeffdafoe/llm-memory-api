@@ -29,5 +29,9 @@ ALTER TABLE mail ADD CONSTRAINT mail_in_reply_to_fkey
 
 -- The quota sums one sender's mail of the last 24 hours on every send.
 CREATE INDEX IF NOT EXISTS idx_mail_from_actor_sent ON mail (from_actor_id, sent_at);
+-- The purge picks old mail by sent_at, and each deleted mail looks up its
+-- replies to set their in_reply_to NULL; without these both scan the table.
+CREATE INDEX IF NOT EXISTS idx_mail_sent_at ON mail (sent_at);
+CREATE INDEX IF NOT EXISTS idx_mail_in_reply_to ON mail (in_reply_to) WHERE in_reply_to IS NOT NULL;
 
 COMMIT;

@@ -3,6 +3,7 @@ package cleanup
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -93,9 +94,75 @@ func TestPurgeMailRules(t *testing.T) {
 		t.Errorf("left %v", got)
 	}
 
-	// A malformed age is an error, never a shorter window.
+	// A malformed age is an error, never a shorter window, and the other
+	// rule still runs.
+	mailRow(t, pool, "unread-older", "200 days", "unread", "")
 	j.Config = storeOf(mailKeys("9O", "180"))
-	if _, _, err := j.PurgeMail(ctx); err == nil {
-		t.Error("no error for a malformed mail_retention_days")
+	if _, purged, err := j.PurgeMail(ctx); err == nil || purged != 1 {
+		t.Errorf("malformed mail_retention_days: err %v, purged %d; want an error and the unread rule's 1", err, purged)
+	}
+	if got := remaining(t, pool, "SELECT subject FROM mail"); !sameSet(got, "read-new", "unread-91", "unread-179", "reply-new") {
+		t.Errorf("left %v", got)
+	}
+}
+
+// A mail acked while the purge runs is judged as acked. With read
+// retention off, an unread mail past the unread age that is being acked
+// must stay: the purge may skip it or re-check it, never delete it on its
+// old, unread state.
+func TestPurgeMailSkipsAMailAckedMeanwhile(t *testing.T) {
+	pool := testutil.ScratchDB(t, testutil.TextEmbeddings(t, testutil.RealSchema(t))...)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, "INSERT INTO actors (name) VALUES ('a'), ('b')"); err != nil {
+		t.Fatal(err)
+	}
+	id := mailRow(t, pool, "acked-meanwhile", "200 days", "unread", "")
+
+	ack, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ack.Rollback(ctx)
+	if _, err := ack.Exec(ctx, "UPDATE mail SET acked_at = now() WHERE id = $1", id); err != nil {
+		t.Fatal(err)
+	}
+
+	j := &Job{DB: pool, Config: storeOf(mailKeys("0", "180")), Log: &recorder{}}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := j.PurgeMail(ctx)
+		done <- err
+	}()
+	// Let the purge either finish (it skipped the row) or block on the
+	// ack's row lock, then commit the ack.
+	finished := false
+	deadline := time.After(20 * time.Second)
+	for blocked := false; !blocked && !finished; {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			finished = true
+			continue
+		case <-deadline:
+			t.Fatal("the purge neither finished nor waited")
+		case <-time.After(20 * time.Millisecond):
+		}
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'DELETE FROM mail%')`).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ack.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !finished {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := remaining(t, pool, "SELECT subject FROM mail"); !sameSet(got, "acked-meanwhile") {
+		t.Errorf("left %v, want the acked mail kept", got)
 	}
 }

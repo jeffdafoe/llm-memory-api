@@ -2,6 +2,7 @@ package cleanup
 
 import (
 	"context"
+	"errors"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
@@ -30,48 +31,80 @@ var mailRules = []struct{ key, result, where string }{
 	{"mail_unread_retention_days", "unread", "acked_at IS NULL AND deleted_at IS NULL"},
 }
 
+// mailPurgeSQL is one batch of a rule. The rule's condition is in both
+// the batch query and the DELETE: a row an ack or unsend changes while the
+// DELETE waits for it is re-checked on its new version (Postgres re-runs a
+// waiting UPDATE or DELETE's own WHERE on the updated row), so a mail that
+// no longer fits the rule stays. SKIP LOCKED leaves a row a request holds
+// for the next run instead of waiting on it.
+func mailPurgeSQL(where string) string {
+	return `DELETE FROM mail WHERE id IN (
+                 SELECT id FROM mail
+                 WHERE ` + where + `
+                   AND sent_at < NOW() - INTERVAL '1 day' * $1
+                 LIMIT $2
+                 FOR UPDATE SKIP LOCKED)
+               AND ` + where + `
+               AND sent_at < NOW() - INTERVAL '1 day' * $1`
+}
+
 // PurgeMail hard-deletes mail past its retention age, in batches. A rule
-// whose key is 0 or less is off. Each batch is its own statement, so a
+// whose key is 0 or less is off. The two rules run on their own: a
+// malformed key or a failed batch in one does not stop the other, and the
+// errors are returned together. Each batch is its own statement, so a
 // failure keeps what earlier batches deleted; the next run deletes the
 // rest. It returns the result object and the total mails deleted.
 func (j *Job) PurgeMail(ctx context.Context) (logger.Fields, int64, error) {
 	result := logger.Fields{}
 	var total int64
+	var errs []error
 	for _, rule := range mailRules {
-		days, on, err := j.retentionDays(rule.key)
+		purged, days, on, err := j.purgeMailRule(ctx, rule.key, rule.where)
 		if err != nil {
-			return nil, 0, err
+			if purged > 0 {
+				// Earlier batches are already committed. Pass logs only
+				// the error, so say here what was deleted before it.
+				j.log("mail-partial", logger.Fields{{Key: rule.result, Value: purged}, {Key: "failedRule", Value: rule.key}})
+			}
+			total += purged
+			errs = append(errs, err)
+			continue
 		}
 		if !on {
 			continue
-		}
-		sql := `DELETE FROM mail WHERE id IN (
-                 SELECT id FROM mail
-                 WHERE ` + rule.where + `
-                   AND sent_at < NOW() - INTERVAL '1 day' * $1
-                 LIMIT $2)`
-		var purged int64
-		for {
-			tag, err := j.DB.Exec(ctx, sql, jsutil.Num(days), mailPurgeBatch)
-			if err != nil {
-				// Earlier batches are already committed. Pass logs only the
-				// error, so say here what was deleted before it.
-				partial := append(result, logger.Field{Key: rule.result, Value: purged})
-				j.log("mail-partial", append(partial, logger.Field{Key: "failedRule", Value: rule.key}))
-				return nil, 0, err
-			}
-			purged += tag.RowsAffected()
-			if tag.RowsAffected() < mailPurgeBatch {
-				break
-			}
 		}
 		result = append(result,
 			logger.Field{Key: rule.result, Value: purged},
 			logger.Field{Key: rule.key, Value: jsNumber(days)})
 		total += purged
 	}
-	if total > 0 {
+	// A rule that worked is logged also when the other failed: Pass logs
+	// only the error.
+	if len(result) > 0 && total > 0 {
 		j.log("mail-purged", result)
 	}
+	if len(errs) > 0 {
+		return nil, total, errors.Join(errs...)
+	}
 	return result, total, nil
+}
+
+// purgeMailRule runs one rule's batches until a batch deletes fewer than
+// mailPurgeBatch. purged counts what it deleted, also when it then fails.
+func (j *Job) purgeMailRule(ctx context.Context, key, where string) (purged int64, days float64, on bool, err error) {
+	days, on, err = j.retentionDays(key)
+	if err != nil || !on {
+		return 0, days, on, err
+	}
+	sql := mailPurgeSQL(where)
+	for {
+		tag, err := j.DB.Exec(ctx, sql, jsutil.Num(days), mailPurgeBatch)
+		if err != nil {
+			return purged, days, on, err
+		}
+		purged += tag.RowsAffected()
+		if tag.RowsAffected() < mailPurgeBatch {
+			return purged, days, on, nil
+		}
+	}
 }

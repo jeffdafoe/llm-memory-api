@@ -272,3 +272,94 @@ func TestRESTSendIsLimited(t *testing.T) {
 		t.Errorf("%d mails stored, want 1", n)
 	}
 }
+
+// holdSenderLock takes the sender's quota lock in its own transaction,
+// runs op in a goroutine, waits until Postgres shows op blocked on the
+// lock, keeps it waiting until release, then lets go and returns op's
+// error. An op that finishes without waiting fails the test.
+func holdSenderLock(t *testing.T, pool *pgxpool.Pool, release time.Time, op func() error) error {
+	t.Helper()
+	ctx := context.Background()
+	holder, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback(ctx)
+	if _, err := holder.Exec(ctx, "SELECT pg_advisory_xact_lock($1, (SELECT id FROM actors WHERE name = 'sender'))", quotaLockClass); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- op() }()
+	deadline := time.After(20 * time.Second)
+	for waiting := false; !waiting; {
+		select {
+		case err := <-done:
+			t.Fatalf("the operation did not wait for the lock: %v", err)
+		case <-deadline:
+			t.Fatal("the operation neither finished nor waited on the lock")
+		case <-time.After(20 * time.Millisecond):
+		}
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'advisory')`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(time.Until(release))
+	if err := holder.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return <-done
+}
+
+// The window is measured from when the sender's lock is taken, not from
+// the transaction's start: a mail that ages out of the 24 hours while a
+// send waits on the lock no longer counts, and the new mail is stamped
+// after the wait, not backdated to before it.
+func TestQuotaWindowStartsAfterTheLockWait(t *testing.T) {
+	s, pool := quotaService(t, "1", "0")
+	ctx := context.Background()
+	var old time.Time
+	if err := pool.QueryRow(ctx, `INSERT INTO mail (subject, body, from_actor_id, to_actor_id, sent_at)
+        SELECT 's', 'b', f.id, r.id, clock_timestamp() - interval '24 hours' + interval '2 seconds'
+        FROM actors f, actors r WHERE f.name = 'sender' AND r.name = 'rcpt'
+        RETURNING sent_at`).Scan(&old); err != nil {
+		t.Fatal(err)
+	}
+	var sent *Sent
+	err := holdSenderLock(t, pool, time.Now().Add(3*time.Second), func() error {
+		var err error
+		sent, err = s.SendFromAgent(ctx, "rcpt", "sender", "s", "b", "", nil)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("send after the old mail aged out: %v", err)
+	}
+	var stamped time.Time
+	if err := pool.QueryRow(ctx, "SELECT sent_at FROM mail WHERE id = $1", sent.ID).Scan(&stamped); err != nil {
+		t.Fatal(err)
+	}
+	if !stamped.After(old.Add(24 * time.Hour)) {
+		t.Errorf("new mail stamped %v, before the old one left the window at %v", stamped, old.Add(24*time.Hour))
+	}
+}
+
+// An edit that waits on the lock while its mail ages out is judged by the
+// time after the wait: the mail is old by then, so it may not grow.
+func TestQuotaEditJudgedAfterTheLockWait(t *testing.T) {
+	s, pool := quotaService(t, "0", "1000")
+	ctx := context.Background()
+	var id string
+	if err := pool.QueryRow(ctx, `INSERT INTO mail (subject, body, from_actor_id, to_actor_id, sent_at)
+        SELECT 's', 'b', f.id, r.id, clock_timestamp() - interval '24 hours' + interval '2 seconds'
+        FROM actors f, actors r WHERE f.name = 'sender' AND r.name = 'rcpt'
+        RETURNING id`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	err := holdSenderLock(t, pool, time.Now().Add(3*time.Second), func() error {
+		_, err := s.Edit(ctx, id, "sender", "", "longer body")
+		return err
+	})
+	if err != errEditOld {
+		t.Errorf("edit of a mail that aged out during the wait: %v", err)
+	}
+}
