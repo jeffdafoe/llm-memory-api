@@ -531,6 +531,22 @@ func (rt *Routes) actorsVisibilitySave(w http.ResponseWriter, r *http.Request) e
 			if err != nil {
 				return err
 			}
+			// A wildcard is sight over the holder's own realms
+			// (visibility.Visibility), so the caller's wildcard covers only
+			// the caller's realms. The actor's realms must be among them, or
+			// a caller with no realms (whose new agent gets the default
+			// realm) or one whose realms were narrowed since would hand out
+			// sight over a realm it cannot see itself (LLM-1308).
+			var inRealms bool
+			if err := rt.DB.QueryRow(r.Context(),
+				`SELECT t.realms <@ c.realms FROM actors t, actors c WHERE t.id = $1 AND c.id = $2`,
+				actorID, callerID).Scan(&inRealms); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if !inRealms {
+				httpapi.WriteError(w, http.StatusForbidden, "FORBIDDEN", "Granting wildcard visibility requires every realm of the actor to be one of yours")
+				return nil
+			}
 		}
 		// Before the existence check below, and in both modes, so that a
 		// hidden actor and a missing one get the same 403: the caller sees

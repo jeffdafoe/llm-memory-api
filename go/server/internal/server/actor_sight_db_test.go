@@ -207,3 +207,50 @@ func gatedSaves(t *testing.T, fx *accountFixture, table string, first, second [3
 		}
 	}
 }
+
+// A wildcard grant gives sight over the actor's realms, so a caller below
+// superadmin may give it only when the actor's realms are all among the
+// caller's own (LLM-1308). norma holds the wildcard; her agent (5) is in
+// "llm-memory".
+func TestWildcardGrantStaysInTheCallersRealmsDB(t *testing.T) {
+	const outside = `{"error":{"code":"FORBIDDEN","message":"Granting wildcard visibility requires every realm of the actor to be one of yours"}}`
+	wildcard := `{"actor_id":5,"wildcard":true,"grants":[]}`
+	wildcards := `SELECT count(*) FROM actor_visibility_configuration WHERE actor_id = 5 AND target_actor_id IS NULL`
+	for _, c := range []struct {
+		name         string
+		normasRealms string
+		wantOK       bool
+	}{
+		// No realms: the agent got the default realm at creation.
+		{"caller has no realms", `{}`, false},
+		// norma's realms were narrowed after she created the agent.
+		{"caller's realms narrowed", `{other}`, false},
+		{"caller in the agent's realm", `{llm-memory}`, true},
+		{"caller in more realms", `{llm-memory,other}`, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fx := newSightFixture(t)
+			fx.exec(`INSERT INTO actor_visibility_configuration (actor_id, target_actor_id) VALUES (2, NULL)`)
+			fx.exec(`UPDATE actors SET realms = $1 WHERE id = 2`, c.normasRealms)
+			fx.exec(`UPDATE actors SET realms = '{llm-memory}' WHERE id = 5`)
+			if c.wantOK {
+				fx.want("norma-token", "/admin/actors/visibility/save", wildcard, 200)
+				if n := fx.count(wildcards); n != 1 {
+					t.Fatalf("the agent has %d wildcards, want 1", n)
+				}
+				return
+			}
+			code, body := fx.post("norma-token", "/admin/actors/visibility/save", wildcard)
+			if code != 403 || body != outside {
+				t.Fatalf("%d %s, want 403 %s", code, body, outside)
+			}
+			if n := fx.count(wildcards); n != 0 {
+				t.Fatalf("the refused save left %d wildcards", n)
+			}
+		})
+	}
+	// A superadmin is not bound by realms.
+	fx := newSightFixture(t)
+	fx.exec(`UPDATE actors SET realms = '{llm-memory}' WHERE id = 5`)
+	fx.want("root-token", "/admin/actors/visibility/save", wildcard, 200)
+}

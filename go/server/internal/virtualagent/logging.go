@@ -186,9 +186,15 @@ func (s *Service) ExtractLearnings(ctx context.Context, a *Agent, system provide
 	prompt := providers.TextPrompt("You are a knowledge extraction assistant. Your job is to identify key facts worth remembering from interactions.")
 	user := "System prompt:\n" + flat + "\n\nUser message:\n" + userMessage + "\n\nYour response:\n" + responseText +
 		"\n\n---\n\n" + buildExtractionPrompt(interactionType, contextHint)
+	// The extraction is a second provider call after every reply, so it
+	// keeps the agent's cost limit, and with it an in-flight slot (Invoke's
+	// gate takes one for a call that skips only the rate limit), as
+	// enrichment does (LLM-1308). It skips the rate limit: counting it would
+	// halve the replies an agent's window allows. An agent over its limit,
+	// or with every slot taken, saves no learning for this reply.
 	result, err := s.Invoke(ctx, a.Name, InvokeOptions{
 		SystemPrompt: &prompt, UserMessage: user, Context: "learning",
-		SkipRateLimit: true, SkipCostLimit: true,
+		SkipRateLimit: true,
 	})
 	if err != nil {
 		return err
