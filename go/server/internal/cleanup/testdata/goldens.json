@@ -18,7 +18,9 @@
     "sim_chat_retention_days": "14",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -408,7 +410,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -460,7 +464,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -512,7 +518,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -563,7 +571,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -614,7 +624,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -676,7 +688,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -728,7 +742,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -781,7 +797,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -899,7 +917,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -971,7 +991,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -1276,7 +1298,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -1351,7 +1375,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -1416,7 +1442,9 @@
     "sim_chat_retention_days": "14",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -1509,7 +1537,9 @@
     "sim_chat_retention_days": "14",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -1626,7 +1656,9 @@
     "sim_chat_retention_days": "14",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -1709,7 +1741,9 @@
     "sim_chat_retention_days": "14",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -1776,7 +1810,9 @@
     "sim_chat_retention_days": "14",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -1851,7 +1887,9 @@
     "sim_chat_retention_days": "14",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -1956,7 +1994,9 @@
     "conversation_retention_days": "",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -2019,7 +2059,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -2111,7 +2153,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -2192,7 +2236,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -2273,7 +2319,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -2354,7 +2402,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -2435,7 +2485,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -2516,7 +2568,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -2597,7 +2651,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -2678,7 +2734,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -2759,7 +2817,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -2840,7 +2900,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -2921,7 +2983,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -3002,7 +3066,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -3083,7 +3149,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -3158,7 +3226,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -3233,7 +3303,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -3309,7 +3381,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -3376,7 +3450,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -3453,7 +3529,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -3520,7 +3598,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -3597,7 +3677,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -3673,7 +3755,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -3740,7 +3824,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -3816,7 +3902,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -3921,7 +4009,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -4026,7 +4116,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -4131,7 +4223,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -4236,7 +4330,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -4288,7 +4384,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -4369,7 +4467,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -4474,7 +4574,9 @@
     "sim_chat_retention_days": "0",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -4552,7 +4654,9 @@
     "sim_chat_retention_days": "abc",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -4604,7 +4708,9 @@
     "sim_chat_retention_days": "-3",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -4656,7 +4762,9 @@
     "sim_chat_retention_days": " 7days",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -4749,7 +4857,9 @@
     "sim_chat_retention_days": "1e3",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -4842,7 +4952,9 @@
     "sim_chat_retention_days": "0x10",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -4935,7 +5047,9 @@
     "sim_chat_retention_days": "3.9",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {
@@ -5028,7 +5142,9 @@
     "sim_chat_retention_days": "",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -5080,7 +5196,9 @@
     "sim_chat_retention_days": "99999999999999999999999",
     "access_request_retention_days": "0",
     "pending_access_request_retention_days": "0",
-    "error_log_retention_days": "0"
+    "error_log_retention_days": "0",
+    "mail_retention_days": "0",
+    "mail_unread_retention_days": "0"
    },
    "script": [
     {

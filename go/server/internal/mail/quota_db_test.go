@@ -1,0 +1,274 @@
+package mail
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
+)
+
+// The daily send quota (LLM-1306) against a real Postgres: what these check
+// is the usage SQL (the 24-hour window, unsent mail, attachment bytes), the
+// sender lock and the edit check, which a mock cannot show.
+// testutil.ScratchDB says when they run.
+
+// quotaService is a Service on a scratch database with the agents "sender"
+// and "rcpt" and the given limits ("" leaves a key unset: the default).
+func quotaService(t *testing.T, count, bytes string) (*Service, *pgxpool.Pool) {
+	t.Helper()
+	pool := testutil.ScratchDB(t, testutil.TextEmbeddings(t, testutil.RealSchema(t))...)
+	if _, err := pool.Exec(context.Background(), "INSERT INTO actors (name) VALUES ('sender'), ('rcpt')"); err != nil {
+		t.Fatal(err)
+	}
+	store := config.NewStore()
+	if count != "" {
+		store.Set(DailySendLimitKey, count)
+	}
+	if bytes != "" {
+		store.Set(DailySendBytesKey, bytes)
+	}
+	cache := actors.NewCache(pool)
+	return &Service{DB: pool, Config: store, Actors: cache, Log: logger.New(pool, cache, "")}, pool
+}
+
+func storedMail(t *testing.T, pool *pgxpool.Pool) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(context.Background(), "SELECT count(*) FROM mail").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func isLimit(err error, text string) bool {
+	return status(err) == http.StatusTooManyRequests && err.Error() == text
+}
+
+func TestQuotaCountsSendsInTheLast24Hours(t *testing.T) {
+	s, pool := quotaService(t, "3", "0")
+	ctx := context.Background()
+	send := func() error {
+		_, err := s.SendFromAgent(ctx, "rcpt", "sender", "s", "b", "", nil)
+		return err
+	}
+	var ids []string
+	for i := 0; i < 3; i++ {
+		sent, err := s.SendFromAgent(ctx, "rcpt", "sender", "s", "b", "", nil)
+		if err != nil {
+			t.Fatalf("send %d: %v", i+1, err)
+		}
+		ids = append(ids, sent.ID)
+	}
+	const refusal = "Daily mail limit reached: 3 messages in 24 hours. Try again later."
+	if err := send(); !isLimit(err, refusal) {
+		t.Fatalf("fourth send: %v", err)
+	}
+	if n := storedMail(t, pool); n != 3 {
+		t.Errorf("%d mails stored after the refusal, want 3", n)
+	}
+
+	// Unsent mail still counts: the row stays.
+	if _, err := s.Unsend(ctx, ids[0], "sender"); err != nil {
+		t.Fatal(err)
+	}
+	if err := send(); !isLimit(err, refusal) {
+		t.Errorf("send after an unsend: %v", err)
+	}
+
+	// Mail sent more than 24 hours ago drops out of the window.
+	if _, err := pool.Exec(ctx, "UPDATE mail SET sent_at = now() - interval '25 hours' WHERE id = $1", ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	if err := send(); err != nil {
+		t.Errorf("send with one mail out of the window: %v", err)
+	}
+
+	// The system and the virtual agents' path is not limited.
+	if _, err := s.SendWithAttachments(ctx, "rcpt", "sender", "s", "b", "", nil); err != nil {
+		t.Errorf("unlimited send: %v", err)
+	}
+
+	// 0 turns the limit off.
+	s.Config.Set(DailySendLimitKey, "0")
+	if err := send(); err != nil {
+		t.Errorf("send with the limit off: %v", err)
+	}
+}
+
+func TestQuotaBytesCountAttachments(t *testing.T) {
+	ctx := context.Background()
+	image := Attachment{Filename: "a.png", MediaType: "image/png", Data: pngData}
+	// Room for the first mail (subject, body and image) and 9 more bytes.
+	first := int64(len("s")+len("hello")) + int64(len(pngData))
+	s, pool := quotaService(t, "0", "")
+	s.Config.Set(DailySendBytesKey, itoa(first+9))
+
+	if _, err := s.SendFromAgent(ctx, "rcpt", "sender", "s", "hello", "", []Attachment{image}); err != nil {
+		t.Fatal(err)
+	}
+	// 9 bytes fit; 10 do not. Without the image's bytes in the usage, the
+	// 10 would fit easily.
+	if _, err := s.SendFromAgent(ctx, "rcpt", "sender", "s", "12345678", "", nil); err != nil {
+		t.Fatalf("send that fits: %v", err)
+	}
+	text := "Daily mail limit reached: " + itoa(first+9) + " bytes in 24 hours. Try again later."
+	if _, err := s.SendFromAgent(ctx, "rcpt", "sender", "s", "x", "", nil); !isLimit(err, text) {
+		t.Fatalf("send past the bytes: %v", err)
+	}
+	// A send's own attachments count too.
+	s.Config.Set(DailySendBytesKey, itoa(first+9+first-1))
+	if _, err := s.SendFromAgent(ctx, "rcpt", "sender", "s", "hello", "", []Attachment{image}); status(err) != http.StatusTooManyRequests {
+		t.Fatalf("send whose image goes past the bytes: %v", err)
+	}
+	if n := storedMail(t, pool); n != 2 {
+		t.Errorf("%d mails stored, want 2", n)
+	}
+	var images int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM mail_attachment").Scan(&images); err != nil || images != 1 {
+		t.Errorf("%d attachments stored (%v), want 1", images, err)
+	}
+}
+
+// Sends at once are counted one after another: a send waits for the
+// sender's lock, so it sees the mail of a send still in flight. Here the
+// test holds the lock with an uncommitted mail that fills the quota; the
+// send must wait on the lock, then be refused. Without the lock it would
+// read the old usage and store a second mail.
+func TestQuotaSendWaitsForASendInFlight(t *testing.T) {
+	s, pool := quotaService(t, "1", "0")
+	ctx := context.Background()
+	inFlight, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inFlight.Rollback(ctx)
+	var sender int
+	if err := inFlight.QueryRow(ctx, "SELECT id FROM actors WHERE name = 'sender'").Scan(&sender); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inFlight.Exec(ctx, "SELECT pg_advisory_xact_lock($1, $2)", quotaLockClass, sender); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inFlight.Exec(ctx, `INSERT INTO mail (subject, body, from_actor_id, to_actor_id)
+        SELECT 's', 'b', $1, id FROM actors WHERE name = 'rcpt'`, sender); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.SendFromAgent(ctx, "rcpt", "sender", "s", "b", "", nil)
+		done <- err
+	}()
+	// Wait until Postgres shows the send blocked on the advisory lock. A
+	// send that does not take the lock finishes instead (with the old
+	// usage, so it succeeds) and fails the test.
+	deadline := time.After(20 * time.Second)
+	for waiting := false; !waiting; {
+		select {
+		case err := <-done:
+			t.Fatalf("the send did not wait for the one in flight: %v", err)
+		case <-deadline:
+			t.Fatal("the send neither finished nor waited on the lock")
+		case <-time.After(20 * time.Millisecond):
+		}
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'advisory')`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := inFlight.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !isLimit(err, "Daily mail limit reached: 1 messages in 24 hours. Try again later.") {
+		t.Errorf("send after the one in flight: %v", err)
+	}
+	if n := storedMail(t, pool); n != 1 {
+		t.Errorf("%d mails stored, want 1", n)
+	}
+}
+
+func TestQuotaLimitsEditGrowth(t *testing.T) {
+	s, pool := quotaService(t, "0", "100")
+	ctx := context.Background()
+	sent, err := s.SendFromAgent(ctx, "rcpt", "sender", "s", "0123456789", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := func() string {
+		t.Helper()
+		var b string
+		if err := pool.QueryRow(ctx, "SELECT body FROM mail WHERE id = $1", sent.ID).Scan(&b); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// Growing to the limit is allowed: the mail's old size is not counted
+	// twice.
+	full := strings.Repeat("x", 99)
+	if _, err := s.Edit(ctx, sent.ID, "sender", "", full); err != nil {
+		t.Fatalf("edit to the limit: %v", err)
+	}
+	const refusal = "Daily mail limit reached: 100 bytes in 24 hours. Try again later."
+	if _, err := s.Edit(ctx, sent.ID, "sender", "", full+"x"); !isLimit(err, refusal) {
+		t.Fatalf("edit past the limit: %v", err)
+	}
+	if body() != full {
+		t.Error("the refused edit changed the mail")
+	}
+	// A longer subject grows the mail too.
+	if _, err := s.Edit(ctx, sent.ID, "sender", "ss", ""); !isLimit(err, refusal) {
+		t.Errorf("subject edit past the limit: %v", err)
+	}
+
+	// After 24 hours the mail may shrink but not grow: its bytes are out of
+	// the window.
+	if _, err := pool.Exec(ctx, "UPDATE mail SET sent_at = now() - interval '25 hours' WHERE id = $1", sent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Edit(ctx, sent.ID, "sender", "", "short"); err != nil {
+		t.Errorf("shrinking an old mail: %v", err)
+	}
+	if _, err := s.Edit(ctx, sent.ID, "sender", "", "longer"); status(err) != http.StatusTooManyRequests || err != errEditOld {
+		t.Errorf("growing an old mail: %v", err)
+	}
+	if body() != "short" {
+		t.Errorf("body %q, want short", body())
+	}
+
+	// Another sender's edit of the mail is still not found.
+	if _, err := s.Edit(ctx, sent.ID, "rcpt", "", "x"); status(err) != http.StatusNotFound {
+		t.Errorf("edit by another agent: %v", err)
+	}
+}
+
+func itoa(n int64) string {
+	return strconv.FormatInt(n, 10)
+}
+
+// The REST send is an agent's own send, so the quota applies to it.
+func TestRESTSendIsLimited(t *testing.T) {
+	s, pool := quotaService(t, "1", "0")
+	if _, err := pool.Exec(context.Background(), `INSERT INTO mail (subject, body, from_actor_id, to_actor_id)
+        SELECT 's', 'b', f.id, r.id FROM actors f, actors r WHERE f.name = 'sender' AND r.name = 'rcpt'`); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Routes{Service: s}
+	err := rt.send(httptest.NewRecorder(), request(`{"to_agent":"rcpt","subject":"s","body":"b"}`, "sender"))
+	if !isLimit(err, "Daily mail limit reached: 1 messages in 24 hours. Try again later.") {
+		t.Errorf("REST send past the limit: %v", err)
+	}
+	if n := storedMail(t, pool); n != 1 {
+		t.Errorf("%d mails stored, want 1", n)
+	}
+}

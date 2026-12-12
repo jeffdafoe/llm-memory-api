@@ -21,6 +21,7 @@ import (
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
@@ -34,9 +35,11 @@ type VirtualAgents interface {
 	HandleDirectMail(ctx context.Context, virtualAgent, fromAgent, mailID string) error
 }
 
-// Service is the mail service.
+// Service is the mail service. Config holds the daily quota's limits
+// (quota.go); nil uses the defaults.
 type Service struct {
 	DB     db.DB
+	Config *config.Store
 	Actors *actors.Cache
 	Log    *logger.Logger
 	Agents VirtualAgents
@@ -82,8 +85,9 @@ func (s *Service) Send(ctx context.Context, toAgent, fromAgent, subject, body, i
 	return s.SendWithAttachments(ctx, toAgent, fromAgent, subject, body, inReplyTo, nil)
 }
 
-// Mail size limits (LLM-1284). Mail is never deleted, so an unbounded body
-// is a permanent cost to the database. Code-review diffs are the largest real
+// Mail size limits (LLM-1284). Mail is kept for months (the cleanup job's
+// mail retention, LLM-1306), so an unbounded body is a lasting cost to the
+// database. Code-review diffs are the largest real
 // mail (up to about 450 KiB by 2026-12), so the body cap leaves room for
 // them. The subject column is varchar(500); checking it here gives a 400
 // instead of Postgres's error.
@@ -108,7 +112,20 @@ func checkSize(subject, body string) error {
 // SendWithAttachments is Send with image attachments (LLM-1040). The
 // message and its attachments are written in one transaction, committed
 // before the virtual recipient is triggered, so its reply always sees them.
+// No daily quota: the system and the virtual agents call it.
 func (s *Service) SendWithAttachments(ctx context.Context, toAgent, fromAgent, subject, body, inReplyTo string, attachments []Attachment) (*Sent, error) {
+	return s.send(ctx, toAgent, fromAgent, subject, body, inReplyTo, attachments, false)
+}
+
+// SendFromAgent is the send an agent makes itself, through REST
+// /v1/mail/send or MCP mail_send: SendWithAttachments under the sender's
+// daily quota (LLM-1306, quota.go). Past either limit it is refused with
+// 429 and nothing is stored.
+func (s *Service) SendFromAgent(ctx context.Context, toAgent, fromAgent, subject, body, inReplyTo string, attachments []Attachment) (*Sent, error) {
+	return s.send(ctx, toAgent, fromAgent, subject, body, inReplyTo, attachments, true)
+}
+
+func (s *Service) send(ctx context.Context, toAgent, fromAgent, subject, body, inReplyTo string, attachments []Attachment, limited bool) (*Sent, error) {
 	if toAgent == "" || fromAgent == "" || subject == "" || body == "" {
 		return nil, badRequest("Required fields: to_agent, from_agent, subject, body")
 	}
@@ -127,7 +144,11 @@ func (s *Service) SendWithAttachments(ctx context.Context, toAgent, fromAgent, s
 		return nil, err
 	}
 
-	id, sentAt, err := s.insertMail(ctx, toActor.ID, fromActor.ID, subject, body, inReplyTo, attachments)
+	var limits quota
+	if limited {
+		limits = s.quotaLimits()
+	}
+	id, sentAt, err := s.insertMail(ctx, toActor.ID, fromActor.ID, subject, body, inReplyTo, attachments, limits)
 	if err != nil {
 		return nil, err
 	}
@@ -153,8 +174,10 @@ func (s *Service) SendWithAttachments(ctx context.Context, toAgent, fromAgent, s
 
 // insertMail writes the message row and returns its id and sent_at. With
 // attachments, the row and the attachments share a transaction: a failure
-// part way leaves neither.
-func (s *Service) insertMail(ctx context.Context, toID, fromID int, subject, body, inReplyTo string, attachments []Attachment) (string, time.Time, error) {
+// part way leaves neither. With a quota (not off), the transaction also
+// holds the sender's quota lock from the usage check to the commit, so
+// sends at once are counted one after another.
+func (s *Service) insertMail(ctx context.Context, toID, fromID int, subject, body, inReplyTo string, attachments []Attachment, limits quota) (string, time.Time, error) {
 	insert := "INSERT INTO mail (to_actor_id, from_actor_id, subject, body) VALUES ($1, $2, $3, $4) RETURNING id, sent_at"
 	args := []any{toID, fromID, subject, body}
 	if inReplyTo != "" {
@@ -163,7 +186,7 @@ func (s *Service) insertMail(ctx context.Context, toID, fromID int, subject, bod
 	}
 	var id string
 	var sentAt time.Time
-	if len(attachments) == 0 {
+	if len(attachments) == 0 && limits.off() {
 		err := s.DB.QueryRow(ctx, insert, args...).Scan(&id, &sentAt)
 		return id, sentAt, err
 	}
@@ -174,6 +197,14 @@ func (s *Service) insertMail(ctx context.Context, toID, fromID int, subject, bod
 	// Rollback after a Commit is a no-op, so the deferred call only undoes a
 	// transaction that returned early.
 	defer tx.Rollback(ctx)
+	if !limits.off() {
+		if err := lockSender(ctx, tx, fromID); err != nil {
+			return "", time.Time{}, err
+		}
+		if err := checkSend(ctx, tx, limits, fromID, mailBytes(subject, body, attachments)); err != nil {
+			return "", time.Time{}, err
+		}
+	}
 	if err := tx.QueryRow(ctx, insert, args...).Scan(&id, &sentAt); err != nil {
 		return "", time.Time{}, err
 	}
@@ -400,7 +431,9 @@ type Edited struct {
 }
 
 // Edit changes the subject and/or body of a message the sender sent and the
-// recipient has not acked. "" leaves a field as it is.
+// recipient has not acked. "" leaves a field as it is. Only agents edit
+// (REST and MCP), so the daily byte limit applies: an edit may not grow the
+// mail past it (checkEdit).
 func (s *Service) Edit(ctx context.Context, id, fromAgent, subject, body string) (*Edited, error) {
 	if id == "" || fromAgent == "" {
 		return nil, badRequest("Required fields: id, from_agent. Optional: subject, body")
@@ -436,7 +469,10 @@ func (s *Service) Edit(ctx context.Context, id, fromAgent, subject, body string)
 
 	var out Edited
 	var sentAt time.Time
-	if err := s.DB.QueryRow(ctx, sql, values...).Scan(&out.ID, &out.Subject, &sentAt); err != nil {
+	update := func(q rowQuerier) error {
+		return q.QueryRow(ctx, sql, values...).Scan(&out.ID, &out.Subject, &sentAt)
+	}
+	if err := s.editWithQuota(ctx, fromActor.ID, id, subject, body, update); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, errNotFound
 		}
@@ -450,6 +486,37 @@ func (s *Service) Edit(ctx context.Context, id, fromAgent, subject, body string)
 		return nil, err
 	}
 	return &out, nil
+}
+
+// rowQuerier is what an edit's UPDATE runs on: the pool or a transaction.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// editWithQuota runs an edit's UPDATE (update). With the byte limit on, it
+// runs in a transaction that holds the sender's quota lock and checks the
+// edit first (checkEdit), so a refused edit changes nothing.
+func (s *Service) editWithQuota(ctx context.Context, fromID int, id, subject, body string, update func(rowQuerier) error) error {
+	limits := s.quotaLimits()
+	if limits.bytes <= 0 {
+		return update(s.DB)
+	}
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	// Rollback after a Commit is a no-op.
+	defer tx.Rollback(ctx)
+	if err := lockSender(ctx, tx, fromID); err != nil {
+		return err
+	}
+	if err := checkEdit(ctx, tx, limits, fromID, id, subject, body); err != nil {
+		return err
+	}
+	if err := update(tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // toAgentOf is the recipient's name of a message.

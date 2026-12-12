@@ -82,7 +82,8 @@ func (rt *Routes) send(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	res, err := rt.Service.SendWithAttachments(r.Context(), to, from, text[0], text[1], inReplyTo, attachments)
+	// An agent's own send: under its daily quota (LLM-1306).
+	res, err := rt.Service.SendFromAgent(r.Context(), to, from, text[0], text[1], inReplyTo, attachments)
 	if err != nil {
 		return err
 	}
