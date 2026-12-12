@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -519,32 +520,14 @@ func (rt *Routes) actorsVisibilitySave(w http.ResponseWriter, r *http.Request) e
 	}
 	if !callerVisible.All {
 		if wildcard {
-			// Realm-wide sight is not something self or created ownership
-			// confers: the caller must hold the wildcard itself.
-			var one int
-			err := rt.DB.QueryRow(r.Context(),
-				"SELECT 1 FROM actor_visibility_configuration WHERE actor_id = $1 AND target_actor_id IS NULL", callerID).Scan(&one)
-			if errors.Is(err, pgx.ErrNoRows) {
-				httpapi.WriteError(w, http.StatusForbidden, "FORBIDDEN", "Granting wildcard visibility requires wildcard visibility yourself")
-				return nil
-			}
+			// Checked again under row locks in the transaction below; this
+			// early check keeps the refusal ahead of the grant checks.
+			refusal, err := wildcardRefusal(r.Context(), rt.DB, callerID, actorID)
 			if err != nil {
 				return err
 			}
-			// A wildcard is sight over the holder's own realms
-			// (visibility.Visibility), so the caller's wildcard covers only
-			// the caller's realms. The actor's realms must be among them, or
-			// a caller with no realms (whose new agent gets the default
-			// realm) or one whose realms were narrowed since would hand out
-			// sight over a realm it cannot see itself (LLM-1308).
-			var inRealms bool
-			if err := rt.DB.QueryRow(r.Context(),
-				`SELECT t.realms <@ c.realms FROM actors t, actors c WHERE t.id = $1 AND c.id = $2`,
-				actorID, callerID).Scan(&inRealms); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-				return err
-			}
-			if !inRealms {
-				httpapi.WriteError(w, http.StatusForbidden, "FORBIDDEN", "Granting wildcard visibility requires every realm of the actor to be one of yours")
+			if refusal != "" {
+				httpapi.WriteError(w, http.StatusForbidden, "FORBIDDEN", refusal)
 				return nil
 			}
 		}
@@ -574,8 +557,48 @@ func (rt *Routes) actorsVisibilitySave(w http.ResponseWriter, r *http.Request) e
 		return err
 	}
 	defer tx.Rollback(ctx)
+	// A wildcard save by a caller below superadmin checks its bound again
+	// here, with the caller's row and the actor's locked (LLM-1308): a
+	// realm change (UPDATE actors) and a visibility save of the caller
+	// (which locks the caller's row) wait for this transaction, or this
+	// one waits for them and then reads what they committed. Rows are
+	// locked in id order, so two saves cannot wait on each other. The
+	// caller's row is only shared: its own saves of other actors still run
+	// together.
+	recheck := wildcard && !callerVisible.All
+	lockCaller := func() error {
+		if !recheck || callerID == actorID {
+			return nil
+		}
+		// A caller gone meanwhile holds no wildcard: wildcardRefusal says so.
+		err := tx.QueryRow(ctx, "SELECT id FROM actors WHERE id = $1 FOR SHARE", callerID).Scan(new(int))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if callerID < actorID {
+		if err := lockCaller(); err != nil {
+			return err
+		}
+	}
 	if ok, err := lockActorRow(ctx, w, tx, actorID); !ok {
 		return err
+	}
+	if callerID > actorID {
+		if err := lockCaller(); err != nil {
+			return err
+		}
+	}
+	if recheck {
+		refusal, err := wildcardRefusal(ctx, tx, callerID, actorID)
+		if err != nil {
+			return err
+		}
+		if refusal != "" {
+			httpapi.WriteError(w, http.StatusForbidden, "FORBIDDEN", refusal)
+			return nil
+		}
 	}
 	rows, err := tx.Query(ctx, "DELETE FROM actor_visibility_configuration WHERE actor_id = $1 RETURNING target_actor_id", actorID)
 	if err != nil {
@@ -797,4 +820,36 @@ func strictlyEquals(raw json.RawMessage, n int) bool {
 		return false
 	}
 	return jsutil.ToNumber(raw) == float64(n)
+}
+
+// wildcardRefusal is why a caller below superadmin may not give actorID a
+// wildcard visibility grant, "" when it may. Realm-wide sight is not
+// something self or created ownership confers: the caller must hold the
+// wildcard itself. And a wildcard is sight over the holder's own realms
+// (visibility.Visibility), so the caller's covers only the caller's
+// realms: every realm of the actor must be among them, or a caller with no
+// realms (whose new agent gets the default realm), or one whose realms
+// were narrowed since, would hand out sight over a realm it cannot see
+// itself (LLM-1308).
+func wildcardRefusal(ctx context.Context, q rowQuerier, callerID, actorID int) (string, error) {
+	var one int
+	err := q.QueryRow(ctx,
+		"SELECT 1 FROM actor_visibility_configuration WHERE actor_id = $1 AND target_actor_id IS NULL", callerID).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "Granting wildcard visibility requires wildcard visibility yourself", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var inRealms bool
+	err = q.QueryRow(ctx,
+		`SELECT t.realms <@ c.realms FROM actors t, actors c WHERE t.id = $1 AND c.id = $2`,
+		actorID, callerID).Scan(&inRealms)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	if !inRealms {
+		return "Granting wildcard visibility requires every realm of the actor to be one of yours", nil
+	}
+	return "", nil
 }

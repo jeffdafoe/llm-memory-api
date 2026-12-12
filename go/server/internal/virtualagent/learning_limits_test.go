@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
@@ -86,4 +87,86 @@ func TestLearningExtractionKeepsTheLimits(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Each reply path frees its own in-flight slot before it starts the
+// learning extraction, which takes a slot of its own (LLM-1308). With
+// max_in_flight 1 and the extraction run in place (goDetached made
+// synchronous, so it starts before the handler returns and its defers
+// run), a path that still held the reply's slot would refuse its own
+// learning every time. Each golden below saves a learning when the
+// extraction reaches the provider.
+func TestLearningRunsAfterTheReplyFreesItsSlot(t *testing.T) {
+	saved := func(t *testing.T, r *recorder) {
+		t.Helper()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		for _, n := range r.notes {
+			if strings.HasPrefix(n.Slug, "learnings/") {
+				return
+			}
+		}
+		t.Fatalf("no learning saved at max_in_flight 1; notes %v", r.notes)
+	}
+	inPlace := func(t *testing.T) {
+		t.Helper()
+		prev := goDetached
+		goDetached = func(fn func(context.Context)) { fn(context.Background()) }
+		t.Cleanup(func() { goDetached = prev })
+	}
+	oneSlot := func(sc *scenario) {
+		if sc.Config == nil {
+			sc.Config = map[string]string{}
+		}
+		sc.Config["virtual_agent_max_in_flight"] = "1"
+	}
+
+	t.Run("mail", func(t *testing.T) {
+		inPlace(t)
+		for _, c := range loadMailGoldens(t).Mail {
+			if c.Name != "learning on" {
+				continue
+			}
+			oneSlot(&c.scenario)
+			s, r := newService(t, &c.scenario)
+			if err := s.HandleDirectMail(context.Background(), c.Agent, c.From, c.MailID); err != nil {
+				t.Fatal(err)
+			}
+			saved(t, r)
+			return
+		}
+		t.Fatal("no \"learning on\" mail golden")
+	})
+	t.Run("chat", func(t *testing.T) {
+		inPlace(t)
+		for _, c := range loadChatGoldens(t).Chat {
+			if c.Name != "companion learning" {
+				continue
+			}
+			oneSlot(&c.scenario)
+			s, r := newChatService(t, &c)
+			for _, in := range c.Inputs {
+				if _, err := s.HandleDirectChat(context.Background(), directChatFrom(t, in)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			saved(t, r)
+			return
+		}
+		t.Fatal("no \"companion learning\" chat golden")
+	})
+	t.Run("discussion", func(t *testing.T) {
+		inPlace(t)
+		for _, c := range loadDiscussionGoldens(t).Scenarios {
+			if c.Name != "learning on" {
+				continue
+			}
+			oneSlot(&c.scenario)
+			s, r := newDiscussionService(t, &c)
+			runDiscussion(t, s, r, &c)
+			saved(t, r)
+			return
+		}
+		t.Fatal("no \"learning on\" discussion golden")
+	})
 }
