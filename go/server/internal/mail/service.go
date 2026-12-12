@@ -447,9 +447,8 @@ type Edited struct {
 // a same-size edit could be repeated without end, each one rewriting the
 // row (a dead row and WAL until vacuum). Five is room for fixing mistakes;
 // no agent edited mail at all in the request log's 7 days to 2026-12-12.
-// Past it, the sender can unsend and send again, which the daily quota
-// counts. So the bytes an agent can rewrite are at most six times what it
-// sent.
+// So each mail is rewritten by at most five edits; a replacement (unsend
+// and send again) is charged to the daily send quota like any send.
 const MaxEditsPerMail = 5
 
 // errEditLimit refuses an edit past MaxEditsPerMail. It is 400, not 429:

@@ -433,3 +433,63 @@ func TestEditCapPerMail(t *testing.T) {
 		}
 	}
 }
+
+// Two edits racing for a mail's last edit: the cap holds on the lock-wait
+// path too. The test holds the fifth edit's UPDATE open (the same
+// statement Edit runs); a second edit waits on the row, re-checks
+// edit_count < MaxEditsPerMail on the committed row, and is refused.
+func TestEditCapHoldsForRacingEdits(t *testing.T) {
+	s, pool := quotaService(t, "0", "0")
+	ctx := context.Background()
+	sent, err := s.SendFromAgent(ctx, "rcpt", "sender", "s", "b", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "UPDATE mail SET edit_count = $2 - 1 WHERE id = $1", sent.ID, MaxEditsPerMail); err != nil {
+		t.Fatal(err)
+	}
+	first, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Rollback(ctx)
+	tag, err := first.Exec(ctx, `UPDATE mail SET body = 'first', edit_count = edit_count + 1
+        WHERE id = $1 AND acked_at IS NULL AND deleted_at IS NULL AND edit_count < $2`, sent.ID, MaxEditsPerMail)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("first edit: %v, %d rows", err, tag.RowsAffected())
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Edit(ctx, sent.ID, "sender", "", "second")
+		done <- err
+	}()
+	deadline := time.After(20 * time.Second)
+	for waiting := false; !waiting; {
+		select {
+		case err := <-done:
+			t.Fatalf("the second edit did not wait for the first: %v", err)
+		case <-deadline:
+			t.Fatal("the second edit neither finished nor waited")
+		case <-time.After(20 * time.Millisecond):
+		}
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'UPDATE mail SET body%')`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := first.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != errEditLimit {
+		t.Errorf("second edit: %v, want the edit limit", err)
+	}
+	var body string
+	var edits int
+	if err := pool.QueryRow(ctx, "SELECT body, edit_count FROM mail WHERE id = $1", sent.ID).Scan(&body, &edits); err != nil {
+		t.Fatal(err)
+	}
+	if body != "first" || edits != MaxEditsPerMail {
+		t.Errorf("body %q, %d edits; want first, %d", body, edits, MaxEditsPerMail)
+	}
+}
