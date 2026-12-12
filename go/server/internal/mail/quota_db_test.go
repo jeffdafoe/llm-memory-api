@@ -274,10 +274,11 @@ func TestRESTSendIsLimited(t *testing.T) {
 }
 
 // holdSenderLock takes the sender's quota lock in its own transaction,
-// runs op in a goroutine, waits until Postgres shows op blocked on the
-// lock, keeps it waiting until release, then lets go and returns op's
+// runs op in a goroutine and waits until Postgres shows op blocked on the
+// lock. It then calls whileWaiting with the start of op's transaction
+// (what now() returns inside it), lets go of the lock and returns op's
 // error. An op that finishes without waiting fails the test.
-func holdSenderLock(t *testing.T, pool *pgxpool.Pool, release time.Time, op func() error) error {
+func holdSenderLock(t *testing.T, pool *pgxpool.Pool, op func() error, whileWaiting func(opStart time.Time)) error {
 	t.Helper()
 	ctx := context.Background()
 	holder, err := pool.Begin(ctx)
@@ -291,7 +292,8 @@ func holdSenderLock(t *testing.T, pool *pgxpool.Pool, release time.Time, op func
 	done := make(chan error, 1)
 	go func() { done <- op() }()
 	deadline := time.After(20 * time.Second)
-	for waiting := false; !waiting; {
+	var opStart *time.Time
+	for opStart == nil {
 		select {
 		case err := <-done:
 			t.Fatalf("the operation did not wait for the lock: %v", err)
@@ -299,16 +301,53 @@ func holdSenderLock(t *testing.T, pool *pgxpool.Pool, release time.Time, op func
 			t.Fatal("the operation neither finished nor waited on the lock")
 		case <-time.After(20 * time.Millisecond):
 		}
-		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-            WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'advisory')`).Scan(&waiting); err != nil {
+		err := pool.QueryRow(ctx, `SELECT max(xact_start) FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'advisory'`).Scan(&opStart)
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	time.Sleep(time.Until(release))
+	whileWaiting(*opStart)
 	if err := holder.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
 	return <-done
+}
+
+// ageOutDuringTheWait sets the mail's sent_at so that it is inside the 24
+// hours seen from opStart (the waiting transaction's now()) but outside
+// them by the time the lock is released, then waits until the database
+// clock is past that point. The boundary comes from the waiting
+// transaction's own start, so it holds on a runner of any speed.
+func ageOutDuringTheWait(t *testing.T, pool *pgxpool.Pool, id string, opStart time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, "UPDATE mail SET sent_at = $2::timestamptz - interval '24 hours' + interval '300 milliseconds' WHERE id = $1", id, opStart); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		var past bool
+		if err := pool.QueryRow(ctx, "SELECT clock_timestamp() > $1::timestamptz + interval '400 milliseconds'", opStart).Scan(&past); err != nil {
+			t.Fatal(err)
+		}
+		if past {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// recentMail inserts a mail from sender to rcpt sent an hour ago.
+func recentMail(t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+	var id string
+	if err := pool.QueryRow(context.Background(), `INSERT INTO mail (subject, body, from_actor_id, to_actor_id, sent_at)
+        SELECT 's', 'b', f.id, r.id, now() - interval '1 hour'
+        FROM actors f, actors r WHERE f.name = 'sender' AND r.name = 'rcpt'
+        RETURNING id`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
 }
 
 // The window is measured from when the sender's lock is taken, not from
@@ -318,18 +357,16 @@ func holdSenderLock(t *testing.T, pool *pgxpool.Pool, release time.Time, op func
 func TestQuotaWindowStartsAfterTheLockWait(t *testing.T) {
 	s, pool := quotaService(t, "1", "0")
 	ctx := context.Background()
-	var old time.Time
-	if err := pool.QueryRow(ctx, `INSERT INTO mail (subject, body, from_actor_id, to_actor_id, sent_at)
-        SELECT 's', 'b', f.id, r.id, clock_timestamp() - interval '24 hours' + interval '2 seconds'
-        FROM actors f, actors r WHERE f.name = 'sender' AND r.name = 'rcpt'
-        RETURNING sent_at`).Scan(&old); err != nil {
-		t.Fatal(err)
-	}
+	old := recentMail(t, pool)
 	var sent *Sent
-	err := holdSenderLock(t, pool, time.Now().Add(3*time.Second), func() error {
+	var cutoff time.Time
+	err := holdSenderLock(t, pool, func() error {
 		var err error
 		sent, err = s.SendFromAgent(ctx, "rcpt", "sender", "s", "b", "", nil)
 		return err
+	}, func(opStart time.Time) {
+		ageOutDuringTheWait(t, pool, old, opStart)
+		cutoff = opStart.Add(300 * time.Millisecond)
 	})
 	if err != nil {
 		t.Fatalf("send after the old mail aged out: %v", err)
@@ -338,8 +375,8 @@ func TestQuotaWindowStartsAfterTheLockWait(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT sent_at FROM mail WHERE id = $1", sent.ID).Scan(&stamped); err != nil {
 		t.Fatal(err)
 	}
-	if !stamped.After(old.Add(24 * time.Hour)) {
-		t.Errorf("new mail stamped %v, before the old one left the window at %v", stamped, old.Add(24*time.Hour))
+	if !stamped.After(cutoff) {
+		t.Errorf("new mail stamped %v, before the old one left the window at %v", stamped, cutoff)
 	}
 }
 
@@ -348,16 +385,12 @@ func TestQuotaWindowStartsAfterTheLockWait(t *testing.T) {
 func TestQuotaEditJudgedAfterTheLockWait(t *testing.T) {
 	s, pool := quotaService(t, "0", "1000")
 	ctx := context.Background()
-	var id string
-	if err := pool.QueryRow(ctx, `INSERT INTO mail (subject, body, from_actor_id, to_actor_id, sent_at)
-        SELECT 's', 'b', f.id, r.id, clock_timestamp() - interval '24 hours' + interval '2 seconds'
-        FROM actors f, actors r WHERE f.name = 'sender' AND r.name = 'rcpt'
-        RETURNING id`).Scan(&id); err != nil {
-		t.Fatal(err)
-	}
-	err := holdSenderLock(t, pool, time.Now().Add(3*time.Second), func() error {
+	id := recentMail(t, pool)
+	err := holdSenderLock(t, pool, func() error {
 		_, err := s.Edit(ctx, id, "sender", "", "longer body")
 		return err
+	}, func(opStart time.Time) {
+		ageOutDuringTheWait(t, pool, id, opStart)
 	})
 	if err != errEditOld {
 		t.Errorf("edit of a mail that aged out during the wait: %v", err)
