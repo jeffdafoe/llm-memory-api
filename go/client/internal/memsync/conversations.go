@@ -7,7 +7,6 @@ import (
     "fmt"
     "io"
     "os"
-    "path/filepath"
     "regexp"
     "strings"
     "time"
@@ -17,6 +16,24 @@ import (
 
 var uuidRegex = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
+// Caps on what conversation sync reads and holds. A session file larger
+// than maxSessionFileBytes is skipped (the largest real sessions are around
+// 100 MB). A single line longer than maxSessionLineBytes is dropped, with a
+// note on stderr: in practice a huge tool result. maxUploadBytes is the
+// server's JSON body limit (5 MiB, httpapi.MaxBodyBytes): a session whose
+// note would not fit in one upload is refused, both while it is read (so the
+// kept messages stay bounded) and, exactly, before it is sent. Variables so
+// tests can lower them.
+var (
+    maxSessionFileBytes int64 = 1 << 30
+    maxSessionLineBytes       = 64 << 20
+    maxUploadBytes            = 5 << 20
+)
+
+// testHookBeforeSessionOpen runs between the check of a session's name and
+// its open, so a test can swap the entry in that window.
+var testHookBeforeSessionOpen = func(name string) {}
+
 // ConversationSync runs Phase 2: upload Claude Code session logs.
 // Scans the project directory for .jsonl files, diffs against the server,
 // preprocesses missing sessions into markdown, and uploads them one at a time
@@ -24,8 +41,23 @@ var uuidRegex = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 func ConversationSync(client *api.Client, projectDir string, agentName string, userName string, retentionDays int) error {
     cutoff := time.Now().Add(-time.Duration(retentionDays) * 24 * time.Hour)
 
+    // All reads go through an os.Root for the project folder, as memory sync
+    // does (memory.go). A Root refuses a name that leads out of the folder,
+    // so a link or junction there (for example <uuid>.jsonl pointing at
+    // another project's session or a secret) is never read and uploaded.
+    root, err := os.OpenRoot(projectDir)
+    if err != nil {
+        return fmt.Errorf("open project dir: %w", err)
+    }
+    defer root.Close()
+
     // Scan for JSONL session files
-    entries, err := os.ReadDir(projectDir)
+    dir, err := root.Open(".")
+    if err != nil {
+        return fmt.Errorf("read project dir: %w", err)
+    }
+    entries, err := dir.ReadDir(-1)
+    dir.Close()
     if err != nil {
         return fmt.Errorf("read project dir: %w", err)
     }
@@ -41,7 +73,9 @@ func ConversationSync(client *api.Client, projectDir string, agentName string, u
     fileMap := make(map[string]string)
 
     for _, entry := range entries {
-        if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
+        // Only regular files: a link, also one inside the folder, a FIFO or
+        // a device is not a session Claude Code wrote here.
+        if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".jsonl") {
             continue
         }
         // Skip subagent sessions
@@ -61,6 +95,13 @@ func ConversationSync(client *api.Client, projectDir string, agentName string, u
 
         // Skip files outside retention window
         if info.ModTime().Before(cutoff) {
+            continue
+        }
+
+        // Not offered to the server at all, so it is not asked for again on
+        // every sync.
+        if info.Size() > maxSessionFileBytes {
+            fmt.Fprintf(os.Stderr, "  CONV SKIP too large (%d bytes, at most %d): %s\n", info.Size(), maxSessionFileBytes, entry.Name())
             continue
         }
 
@@ -123,8 +164,7 @@ func ConversationSync(client *api.Client, projectDir string, agentName string, u
             continue
         }
 
-        filePath := filepath.Join(projectDir, filename)
-        messages, err := preprocessSession(filePath, agentName, userName)
+        messages, fileSize, err := preprocessSession(root, filename, agentName, userName)
         if err != nil {
             fmt.Fprintf(os.Stderr, "  CONV ERROR %s: %s\n", sessionID, err)
             convErrors++
@@ -141,13 +181,6 @@ func ConversationSync(client *api.Client, projectDir string, agentName string, u
         dateStr := "unknown"
         if len(messages) > 0 && !messages[0].Timestamp.IsZero() {
             dateStr = messages[0].Timestamp.Format("2006-01-02")
-        }
-
-        // Get current file size for metadata
-        fileInfo, _ := os.Stat(filePath)
-        var fileSize int64
-        if fileInfo != nil {
-            fileSize = fileInfo.Size()
         }
 
         // Upload
@@ -167,14 +200,23 @@ func ConversationSync(client *api.Client, projectDir string, agentName string, u
             },
         }
 
-        var uploadResult struct {
-            Conversations *conversationConfig `json:"conversations"`
-        }
-        err = client.Post("/agent/memory/sync", map[string]interface{}{
+        body := map[string]interface{}{
             "conversations": map[string]interface{}{
                 "uploads": []conversationUpload{upload},
             },
-        }, &uploadResult)
+        }
+        // The exact size, as client.Post encodes it: the budget kept while
+        // reading counts only the message lines, not the header and metadata.
+        if encoded, err := json.Marshal(body); err != nil || len(encoded) > maxUploadBytes {
+            fmt.Fprintf(os.Stderr, "  CONV ERROR %s: the upload would be over %d bytes, the server's limit\n", sessionID, maxUploadBytes)
+            convErrors++
+            continue
+        }
+
+        var uploadResult struct {
+            Conversations *conversationConfig `json:"conversations"`
+        }
+        err = client.Post("/agent/memory/sync", body, &uploadResult)
         if err != nil {
             fmt.Fprintf(os.Stderr, "  CONV UPLOAD ERROR %s: %s\n", sessionID, err)
             convErrors++
@@ -242,21 +284,74 @@ type contentBlock struct {
     Text string `json:"text"`
 }
 
-// preprocessSession reads a Claude Code JSONL file and extracts user
-// and assistant text messages, skipping tool calls and system entries.
-func preprocessSession(filePath string, agentName string, userName string) ([]message, error) {
-    f, err := os.Open(filePath)
+// preprocessSession reads the Claude Code JSONL file name in root and
+// extracts user and assistant text messages, skipping tool calls and system
+// entries. It also returns the file size it read up to, for the upload's
+// metadata (the server compares it to find sessions that grew).
+func preprocessSession(root *os.Root, name string, agentName string, userName string) ([]message, int64, error) {
+    // The scan listed only regular files, but the name could have been
+    // replaced since, by a link or a FIFO. A Root keeps the open inside the
+    // folder but follows a link that stays in it, and opening a FIFO blocks.
+    // So: the name itself (not what it leads to) must be a regular file,
+    // the open does not block (sessionOpenFlags), and the file opened must
+    // be the one that was checked.
+    checked, err := root.Lstat(name)
     if err != nil {
-        return nil, err
+        return nil, 0, err
+    }
+    if !checked.Mode().IsRegular() {
+        return nil, 0, fmt.Errorf("not a regular file")
+    }
+    testHookBeforeSessionOpen(name)
+    f, err := root.OpenFile(name, sessionOpenFlags, 0)
+    if err != nil {
+        return nil, 0, err
     }
     defer f.Close()
+    info, err := f.Stat()
+    if err != nil {
+        return nil, 0, err
+    }
+    // SameFile compares file identity, so this refuses reading any file
+    // other than the one checked. A link put in place in the window that
+    // leads back to that same file would pass, and reads the same bytes.
+    if !info.Mode().IsRegular() || !os.SameFile(checked, info) {
+        return nil, 0, fmt.Errorf("replaced while it was being opened")
+    }
+    if info.Size() > maxSessionFileBytes {
+        return nil, 0, fmt.Errorf("too large (%d bytes, at most %d)", info.Size(), maxSessionFileBytes)
+    }
 
     var messages []message
-    reader := bufio.NewReader(f)
+    encodedBytes := 0
+    droppedLines := 0
+    // Each kept message is budgeted at what its line costs in the upload:
+    // the line formatConversation writes, JSON-escaped, plus the separator.
+    // A session over the server's limit could not be uploaded, so it is
+    // refused here rather than held in memory.
+    keep := func(speaker string, ts time.Time, text string) error {
+        if text == "" {
+            return nil
+        }
+        msg := message{Timestamp: ts, Speaker: speaker, Text: text}
+        encodedBytes += encodedLen(formatMessageLine(msg)) + len(`\n`)
+        if encodedBytes > maxUploadBytes {
+            return fmt.Errorf("conversation over %d bytes once encoded, more than one upload can hold", maxUploadBytes)
+        }
+        messages = append(messages, msg)
+        return nil
+    }
+    // Read no further than the size at open. A session still being written
+    // keeps growing; its later lines go up on the next sync, as a stale
+    // session, since the size sent here is this one.
+    reader := bufio.NewReader(io.LimitReader(f, info.Size()))
 
     for {
-        // ReadBytes has no line-length limit, unlike Scanner
-        line, err := reader.ReadBytes('\n')
+        // A line over the cap comes back empty and is skipped, and counted.
+        line, tooLong, err := readLine(reader, maxSessionLineBytes)
+        if tooLong {
+            droppedLines++
+        }
         if len(line) > 0 {
             // Trim trailing newline/carriage return
             line = bytes.TrimRight(line, "\r\n")
@@ -266,28 +361,17 @@ func preprocessSession(filePath string, agentName string, userName string) ([]me
                 if jsonErr := json.Unmarshal(line, &entry); jsonErr == nil {
                     ts := parseTimestamp(entry.Timestamp)
 
+                    var keepErr error
                     switch entry.Type {
                     case "user":
-                        text := extractUserText(entry.Message)
-                        if text != "" {
-                            messages = append(messages, message{
-                                Timestamp: ts,
-                                Speaker:   userName,
-                                Text:      text,
-                            })
-                        }
-
+                        keepErr = keep(userName, ts, extractUserText(entry.Message))
                     case "assistant":
-                        text := extractAssistantText(entry.Message)
-                        if text != "" {
-                            messages = append(messages, message{
-                                Timestamp: ts,
-                                Speaker:   agentName,
-                                Text:      text,
-                            })
-                        }
+                        keepErr = keep(agentName, ts, extractAssistantText(entry.Message))
                     }
                     // Skip progress, system, queue-operation entries
+                    if keepErr != nil {
+                        return nil, 0, keepErr
+                    }
                 }
                 // Skip malformed JSON lines silently
             }
@@ -296,11 +380,35 @@ func preprocessSession(filePath string, agentName string, userName string) ([]me
             if err == io.EOF {
                 break
             }
-            return nil, err
+            return nil, 0, err
         }
     }
 
-    return messages, nil
+    if droppedLines > 0 {
+        fmt.Fprintf(os.Stderr, "  CONV NOTE %s: dropped %d line(s) over %d bytes\n", name, droppedLines, maxSessionLineBytes)
+    }
+    return messages, info.Size(), nil
+}
+
+// readLine returns the next line from r, newline included, like
+// ReadBytes('\n'), but holds no more than max bytes of it: a longer line is
+// read to its end and dropped, with tooLong true and line nil.
+func readLine(r *bufio.Reader, max int) (line []byte, tooLong bool, err error) {
+    for {
+        chunk, err := r.ReadSlice('\n')
+        if !tooLong {
+            if len(line)+len(chunk) > max {
+                tooLong = true
+                line = nil
+            } else {
+                line = append(line, chunk...)
+            }
+        }
+        // ErrBufferFull: the line goes on past the reader's buffer.
+        if err != bufio.ErrBufferFull {
+            return line, tooLong, err
+        }
+    }
 }
 
 // extractUserText pulls text content from a user message.
@@ -392,14 +500,26 @@ func formatConversation(sessionID string, projectDir string, messages []message)
         if i > 0 {
             b.WriteString("\n")
         }
-        timeStr := ""
-        if !msg.Timestamp.IsZero() {
-            timeStr = msg.Timestamp.Format("15:04")
-        }
-        fmt.Fprintf(&b, "[%s %s] %s\n", timeStr, msg.Speaker, msg.Text)
+        b.WriteString(formatMessageLine(msg))
     }
 
     return b.String()
+}
+
+// formatMessageLine is one message's line in the conversation note.
+func formatMessageLine(msg message) string {
+    timeStr := ""
+    if !msg.Timestamp.IsZero() {
+        timeStr = msg.Timestamp.Format("15:04")
+    }
+    return fmt.Sprintf("[%s %s] %s\n", timeStr, msg.Speaker, msg.Text)
+}
+
+// encodedLen is how many bytes s takes inside a JSON string as json.Marshal
+// writes it: escapes counted, the quotes not.
+func encodedLen(s string) int {
+    b, _ := json.Marshal(s)
+    return len(b) - 2
 }
 
 // parseTimestamp tries to parse an ISO 8601 timestamp string.

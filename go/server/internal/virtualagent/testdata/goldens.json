@@ -4729,6 +4729,12 @@
      {
       "id": 60
      }
+    ],
+    "cost-sums": [
+     {
+      "cost_today": "0",
+      "cost_monthly": "0"
+     }
     ]
    },
    "fail": {},
@@ -4759,6 +4765,18 @@
      "kind": "load-agent",
      "params": [
       "va"
+     ]
+    },
+    {
+     "kind": "rate-overrides",
+     "params": [
+      "va"
+     ]
+    },
+    {
+     "kind": "cost-sums",
+     "params": [
+      "7"
      ]
     },
     {
@@ -4925,6 +4943,12 @@
      {
       "id": 61
      }
+    ],
+    "cost-sums": [
+     {
+      "cost_today": "0",
+      "cost_monthly": "0"
+     }
     ]
    },
    "fail": {},
@@ -4955,6 +4979,18 @@
      "kind": "load-agent",
      "params": [
       "va"
+     ]
+    },
+    {
+     "kind": "rate-overrides",
+     "params": [
+      "va"
+     ]
+    },
+    {
+     "kind": "cost-sums",
+     "params": [
+      "7"
      ]
     },
     {
@@ -5116,6 +5152,12 @@
      {
       "id": 62
      }
+    ],
+    "cost-sums": [
+     {
+      "cost_today": "0",
+      "cost_monthly": "0"
+     }
     ]
    },
    "fail": {},
@@ -5146,6 +5188,18 @@
      "kind": "load-agent",
      "params": [
       "va"
+     ]
+    },
+    {
+     "kind": "rate-overrides",
+     "params": [
+      "va"
+     ]
+    },
+    {
+     "kind": "cost-sums",
+     "params": [
+      "7"
      ]
     },
     {
@@ -5468,6 +5522,12 @@
      {
       "id": 63
      }
+    ],
+    "cost-sums": [
+     {
+      "cost_today": "0",
+      "cost_monthly": "0"
+     }
     ]
    },
    "fail": {},
@@ -5498,6 +5558,18 @@
      "kind": "load-agent",
      "params": [
       "va"
+     ]
+    },
+    {
+     "kind": "rate-overrides",
+     "params": [
+      "va"
+     ]
+    },
+    {
+     "kind": "cost-sums",
+     "params": [
+      "7"
      ]
     },
     {
@@ -7156,6 +7228,12 @@
      "kind": "load-agent",
      "params": [
       "va"
+     ]
+    },
+    {
+     "kind": "cost-sums",
+     "params": [
+      "7"
      ]
     },
     {
@@ -13105,6 +13183,12 @@
      ]
     },
     {
+     "kind": "cost-sums",
+     "params": [
+      "7"
+     ]
+    },
+    {
      "kind": "active-on",
      "params": [
       "7"
@@ -14498,6 +14582,12 @@
      ]
     },
     {
+     "kind": "cost-sums",
+     "params": [
+      "7"
+     ]
+    },
+    {
      "kind": "active-on",
      "params": [
       "7"
@@ -14837,6 +14927,12 @@
      "kind": "load-agent",
      "params": [
       "va"
+     ]
+    },
+    {
+     "kind": "cost-sums",
+     "params": [
+      "7"
      ]
     },
     {
