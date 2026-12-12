@@ -55,6 +55,14 @@ type existingNoteRoute struct {
 	done string
 }
 
+// readFirst marks a route that reads the namespace before it writes: MCP
+// move_folder previews the move, and its conflict refusal names slugs, so
+// that preview runs inside the read fence (LLM-1308). The read fence
+// refuses first, in its own words: 409 "was deleted during this read", and
+// 403 for a grantee whose grant the delete took, before the write's owner
+// check is reached. Nothing changes either way.
+func (r existingNoteRoute) readFirst() bool { return r.name == "MCP move_folder" }
+
 const (
 	existingDeleteBody  = `{"namespace":"victim","slug":"notes/a"}`
 	existingEditBody    = `{"namespace":"victim","slug":"notes/a","old_string":"account text","new_string":"changed text"}`
@@ -177,11 +185,14 @@ func countDone(t *testing.T, pool *pgxpool.Pool, sql string) int {
 // wantExistingRefused fails the test unless the answer is the refusal named
 // by status (409 the owner check, 403 the grant re-check) and the notes are
 // as they were before the route ran.
-func wantExistingRefused(t *testing.T, fx *fenceFixture, a routeAnswer, status int, before string) {
+func wantExistingRefused(t *testing.T, fx *fenceFixture, route existingNoteRoute, a routeAnswer, status int, before string) {
 	t.Helper()
 	text := "no longer has"
 	if status == http.StatusConflict {
 		text = "was deleted during this write"
+		if route.readFirst() {
+			text = "was deleted during this read"
+		}
 	}
 	// Status 0 is an MCP tool error (mcpAnswerAs gives 0 only for an error
 	// result or a non-200), so a successful payload cannot pass on its text.
@@ -237,7 +248,7 @@ func TestExistingNoteOwnWriteAfterNameReusedDB(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := noteState(t, fx.pool)
-			wantExistingRefused(t, fx, route.run(ctx, fx, ns, 5, "victim"), http.StatusConflict, before)
+			wantExistingRefused(t, fx, route, route.run(ctx, fx, ns, 5, "victim"), http.StatusConflict, before)
 		})
 	}
 }
@@ -280,7 +291,13 @@ func TestExistingNoteGranteeDeleteDuringAccessCheckDB(t *testing.T) {
 			if hookErr != nil {
 				t.Fatal(hookErr)
 			}
-			wantExistingRefused(t, fx, a, http.StatusConflict, before)
+			status := http.StatusConflict
+			if route.readFirst() {
+				// The delete took the grantee's grant, and the read fence
+				// re-checks it before the write's owner check.
+				status = http.StatusForbidden
+			}
+			wantExistingRefused(t, fx, route, a, status, before)
 		})
 	}
 }
@@ -304,7 +321,7 @@ func TestExistingNoteGranteeCachedGrantDB(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := noteState(t, fx.pool)
-			wantExistingRefused(t, fx, route.run(ctx, fx, ns, granteeID, granteeName), http.StatusForbidden, before)
+			wantExistingRefused(t, fx, route, route.run(ctx, fx, ns, granteeID, granteeName), http.StatusForbidden, before)
 		})
 	}
 }

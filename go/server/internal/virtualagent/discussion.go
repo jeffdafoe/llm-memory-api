@@ -882,6 +882,11 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 
 	// A ballot is not learning material.
 	if trigger != "vote-proposed" {
+		// The reply's usage is written, so its slot goes back now rather
+		// than at return: the learning call takes a slot of its own
+		// (LLM-1308), and at max_in_flight 1 it would otherwise race this
+		// one's release. release is safe to call again in the defer.
+		adm.release()
 		goDetached(func(bg context.Context) {
 			if err := s.ExtractLearnings(bg, agent, systemPrompt, userMessage, response, "discussion", d.Topic, discussionCounterpart(jsutil.NumberString(float64(d.ID)))); err != nil {
 				s.logVA("learning-extraction-failed", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "error", Value: err.Error()}})

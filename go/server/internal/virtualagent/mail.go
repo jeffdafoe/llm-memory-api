@@ -10,7 +10,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/providers"
@@ -437,7 +436,7 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 	}
 	s.logVA("direct-mail-responded", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "to", Value: fromAgent}, {Key: "mailId", Value: mailID}, {Key: "responseLength", Value: jsutil.UTF16Len(response)}})
 
-	db.BackgroundUnbounded(func(ctx context.Context) {
+	goDetached(func(ctx context.Context) {
 		if err := s.ExtractLearnings(ctx, agent, system, userMessage, response, "mail", "", actorCounterpart(m.FromActorID)); err != nil {
 			s.logVA("learning-extraction-failed", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "error", Value: err.Error()}})
 		}
