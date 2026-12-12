@@ -46,8 +46,11 @@ func (s *Service) chatSend(ctx context.Context, from, to, message string, o send
 }
 
 // goDetached runs fn in the background with no time bound of its own: a
-// learning extraction is a provider call, which bounds itself.
-func goDetached(fn func(ctx context.Context)) {
+// learning extraction is a provider call, which bounds itself. A variable
+// so a test can run fn in place, before the handler returns: that is how
+// learning_limits_test.go shows each reply frees its in-flight slot before
+// it starts the extraction (LLM-1308).
+var goDetached = func(fn func(ctx context.Context)) {
 	db.BackgroundUnbounded(fn)
 }
 
