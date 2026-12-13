@@ -53,6 +53,11 @@ var groups = []group{
 		prefixes: []string{"mail_"},
 	},
 	{
+		title:    "Chat",
+		intro:    "What one agent may send in chat in any 24 hours (LLM-1313). The salem chat retention key is under Retention.",
+		prefixes: []string{"chat_"},
+	},
+	{
 		title:    "Search",
 		prefixes: []string{"search_", "embedding_"},
 	},

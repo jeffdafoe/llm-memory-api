@@ -84,10 +84,8 @@ func (s *Server) chatSend(ctx context.Context, args *jsutil.Object, c caller) (s
 	message, _ := str(args, "message")
 	message = sanitize.Content(message)
 	in := chat.SendInput{FromAgent: from, ToAgents: to, DiscussionID: discussionID, Message: &message}
-	if err := chat.ValidateClientSend(in); err != nil {
-		return "", err
-	}
-	sent, _, err := s.Chat.Send(ctx, in)
+	// SendFromClient checks the client limits and the daily quota.
+	sent, _, err := s.Chat.SendFromClient(ctx, in)
 	if err != nil {
 		return "", err
 	}
