@@ -645,7 +645,8 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int, owners me
 // The upsert replaces the whole metadata of a live note, and a tombstone is
 // a deleted note, which a save never writes to; so dropping purged_at here
 // never removes a real one. The enricher writes its two keys after the save
-// with its own UPDATE, so dropping them here does not undo its work.
+// with its own UPDATE. An upsert that brings metadata still replaces the
+// whole object, the enricher's keys included, as it did before LLM-1314.
 var serverOwnedMetadataKeys = []string{"purged_at", "cognitive_type", "_enriched_at"}
 
 // metadataJSON is a save's metadata as stored: a plain object of at most

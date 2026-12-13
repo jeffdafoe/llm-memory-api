@@ -3,6 +3,7 @@ package notes
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/pashagolub/pgxmock/v6"
@@ -82,8 +83,40 @@ func TestMetadataDropsServerOwnedKeys(t *testing.T) {
 	}
 	for _, in := range []string{`{} {}`, `{"purged_at":1} x`, `"{}"`} {
 		if meta, err := metadataJSON(json.RawMessage(in)); err == nil {
-			t.Errorf("metadata %s was accepted as %v", in, *meta)
+			t.Errorf("metadata %s was accepted as %v", in, meta)
 		}
+	}
+
+	// Dropping a key leaves the rest serialized as jsutil.Stringify writes
+	// it: array-index keys first and ascending, numbers as JavaScript
+	// writes them, a repeated key's last value.
+	withKeys := `{"b":1,"10":"x","purged_at":"p","2":1.50,"cognitive_type":"c","a":1e21,"_enriched_at":"e","b":2}`
+	withoutKeys := `{"b":1,"10":"x","2":1.50,"a":1e21,"b":2}`
+	want, err := jsutil.Stringify([]byte(withoutKeys))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta, err := metadataJSON(json.RawMessage(withKeys)); err != nil || meta == nil || *meta != want {
+		t.Errorf("metadata %s: got %v %v, want %s", withKeys, meta, err, want)
+	}
+}
+
+// The 10 KB limit is on the metadata as stored, after the server-owned keys
+// are dropped: {"a":"<n x's>"} is n + 8 UTF-16 units.
+func TestMetadataSizeLimitAfterTheDrop(t *testing.T) {
+	object := func(n int, extra string) json.RawMessage {
+		return json.RawMessage(`{"a":"` + strings.Repeat("x", n) + `"` + extra + `}`)
+	}
+	if meta, err := metadataJSON(object(10232, "")); err != nil || meta == nil {
+		t.Errorf("10240 units: %v %v, want stored", meta, err)
+	}
+	if meta, err := metadataJSON(object(10233, "")); err == nil {
+		t.Errorf("10241 units: stored as %v, want refused", meta)
+	}
+	big := `,"purged_at":"` + strings.Repeat("p", 20000) + `"`
+	meta, err := metadataJSON(object(10232, big))
+	if err != nil || meta == nil || jsutil.UTF16Len(*meta) != 10240 {
+		t.Errorf("a large dropped key: %v, want the 10240-unit object without it", err)
 	}
 }
 
