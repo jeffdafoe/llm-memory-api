@@ -631,9 +631,27 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int, owners me
 	return doc, nil
 }
 
+// serverOwnedMetadataKeys are the metadata keys only the server writes, each
+// with its own SQL, never through a save (LLM-1314). A save drops them from
+// the metadata it is given, so a client cannot set them:
+//
+//   - purged_at marks a retention tombstone (cleanup's stage 2). A note that
+//     already has one is never emptied, and a restore of it is refused
+//     (410), so a client-set one would keep its content past retention.
+//   - cognitive_type and _enriched_at are the enricher's. cognitive_type
+//     picks the note's decay half-life and can exempt it from the decay
+//     cleanup; _enriched_at makes the enricher skip the note.
+//
+// The upsert replaces the whole metadata of a live note, and a tombstone is
+// a deleted note, which a save never writes to; so dropping purged_at here
+// never removes a real one. The enricher writes its two keys after the save
+// with its own UPDATE. An upsert that brings metadata still replaces the
+// whole object, the enricher's keys included, as it did before LLM-1314.
+var serverOwnedMetadataKeys = []string{"purged_at", "cognitive_type", "_enriched_at"}
+
 // metadataJSON is a save's metadata as stored: a plain object of at most
-// 10 KB serialized (JSON.stringify of the value, in UTF-16 units). A falsy
-// value is no metadata.
+// 10 KB serialized (JSON.stringify of the value, in UTF-16 units), without
+// the server-owned keys. A falsy value is no metadata.
 func metadataJSON(raw json.RawMessage) (*string, error) {
 	if !pgbind.Truthy(raw) {
 		return nil, nil
@@ -647,10 +665,21 @@ func metadataJSON(raw json.RawMessage) (*string, error) {
 	if jsutil.HasLoneSurrogateEscape(raw) {
 		return nil, errors.New("metadata holds a lone UTF-16 surrogate, which jsonb cannot store")
 	}
-	serialized, err := jsutil.Stringify(raw)
+	// Parse then Marshal is jsutil.Stringify, with the keys dropped in
+	// between. The keys are dropped without an error: a refused upload is
+	// sent again by the client on each sync.
+	parsed, err := jsutil.Parse(raw)
 	if err != nil {
 		return nil, badRequest("metadata must be a plain object")
 	}
+	object, isObject := parsed.(*jsutil.Object)
+	if !isObject {
+		return nil, badRequest("metadata must be a plain object")
+	}
+	for _, key := range serverOwnedMetadataKeys {
+		object.Delete(key)
+	}
+	serialized := jsutil.Marshal(object)
 	if jsutil.UTF16Len(serialized) > 10240 {
 		return nil, badRequest("metadata exceeds 10KB limit")
 	}
