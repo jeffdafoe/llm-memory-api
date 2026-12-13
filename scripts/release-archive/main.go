@@ -82,6 +82,15 @@ func checkArchive(archivePath, tool, sourceDir string) ([]byte, error) {
 }
 
 func checkMembers(members []member, tool, sourceDir string) ([]byte, error) {
+    // Build each source file's path from its fixed name, so no member name
+    // ever reaches a file system call: a member only looks its path up. The
+    // name checks below already rule out a path, but CodeQL's go/zipslip
+    // query does not count an equality test as a sanitizer.
+    sourcePaths := map[string]string{}
+    for _, name := range sourceFiles {
+        sourcePaths[name] = filepath.Join(sourceDir, name)
+    }
+
     seen := map[string]bool{}
     var binary []byte
     binaries := 0
@@ -97,12 +106,13 @@ func checkMembers(members []member, tool, sourceDir string) ([]byte, error) {
         }
         seen[m.name] = true
 
+        sourcePath, isSourceFile := sourcePaths[m.name]
         switch {
         case m.name == tool || m.name == tool+".exe":
             binaries++
             binary = m.data
-        case m.name == "README.md" || m.name == "LICENSE":
-            want, err := os.ReadFile(filepath.Join(sourceDir, m.name))
+        case isSourceFile:
+            want, err := os.ReadFile(sourcePath)
             if err != nil {
                 return nil, fmt.Errorf("member %s: %w", m.name, err)
             }
