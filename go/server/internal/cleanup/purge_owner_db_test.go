@@ -2,9 +2,14 @@ package cleanup
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"reflect"
 	"testing"
 
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/notes"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
 )
 
@@ -117,5 +122,91 @@ func TestRetentionIgnoresAFutureSessionDate(t *testing.T) {
 	}
 	if got, want := liveNotes(t, pool), []string{"a/new-future-date", "a/new-no-date"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("live notes %v, want %v", got, want)
+	}
+}
+
+// A save drops the server-owned metadata keys (LLM-1314). A client that
+// sends purged_at with a conversation upload once kept the conversation's
+// content past retention: stage 2 empties only a note with no purged_at,
+// and a restore of a note with one was refused as purged (410). The save
+// here is the one the memory-sync conversation upload makes: an upsert with
+// the client's metadata as it came.
+func TestClientPurgedAtDoesNotStopTheTombstone(t *testing.T) {
+	pool := testutil.ScratchDB(t, retireSchema(t)...)
+	ctx := context.Background()
+	m := &memory.Service{DB: pool, Config: memoryStore(), Embedder: noEmbeddings{}}
+	s := &notes.Service{DB: pool, Config: memoryStore(), Memory: m}
+
+	const client, plain = "conversations/2026-01-01-client", "conversations/2026-01-01-plain"
+	uploads := map[string]string{
+		client: `{"session_id":"client","purged_at":"client says so","cognitive_type":"episodic","_enriched_at":"2099-01-01T00:00:00.000Z"}`,
+		plain:  `{"session_id":"plain"}`,
+	}
+	for slug, meta := range uploads {
+		_, err := s.Save(ctx, notes.SaveInput{
+			Namespace: "a", Title: "t", Content: "session text", Slug: slug,
+			Metadata: json.RawMessage(meta), Upsert: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The stored row has only the client's own keys.
+	var stored string
+	if err := pool.QueryRow(ctx, `SELECT metadata::text FROM documents WHERE slug = $1`, client).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != `{"session_id": "client"}` {
+		t.Errorf("stored metadata %s, want only session_id", stored)
+	}
+
+	j := &Job{DB: pool, Config: storeOf(map[string]string{"conversation_retention_days": "30"}), Log: &recorder{}}
+	retire := func(want map[string]any) {
+		t.Helper()
+		summary, err := j.RetireConversations(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]any{}
+		for _, f := range summary {
+			if _, ok := want[f.Key]; ok {
+				got[f.Key] = f.Value
+			}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("summary %v, want %v", got, want)
+		}
+	}
+
+	// Stage 1 soft-deletes both. Before the purge the note is not a
+	// tombstone, so a restore brings it back; the next run retires it
+	// again.
+	exec(t, pool, `UPDATE documents SET created_at = now() - interval '80 days'`)
+	retire(map[string]any{"softDeleted": 2, "purged": 0})
+	if _, err := s.Restore(ctx, "a", client); err != nil {
+		t.Fatalf("restore before the purge: %v", err)
+	}
+	retire(map[string]any{"softDeleted": 1, "purged": 0})
+
+	// A retention window after the soft delete, stage 2 empties both and
+	// sets its own purged_at. A restore is then refused as purged.
+	exec(t, pool, `UPDATE documents SET deleted_at = now() - interval '40 days'`)
+	retire(map[string]any{"softDeleted": 0, "purged": 2})
+	var tombstones int
+	err := pool.QueryRow(ctx, `SELECT count(*) FROM documents
+        WHERE content = '' AND deleted_at IS NOT NULL
+          AND (metadata->>'purged_at')::timestamptz > now() - interval '1 hour'`).Scan(&tombstones)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tombstones != 2 {
+		t.Errorf("tombstones %d, want 2 (each emptied, with the server's purged_at)", tombstones)
+	}
+	for slug := range uploads {
+		_, err := s.Restore(ctx, "a", slug)
+		if status, _ := apierr.StatusAndCode(err); status != http.StatusGone {
+			t.Errorf("restore of the tombstone %s: %v, want 410", slug, err)
+		}
 	}
 }

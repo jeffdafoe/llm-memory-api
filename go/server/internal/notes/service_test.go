@@ -57,6 +57,36 @@ func TestRawJSONHelpersAcceptWhitespace(t *testing.T) {
 	}
 }
 
+// A save drops the server-owned keys from the metadata it is given
+// (LLM-1314), at the top level only, and keeps the rest in its order. A
+// value that is not a plain object is still refused, and the size limit is
+// still applied.
+func TestMetadataDropsServerOwnedKeys(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{`{"session_id":"s","purged_at":"2026-01-01","file_size":9}`, `{"session_id":"s","file_size":9}`},
+		{`{"cognitive_type":"episodic","_enriched_at":"2099-01-01T00:00:00Z","a":1}`, `{"a":1}`},
+		// An empty purged_at stopped the retention purge too (its guard is
+		// IS NULL), so it goes as well.
+		{`{"purged_at":"","a":1}`, `{"a":1}`},
+		{`{"purged_at":"x"}`, `{}`},
+		// Only the top level: a nested key with the same name is the
+		// client's own data.
+		{`{"a":{"purged_at":"x"}}`, `{"a":{"purged_at":"x"}}`},
+		{`{"counterpart":"bob"}`, `{"counterpart":"bob"}`},
+	}
+	for _, c := range cases {
+		meta, err := metadataJSON(json.RawMessage(c.in))
+		if err != nil || meta == nil || *meta != c.want {
+			t.Errorf("metadata %s: got %v %v, want %s", c.in, meta, err, c.want)
+		}
+	}
+	for _, in := range []string{`{} {}`, `{"purged_at":1} x`, `"{}"`} {
+		if meta, err := metadataJSON(json.RawMessage(in)); err == nil {
+			t.Errorf("metadata %s was accepted as %v", in, *meta)
+		}
+	}
+}
+
 func TestStringifyRejectsTrailingData(t *testing.T) {
 	for _, in := range []string{`{} {}`, `{} garbage`, `[1]]`} {
 		if out, err := jsutil.Stringify([]byte(in)); err == nil {
