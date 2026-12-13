@@ -111,7 +111,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 	// Chat calls the virtual agents the same way: a chat message to one is
 	// answered through HandleDirectChat, which sends its reply as chat.
 	chatService := &chat.Service{
-		DB: conn, Actors: actorCache, Log: log, Events: bc, Agents: vaService,
+		DB: conn, Config: store, Actors: actorCache, Log: log, Events: bc, Agents: vaService,
 		Notifier: notifier, Superadmin: admin.IsSuperadmin,
 	}
 	vaService.Chat = chatService

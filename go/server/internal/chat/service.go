@@ -17,6 +17,7 @@ import (
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/events"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
@@ -83,9 +84,11 @@ type OverBudgetError struct {
 
 func (e *OverBudgetError) Error() string { return e.Message }
 
-// Service is the chat service.
+// Service is the chat service. Config holds the daily quota's limits
+// (quota.go); nil uses the defaults.
 type Service struct {
 	DB       db.DB
+	Config   *config.Store
 	Actors   *actors.Cache
 	Log      *logger.Logger
 	Events   events.Broadcaster
@@ -115,8 +118,8 @@ const (
 )
 
 // ValidateClientSend checks the limits a client's send must meet. The REST
-// route and the MCP tool call it; the server's own sends (virtual-agent
-// replies, notices) do not go through it.
+// route and the MCP tool call it through SendFromClient; the server's own
+// sends (virtual-agent replies, notices) do not go through it.
 func ValidateClientSend(in SendInput) error {
 	if len(in.ToAgents.Names) > MaxRecipients {
 		return badRequest(fmt.Sprintf("to_agents may name at most %d agents", MaxRecipients))
@@ -310,6 +313,12 @@ type SendInput struct {
 	Wait bool
 	// AckOnInsert acks the delivery rows as they are written.
 	AckOnInsert bool
+
+	// limited puts the send under the sender's daily quota (quota.go). It
+	// is unexported so that only SendFromClient can set it: a caller
+	// outside this package cannot opt a client send out of the quota, nor
+	// put a server send under it.
+	limited bool
 }
 
 // Delivery is one recipient's row in a send result.
@@ -361,6 +370,19 @@ type notifyPayload struct {
 	Type         string `json:"type"`
 	DiscussionID int64  `json:"discussionId"`
 	TriggerType  string `json:"triggerType"`
+}
+
+// SendFromClient is the send a client makes itself, through REST
+// /v1/chat/send or MCP chat_send: ValidateClientSend, then Send under the
+// sender's daily quota (LLM-1313, quota.go). Past either limit it is
+// refused with 429 and nothing is stored. salem-engine's sends outside
+// discussions are not checked (see quota.go).
+func (s *Service) SendFromClient(ctx context.Context, in SendInput) (*Sent, PendingReply, error) {
+	if err := ValidateClientSend(in); err != nil {
+		return nil, nil, err
+	}
+	in.limited = true
+	return s.Send(ctx, in)
 }
 
 // Send stores a chat message for its recipients: the discussion's joined
@@ -483,7 +505,15 @@ func (s *Service) Send(ctx context.Context, in SendInput) (sent *Sent, pending P
 	// tools_offered is not stored: the full tool schemas were most of the
 	// table's bytes and nothing read them back. The virtual agent logs the
 	// offered tool names on its call row instead.
-	texts, deliveries, recipientIDs, allDeliveryIDs, firstDelivery, err := s.insert(ctx, in, fromActor.ID, recipients, recipientActors, specs, toolCalls)
+	// The quota is checked on the actor's own name, not on in.FromAgent as
+	// the caller typed it, so only the salem-engine actor itself is exempt,
+	// and only outside discussions: those are the rows PurgeSimChat purges
+	// (see quota.go).
+	var limits quota
+	if in.limited && !(fromActor.Name == simEngine && in.DiscussionID == 0) {
+		limits = s.quotaLimits()
+	}
+	texts, deliveries, recipientIDs, allDeliveryIDs, firstDelivery, err := s.insert(ctx, in, fromActor.ID, recipients, recipientActors, specs, toolCalls, limits)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -562,14 +592,32 @@ func jsonbParam(raw json.RawMessage) (*string, error) {
 // recipient, in one transaction. A delivery's id in the answer is the
 // recipient's last row; recipientIDs holds every row per recipient, which
 // its virtual agent acks; firstDelivery maps each text row to its first
-// recipient's row, which its live event names.
+// recipient's row, which its live event names. Under a quota (limits not
+// off) the sender's lock is taken first and the send is refused past either
+// limit; the text rows are then stamped with the clock read after the lock
+// instead of NOW().
 func (s *Service) insert(ctx context.Context, in SendInput, fromActorID int, recipients []string, recipientActors map[string]actors.Actor,
-	specs []rowSpec, toolCalls *string) (texts []insertedText, deliveries []Delivery, recipientIDs map[string][]int, allIDs []int, firstDelivery map[int]int, err error) {
+	specs []rowSpec, toolCalls *string, limits quota) (texts []insertedText, deliveries []Delivery, recipientIDs map[string][]int, allIDs []int, firstDelivery map[int]int, err error) {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return nil, nil, nil, nil, nil, err
 	}
+	// Rollback after a Commit is a no-op, so the deferred call only undoes a
+	// transaction that returned early.
 	defer tx.Rollback(ctx)
+
+	// sentAt nil is NULL, which the INSERT turns into NOW().
+	var sentAt *time.Time
+	if !limits.off() {
+		at, err := lockSender(ctx, tx, fromActorID)
+		if err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		if err := checkSend(ctx, tx, limits, fromActorID, at, specs, toolCalls); err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		sentAt = &at
+	}
 
 	for i, spec := range specs {
 		var calls *string
@@ -580,7 +628,7 @@ func (s *Service) insert(ctx context.Context, in SendInput, fromActorID int, rec
 		if err := tx.QueryRow(ctx, `INSERT INTO chat_message_texts
                 (message, from_actor_id, discussion_id, sent_at, tool_calls, tool_call_id, scene_id, scene_structure, is_error, conversation_id)
              VALUES (
-                $1, $2, $3, NOW(), $4, $5, $6,
+                $1, $2, $3, COALESCE($10::timestamptz, NOW()), $4, $5, $6,
                 COALESCE($7, CASE
                     WHEN $6::uuid IS NULL THEN NULL
                     ELSE (
@@ -593,7 +641,7 @@ func (s *Service) insert(ctx context.Context, in SendInput, fromActorID int, rec
              )
              RETURNING id, sent_at`,
 			spec.message, fromActorID, discussionParam(in.DiscussionID), calls, spec.toolCallID,
-			in.SceneID, in.SceneStructure, in.IsError, in.ConversationID).Scan(&t.id, &t.sentAt); err != nil {
+			in.SceneID, in.SceneStructure, in.IsError, in.ConversationID, sentAt).Scan(&t.id, &t.sentAt); err != nil {
 			return nil, nil, nil, nil, nil, err
 		}
 		t.message = spec.message
@@ -603,7 +651,7 @@ func (s *Service) insert(ctx context.Context, in SendInput, fromActorID int, rec
 	firstDelivery = map[int]int{}
 	recipientIDs = map[string][]int{}
 	allIDs = []int{}
-	sentAt := jsTime(&texts[len(texts)-1].sentAt)
+	lastSentAt := jsTime(&texts[len(texts)-1].sentAt)
 	for _, name := range recipients {
 		toActor := recipientActors[name]
 		last := 0
@@ -619,7 +667,7 @@ func (s *Service) insert(ctx context.Context, in SendInput, fromActorID int, rec
 				firstDelivery[t.id] = last
 			}
 		}
-		deliveries = append(deliveries, Delivery{ID: last, Agent: name, SentAt: sentAt})
+		deliveries = append(deliveries, Delivery{ID: last, Agent: name, SentAt: lastSentAt})
 	}
 
 	if err := tx.Commit(ctx); err != nil {

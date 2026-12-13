@@ -318,8 +318,9 @@ func (s *Server) listNotes(ctx context.Context, args *jsutil.Object, c caller) (
 	if err != nil {
 		return "", err
 	}
+	// The limit is capped here, for clients only (notes.ClientListLimit).
 	listed, err := s.Notes.ListLive(ctx, notes.ListInput{
-		Namespace: targetNs, Limit: raw(args, "limit"), Offset: raw(args, "offset"), Prefix: prefix,
+		Namespace: targetNs, Limit: notes.ClientListLimit(raw(args, "limit")), Offset: raw(args, "offset"), Prefix: prefix,
 	})
 	if err != nil {
 		return "", err

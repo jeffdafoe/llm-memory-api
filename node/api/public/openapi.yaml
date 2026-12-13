@@ -233,7 +233,7 @@ paths:
                                     description: 'Namespace (default: agent namespace)'
                                 limit:
                                     type: number
-                                    description: 'Max results (default: 50)'
+                                    description: 'Max results (default: 50, max: 500)'
                                 offset:
                                     type: number
                                     description: 'Pagination offset (default: 0)'

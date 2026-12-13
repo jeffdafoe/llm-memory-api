@@ -161,7 +161,8 @@ func (rt *Routes) list(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	in := ListInput{Namespace: namespace, Limit: f.Raw("limit"), Offset: f.Raw("offset"), IncludeDeleted: f.Truthy("include_deleted")}
+	// The limit is capped here, for clients only (ClientListLimit).
+	in := ListInput{Namespace: namespace, Limit: ClientListLimit(f.Raw("limit")), Offset: f.Raw("offset"), IncludeDeleted: f.Truthy("include_deleted")}
 	if in.Prefix, err = f.OptionalString("prefix"); err != nil {
 		return err
 	}

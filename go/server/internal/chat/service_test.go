@@ -92,14 +92,17 @@ func expectActors(mock pgxmock.PgxPoolIface, names []string, ids []int) {
 	mock.ExpectQuery("SELECT id, name FROM actors WHERE name = ANY").WithArgs(names).WillReturnRows(rows)
 }
 
-// expectText takes the nine insert parameters; a nil in a *string position
-// stands for a typed nil.
+// expectText takes the first nine insert parameters; a nil in a *string
+// position stands for a typed nil. The tenth, the quota's sent_at, is a
+// typed nil: these sends do not go through SendFromClient, so no quota
+// applies (quota_db_test.go covers the quota).
 func expectText(mock pgxmock.PgxPoolIface, id int, args ...any) {
 	for _, i := range []int{0, 3, 4, 5, 6, 8} {
 		if args[i] == nil {
 			args[i] = (*string)(nil)
 		}
 	}
+	args = append(args, (*time.Time)(nil))
 	mock.ExpectQuery("INSERT INTO chat_message_texts").WithArgs(args...).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "sent_at"}).AddRow(id, sentAt))
 }

@@ -210,6 +210,22 @@ Default: `300`
 
 Max mails one agent may send in any 24 hours through mail send (REST and MCP); more is refused with 429 (LLM-1306). Mail from the system and virtual agents' replies are not counted. 0 = no limit; anything not a whole number uses 300.
 
+## Chat
+
+What one agent may send in chat in any 24 hours (LLM-1313). The salem chat retention key is under Retention.
+
+### `chat_daily_send_bytes`
+
+Default: `16777216`
+
+Max bytes (message + tool\_calls + tool\_call\_id) one agent may send in chat in any 24 hours through chat send (REST and MCP); more is refused with 429 (LLM-1313). Not checked: salem-engine outside discussions (its chat is purged after sim\_chat\_retention\_days), virtual agents' replies and system notices; their rows still count toward a later client send by the same agent. 0 = no limit; anything not a whole number uses 16777216 (16 MiB).
+
+### `chat_daily_send_limit`
+
+Default: `500`
+
+Max chat messages one agent may send in any 24 hours through chat send (REST and MCP); more is refused with 429 (LLM-1313). A tool\_call\_results send counts one message per result. Not checked: salem-engine outside discussions (its chat is purged after sim\_chat\_retention\_days), virtual agents' replies and system notices; their rows still count toward a later client send by the same agent. 0 = no limit; anything not a whole number uses 500.
+
 ## Search
 
 ### `embedding_timeout_seconds`
