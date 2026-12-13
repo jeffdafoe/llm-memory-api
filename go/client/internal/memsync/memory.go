@@ -5,7 +5,9 @@ package memsync
 
 import (
     "crypto/md5"
+    "errors"
     "fmt"
+    "io/fs"
     "os"
     "path/filepath"
     "strings"
@@ -27,11 +29,10 @@ import (
 // delete_note per slug. The server performs the deletion (it owns the
 // namespace and slug prefix) and reports it back as a "prune" action.
 func MemorySyncWithConvConfig(client *api.Client, projectDir string, pruneRemote bool) (int, error) {
-    memoryDir := filepath.Join(projectDir, "memory")
-
-    // Ensure memory directory exists
-    if err := os.MkdirAll(memoryDir, 0755); err != nil {
-        return 0, fmt.Errorf("create memory dir: %w", err)
+    // Ensure the project directory exists. The memory folder in it is made
+    // and opened by openMemoryDir below, not by path.
+    if err := os.MkdirAll(projectDir, 0755); err != nil {
+        return 0, fmt.Errorf("create project dir: %w", err)
     }
 
     // Marked before the scan, not after: the server treats a remote note
@@ -46,8 +47,9 @@ func MemorySyncWithConvConfig(client *api.Client, projectDir string, pruneRemote
     // All reads and writes go through an os.Root for the memory folder. A
     // Root refuses a name that leads out of the folder, so a link or junction
     // in it (for example memory/x.md pointing at ~/.ssh/id_rsa) is never read
-    // and pushed, and a pull never writes through one.
-    root, err := os.OpenRoot(memoryDir)
+    // and pushed, and a pull never writes through one. openMemoryDir also
+    // refuses a memory folder that is itself a link or junction.
+    root, err := openMemoryDir(projectDir)
     if err != nil {
         return 0, fmt.Errorf("open memory dir: %w", err)
     }
@@ -222,6 +224,47 @@ type conversationConfig struct {
 }
 
 // --- Helpers ---
+
+// openMemoryDir opens the memory folder of the project directory, creating it
+// when it is missing. The folder is opened through a Root for the project
+// directory, not by path, and must be a real directory: a link or junction
+// named memory (for example one pointing at ~/.ssh) is refused, so sync
+// never reads or writes the .md files of the folder it leads to.
+func openMemoryDir(projectDir string) (*os.Root, error) {
+    project, err := os.OpenRoot(projectDir)
+    if err != nil {
+        return nil, err
+    }
+    defer project.Close()
+
+    if err := project.Mkdir("memory", 0755); err != nil && !errors.Is(err, fs.ErrExist) {
+        return nil, err
+    }
+    // Lstat does not follow a link. Type() keeps every type bit, so a symlink
+    // (ModeSymlink) and a Windows junction (ModeDir with ModeIrregular) both
+    // differ from a plain ModeDir.
+    checked, err := project.Lstat("memory")
+    if err != nil {
+        return nil, err
+    }
+    if checked.Mode().Type() != fs.ModeDir {
+        return nil, errors.New(filepath.Join(projectDir, "memory") + " is not a plain directory (a link or junction is refused)")
+    }
+
+    root, err := project.OpenRoot("memory")
+    if err != nil {
+        return nil, err
+    }
+    // The name could be swapped for a link between the Lstat and the open.
+    // SameFile compares file identity, so this refuses whatever the open
+    // reached if it is not the directory that was checked.
+    opened, err := root.Stat(".")
+    if err != nil || !os.SameFile(checked, opened) {
+        root.Close()
+        return nil, errors.New(filepath.Join(projectDir, "memory") + " changed while it was opened")
+    }
+    return root, nil
+}
 
 // isSafeFilename rejects filenames that could escape the local directory.
 // Must be a flat basename: no slashes, no traversal, no leading dots.
