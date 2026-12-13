@@ -18,15 +18,24 @@ import (
 // Agent chat is never purged, so without a quota one agent could fill the
 // disk: up to 64K characters a message and any number of sends, bounded
 // only by the nginx request limit. The quota applies to what an agent sends
-// through REST /v1/chat/send and MCP chat_send (SendFromClient). These are
-// not counted:
-//   - salem-engine (simEngine). It sends every salem turn through the same
-//     REST route, thousands of rows a day, and the cleanup job purges its
-//     chat after sim_chat_retention_days (cleanup.PurgeSimChat), so its
-//     chat does not grow without end.
+// through REST /v1/chat/send and MCP chat_send (SendFromClient). These
+// sends are not checked:
+//   - salem-engine's sends outside discussions (simEngine). It sends every
+//     salem turn through the same REST route, thousands of rows a day, and
+//     the cleanup job purges exactly those rows (texts outside discussions,
+//     sent by or to it) after sim_chat_retention_days
+//     (cleanup.PurgeSimChat), so they do not grow without end. A
+//     salem-engine post in a discussion is never purged, so it is checked
+//     like any other. Only salem-engine itself, or a superadmin, can send
+//     as salem-engine (httpapi.Identity), and actor names are unique and
+//     never renamed.
 //   - What the server sends itself through Send: virtual-agent replies and
-//     the "cannot reply" notices. Each answers one message a counted sender
-//     (or salem-engine) sent, so their count follows the counted chat.
+//     the "cannot reply" notices. Each answers one message a checked sender
+//     (or salem-engine) sent, so their count follows the checked chat.
+//
+// An unchecked row still counts toward its sender's window: the usage
+// query reads every row of the actor, so a later client send by the same
+// agent is judged with it.
 //
 // The count is message rows, not sends: a tool_call_results send writes one
 // row per result. Each row also gets one delivery row per recipient, but a
@@ -52,17 +61,21 @@ const (
 )
 
 // quotaUsageSQL is a sender's chat of the 24 hours before $2: row count and
-// bytes. $2 is the clock read after the sender's lock (lockSender), not
-// now(): now() is the transaction's start, before any wait on the lock, and
-// a send that waited would measure a stale window. Every row of the actor
-// counts, including rows it wrote through an unlimited path. The bytes are
-// octet_length, the stored UTF-8 bytes. tool_calls is jsonb, measured in
-// its text form, which Postgres writes with a space after each ":" and ","
-// and so is a little larger than what was sent.
+// bytes, and the size the new send's tool_calls ($3, NULL for none) will
+// have once stored. $2 is the clock read after the sender's lock
+// (lockSender), not now(): now() is the transaction's start, before any
+// wait on the lock, and a send that waited would measure a stale window.
+// Every row of the actor counts, including rows it wrote through an
+// unchecked path. The bytes are octet_length, the stored UTF-8 bytes.
+// tool_calls is jsonb, measured in its text form, which Postgres rewrites
+// (a space after each ":" and ",", one copy of a repeated key), so the new
+// send's tool_calls is measured here the same way and not by its length as
+// sent: a send is charged what its row will be charged once stored.
 const quotaUsageSQL = `SELECT count(*),
             COALESCE(sum(COALESCE(octet_length(t.message), 0)
                        + COALESCE(octet_length(t.tool_calls::text), 0)
-                       + COALESCE(octet_length(t.tool_call_id), 0)), 0)
+                       + COALESCE(octet_length(t.tool_call_id), 0)), 0),
+            COALESCE(octet_length(($3::jsonb)::text), 0)
          FROM chat_message_texts t
          WHERE t.from_actor_id = $1
            AND t.sent_at > $2::timestamptz - interval '24 hours'`
@@ -107,10 +120,10 @@ func (s *Service) limitValue(key string, fallback int64) int64 {
 	return n
 }
 
-// sendBytes is what the rows of one send cost against the byte limit, the
-// same columns quotaUsageSQL adds up. toolCalls goes on the first row only
-// (see insert).
-func sendBytes(specs []rowSpec, toolCalls *string) int64 {
+// textBytes is what the message and tool_call_id of one send's rows cost
+// against the byte limit: their UTF-8 bytes, as Postgres stores text. The
+// send's tool_calls is measured by quotaUsageSQL instead (see there).
+func textBytes(specs []rowSpec) int64 {
 	var n int64
 	for _, spec := range specs {
 		if spec.message != nil {
@@ -119,9 +132,6 @@ func sendBytes(specs []rowSpec, toolCalls *string) int64 {
 		if spec.toolCallID != nil {
 			n += int64(len(*spec.toolCallID))
 		}
-	}
-	if toolCalls != nil {
-		n += int64(len(*toolCalls))
 	}
 	return n
 }
@@ -161,17 +171,18 @@ func lockSender(ctx context.Context, tx pgx.Tx, fromID int) (time.Time, error) {
 	return at, err
 }
 
-// checkSend refuses a send of rows message rows and size bytes that would
-// take the sender past either limit. The caller holds the sender's lock.
-func checkSend(ctx context.Context, tx pgx.Tx, q quota, fromID int, at time.Time, rows, size int64) error {
-	var count, used int64
-	if err := tx.QueryRow(ctx, quotaUsageSQL, fromID, at).Scan(&count, &used); err != nil {
+// checkSend refuses a send that would take the sender past either limit:
+// specs are its rows and toolCalls the JSON its first row stores (nil for
+// none). The caller holds the sender's lock.
+func checkSend(ctx context.Context, tx pgx.Tx, q quota, fromID int, at time.Time, specs []rowSpec, toolCalls *string) error {
+	var count, used, toolCallBytes int64
+	if err := tx.QueryRow(ctx, quotaUsageSQL, fromID, at, toolCalls).Scan(&count, &used, &toolCallBytes); err != nil {
 		return err
 	}
-	if q.count > 0 && count+rows > q.count {
+	if q.count > 0 && count+int64(len(specs)) > q.count {
 		return errCountLimit(q.count)
 	}
-	if q.bytes > 0 && used+size > q.bytes {
+	if q.bytes > 0 && used+textBytes(specs)+toolCallBytes > q.bytes {
 		return errByteLimit(q.bytes)
 	}
 	return nil

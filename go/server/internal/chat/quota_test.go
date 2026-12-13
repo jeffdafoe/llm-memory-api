@@ -47,15 +47,15 @@ func TestQuotaLimitsReadConfig(t *testing.T) {
 	}
 }
 
-func TestSendBytes(t *testing.T) {
-	text, id, calls := "é!", "c1", `[{"a":1}]`
+func TestTextBytes(t *testing.T) {
+	text, id := "é!", "c1"
 	specs := []rowSpec{{&text, &id}, {&text, nil}, {nil, nil}}
-	// "é" is two UTF-8 bytes, so each text is 3; tool_calls counts once.
-	if got, want := sendBytes(specs, &calls), int64(3+2+3+len(calls)); got != want {
-		t.Errorf("sendBytes = %d, want %d", got, want)
+	// "é" is two UTF-8 bytes, so each text is 3.
+	if got, want := textBytes(specs), int64(3+2+3); got != want {
+		t.Errorf("textBytes = %d, want %d", got, want)
 	}
-	if got := sendBytes(nil, nil); got != 0 {
-		t.Errorf("sendBytes of nothing = %d", got)
+	if got := textBytes(nil); got != 0 {
+		t.Errorf("textBytes of nothing = %d", got)
 	}
 }
 

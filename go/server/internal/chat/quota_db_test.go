@@ -156,13 +156,30 @@ func TestQuotaCountsBytes(t *testing.T) {
 	}
 }
 
-// tool_calls counts in the usage, in the text form Postgres stores.
+// tool_calls is charged in the text form Postgres stores, both for the new
+// send and in the usage, so a send that passes never leaves the sender
+// past the limit.
 func TestQuotaCountsToolCalls(t *testing.T) {
-	s, _ := quotaService(t, "0", "40")
 	ctx := context.Background()
-	// Stored as jsonb, the array reads back as `[{"a": 1}]`, 10 bytes.
+	// Stored as jsonb, the 9-byte array reads back as `[{"a": 1}]`, 10
+	// bytes, so this send costs 11 with its message: refused at a 10-byte
+	// limit, though 1 + 9 bytes were sent.
 	message := "x"
-	if _, _, err := s.SendFromClient(ctx, SendInput{FromAgent: "sender", ToAgents: To("rcpt"), Message: &message, ToolCalls: []byte(`[{"a":1}]`)}); err != nil {
+	withCalls := SendInput{FromAgent: "sender", ToAgents: To("rcpt"), Message: &message, ToolCalls: []byte(`[{"a":1}]`)}
+	tight, pool := quotaService(t, "0", "10")
+	if _, _, err := tight.SendFromClient(ctx, withCalls); !isLimit(err, "Daily chat limit reached: 10 bytes in 24 hours. Try again later.") {
+		t.Fatalf("send of 11 stored bytes at a 10-byte limit: %v", err)
+	}
+	if n := storedTexts(t, pool); n != 0 {
+		t.Fatalf("%d messages stored after the refusal, want 0", n)
+	}
+	exact, _ := quotaService(t, "0", "11")
+	if _, _, err := exact.SendFromClient(ctx, withCalls); err != nil {
+		t.Fatalf("send of 11 stored bytes at an 11-byte limit: %v", err)
+	}
+
+	s, _ := quotaService(t, "0", "40")
+	if _, _, err := s.SendFromClient(ctx, withCalls); err != nil {
 		t.Fatal(err)
 	}
 	// 11 bytes are used, so 29 more reach the limit and 30 pass it.
@@ -205,6 +222,33 @@ func TestQuotaExemptions(t *testing.T) {
 	}
 	if n := storedTexts(t, pool); n != 5 {
 		t.Errorf("%d messages stored, want 5", n)
+	}
+}
+
+// salem-engine's posts in a discussion are checked: PurgeSimChat never
+// purges discussion chat.
+func TestQuotaChecksSalemEngineInDiscussions(t *testing.T) {
+	s, pool := quotaService(t, "1", "0")
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `INSERT INTO discussions (id, topic, created_by_actor_id) SELECT 7, 'town', id FROM actors WHERE name = 'sender';
+        INSERT INTO discussion_participants (discussion_id, actor_id, status)
+        SELECT 7, id, 'joined' FROM actors WHERE name IN ('salem-engine', 'rcpt')`); err != nil {
+		t.Fatal(err)
+	}
+	post := func() error {
+		message := "in the square"
+		_, _, err := s.SendFromClient(ctx, SendInput{FromAgent: "salem-engine", DiscussionID: 7, Message: &message, NoTrigger: true})
+		return err
+	}
+	if err := post(); err != nil {
+		t.Fatalf("first discussion post: %v", err)
+	}
+	if err := post(); !isLimit(err, "Daily chat limit reached: 1 messages in 24 hours. Try again later.") {
+		t.Errorf("second discussion post: %v", err)
+	}
+	// Outside the discussion salem-engine is still not checked.
+	if err := clientSend(s, "salem-engine", "tick"); err != nil {
+		t.Errorf("salem-engine send outside the discussion: %v", err)
 	}
 }
 

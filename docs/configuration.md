@@ -218,13 +218,13 @@ What one agent may send in chat in any 24 hours (LLM-1313). The salem chat reten
 
 Default: `16777216`
 
-Max bytes (message + tool\_calls + tool\_call\_id) one agent may send in chat in any 24 hours through chat send (REST and MCP); more is refused with 429 (LLM-1313). salem-engine, virtual agents' replies and system notices are not counted. 0 = no limit; anything not a whole number uses 16777216 (16 MiB).
+Max bytes (message + tool\_calls + tool\_call\_id) one agent may send in chat in any 24 hours through chat send (REST and MCP); more is refused with 429 (LLM-1313). Not checked: salem-engine outside discussions (its chat is purged after sim\_chat\_retention\_days), virtual agents' replies and system notices; their rows still count toward a later client send by the same agent. 0 = no limit; anything not a whole number uses 16777216 (16 MiB).
 
 ### `chat_daily_send_limit`
 
 Default: `500`
 
-Max chat messages one agent may send in any 24 hours through chat send (REST and MCP); more is refused with 429 (LLM-1313). A tool\_call\_results send counts one message per result. salem-engine, virtual agents' replies and system notices are not counted. 0 = no limit; anything not a whole number uses 500.
+Max chat messages one agent may send in any 24 hours through chat send (REST and MCP); more is refused with 429 (LLM-1313). A tool\_call\_results send counts one message per result. Not checked: salem-engine outside discussions (its chat is purged after sim\_chat\_retention\_days), virtual agents' replies and system notices; their rows still count toward a later client send by the same agent. 0 = no limit; anything not a whole number uses 500.
 
 ## Search
 

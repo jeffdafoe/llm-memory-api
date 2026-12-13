@@ -375,8 +375,8 @@ type notifyPayload struct {
 // SendFromClient is the send a client makes itself, through REST
 // /v1/chat/send or MCP chat_send: ValidateClientSend, then Send under the
 // sender's daily quota (LLM-1313, quota.go). Past either limit it is
-// refused with 429 and nothing is stored. salem-engine is not counted (see
-// quota.go).
+// refused with 429 and nothing is stored. salem-engine's sends outside
+// discussions are not checked (see quota.go).
 func (s *Service) SendFromClient(ctx context.Context, in SendInput) (*Sent, PendingReply, error) {
 	if err := ValidateClientSend(in); err != nil {
 		return nil, nil, err
@@ -506,9 +506,11 @@ func (s *Service) Send(ctx context.Context, in SendInput) (sent *Sent, pending P
 	// table's bytes and nothing read them back. The virtual agent logs the
 	// offered tool names on its call row instead.
 	// The quota is checked on the actor's own name, not on in.FromAgent as
-	// the caller typed it, so only the salem-engine actor itself is exempt.
+	// the caller typed it, so only the salem-engine actor itself is exempt,
+	// and only outside discussions: those are the rows PurgeSimChat purges
+	// (see quota.go).
 	var limits quota
-	if in.limited && fromActor.Name != simEngine {
+	if in.limited && !(fromActor.Name == simEngine && in.DiscussionID == 0) {
 		limits = s.quotaLimits()
 	}
 	texts, deliveries, recipientIDs, allDeliveryIDs, firstDelivery, err := s.insert(ctx, in, fromActor.ID, recipients, recipientActors, specs, toolCalls, limits)
@@ -611,7 +613,7 @@ func (s *Service) insert(ctx context.Context, in SendInput, fromActorID int, rec
 		if err != nil {
 			return nil, nil, nil, nil, nil, err
 		}
-		if err := checkSend(ctx, tx, limits, fromActorID, at, int64(len(specs)), sendBytes(specs, toolCalls)); err != nil {
+		if err := checkSend(ctx, tx, limits, fromActorID, at, specs, toolCalls); err != nil {
 			return nil, nil, nil, nil, nil, err
 		}
 		sentAt = &at
