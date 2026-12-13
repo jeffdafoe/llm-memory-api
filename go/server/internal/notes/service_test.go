@@ -102,21 +102,22 @@ func TestMetadataDropsServerOwnedKeys(t *testing.T) {
 }
 
 // The 10 KB limit is on the metadata as stored, after the server-owned keys
-// are dropped: {"a":"<n x's>"} is n + 8 UTF-16 units.
+// are dropped, and counted in UTF-16 units. The value is emoji, two units
+// (four bytes, one rune) each, so a count in bytes or runes fails the test:
+// {"a":"<5116 emoji>"} is 5116 * 2 + 8 = 10240 units.
 func TestMetadataSizeLimitAfterTheDrop(t *testing.T) {
-	object := func(n int, extra string) json.RawMessage {
-		return json.RawMessage(`{"a":"` + strings.Repeat("x", n) + `"` + extra + `}`)
+	value := strings.Repeat("\U0001F600", 5116)
+	atLimit := `{"a":"` + value + `"}`
+	if meta, err := metadataJSON(json.RawMessage(atLimit)); err != nil || meta == nil || *meta != atLimit {
+		t.Errorf("10240 units: %v %v, want stored as given", meta, err)
 	}
-	if meta, err := metadataJSON(object(10232, "")); err != nil || meta == nil {
-		t.Errorf("10240 units: %v %v, want stored", meta, err)
-	}
-	if meta, err := metadataJSON(object(10233, "")); err == nil {
+	overLimit := `{"a":"` + value + `x"}`
+	if meta, err := metadataJSON(json.RawMessage(overLimit)); err == nil {
 		t.Errorf("10241 units: stored as %v, want refused", meta)
 	}
-	big := `,"purged_at":"` + strings.Repeat("p", 20000) + `"`
-	meta, err := metadataJSON(object(10232, big))
-	if err != nil || meta == nil || jsutil.UTF16Len(*meta) != 10240 {
-		t.Errorf("a large dropped key: %v, want the 10240-unit object without it", err)
+	withBigKey := `{"a":"` + value + `","purged_at":"` + strings.Repeat("p", 20000) + `"}`
+	if meta, err := metadataJSON(json.RawMessage(withBigKey)); err != nil || meta == nil || *meta != atLimit {
+		t.Errorf("a large dropped key: %v %v, want the kept object, unchanged", meta, err)
 	}
 }
 
