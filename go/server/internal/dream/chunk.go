@@ -156,6 +156,9 @@ type PersonResult struct {
 	// TooLong: the reply was over the word limit, asking again gave none that
 	// may be saved, and the prior file was kept.
 	TooLong bool
+	// NoEntries: the reply had no dated entry, so it was not a relationship
+	// file, and the prior file was kept.
+	NoEntries bool
 }
 
 // RunPersonContextUpdate is runPersonContextUpdate: one people-writer pass
@@ -165,7 +168,8 @@ type PersonResult struct {
 // keeps the prior file, since the writer rewrites the whole file and a
 // cut-off one would drop what it did not reach. With opts.Impressions a
 // reply over the word limit is asked for once more, and the prior file is
-// kept if that one is too long as well (acceptImpressions).
+// kept if that one is too long as well (acceptImpressions). A reply with no
+// dated entry (hasImpressionEntry) keeps the prior file too.
 func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName string, peopleAgent DreamAgent, slug, display, excerpts, today string, opts PersonOptions) (PersonResult, error) {
 	selfLabel := opts.SelfLabel
 	if selfLabel == "" {
@@ -252,7 +256,7 @@ func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName string, peop
 				{Key: "agent", Value: agentName}, {Key: "person", Value: display}, {Key: "slug", Value: safeSlug},
 				{Key: "today", Value: today}, {Key: "error", Value: message(retryErr)},
 			})
-		} else if !truncated && second != "" && wordCount(second) < wordCount(first) {
+		} else if !truncated && wordCount(second) < wordCount(first) && hasImpressionEntry(second) {
 			updated = second
 		}
 		if !acceptImpressions(existingFile, updated) {
@@ -264,6 +268,13 @@ func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName string, peop
 		}
 	}
 	changed := updated != "" && updated != jsutil.Trim(existingFile)
+	if opts.Impressions && changed && !hasImpressionEntry(updated) {
+		j.log("person-context-no-entries", logger.Fields{
+			{Key: "agent", Value: agentName}, {Key: "person", Value: display}, {Key: "slug", Value: safeSlug},
+			{Key: "today", Value: today}, {Key: "reply", Value: jsutil.TruncateUTF16(updated, 200)},
+		})
+		return PersonResult{ExistingFile: existingFile, NoEntries: true}, nil
+	}
 	empty := updated == ""
 	if empty {
 		j.log("person-context-empty-response", logger.Fields{

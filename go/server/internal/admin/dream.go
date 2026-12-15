@@ -62,6 +62,7 @@ type consolidateResult struct {
 	AfterSize     *int    `json:"after_size"`
 	EmptyResponse bool    `json:"empty_response,omitempty"`
 	TooLong       bool    `json:"too_long,omitempty"`
+	NoEntries     bool    `json:"no_entries,omitempty"`
 	Proposed      *string `json:"proposed,omitempty"`
 }
 
@@ -188,6 +189,7 @@ func (rt *DreamRoutes) consolidatePeople(w http.ResponseWriter, r *http.Request)
 				BeforeSize:    jsutil.UTF16Len(res.ExistingFile),
 				EmptyResponse: res.EmptyResponse,
 				TooLong:       res.TooLong,
+				NoEntries:     res.NoEntries,
 			}
 			if res.UpdatedFile != "" {
 				size := jsutil.UTF16Len(res.UpdatedFile)

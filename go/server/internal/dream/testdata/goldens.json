@@ -8660,10 +8660,10 @@
      "text": "Soul of Constance."
     },
     {
-     "text": "- sells milk\n- claims a debt"
+     "text": "- [2026-11-04] sells milk\n- [2026-11-05] claims a debt"
     },
     {
-     "text": "- hired me"
+     "text": "- [2026-11-05] hired me"
     },
     {
      "text": "- bakes late",
@@ -9177,7 +9177,7 @@
      "kind": "save",
      "namespace": "zbbs-constance-scott",
      "title": "People — Josiah Thorne",
-     "content": "- sells milk\n- claims a debt",
+     "content": "- [2026-11-04] sells milk\n- [2026-11-05] claims a debt",
      "slug": "context/people/josiah-thorne",
      "created_by": "dream-sim-people-va",
      "upsert": true
@@ -9186,7 +9186,7 @@
      "kind": "log",
      "subsystem": "dream",
      "action": "chunk-people-updated",
-     "details": "{\"agent\":\"zbbs-constance-scott\",\"chunkDate\":\"2026-11-05\",\"person\":\"Josiah Thorne\",\"size\":28}"
+     "details": "{\"agent\":\"zbbs-constance-scott\",\"chunkDate\":\"2026-11-05\",\"person\":\"Josiah Thorne\",\"size\":54}"
     },
     {
      "kind": "read",
@@ -9206,7 +9206,7 @@
      "kind": "save",
      "namespace": "zbbs-constance-scott",
      "title": "People — Ezekiel Crane",
-     "content": "- hired me",
+     "content": "- [2026-11-05] hired me",
      "slug": "context/people/ezekiel-crane",
      "created_by": "dream-sim-people-va",
      "upsert": true
@@ -9215,7 +9215,7 @@
      "kind": "log",
      "subsystem": "dream",
      "action": "chunk-people-updated",
-     "details": "{\"agent\":\"zbbs-constance-scott\",\"chunkDate\":\"2026-11-05\",\"person\":\"Ezekiel Crane\",\"size\":10}"
+     "details": "{\"agent\":\"zbbs-constance-scott\",\"chunkDate\":\"2026-11-05\",\"person\":\"Ezekiel Crane\",\"size\":23}"
     },
     {
      "kind": "read",
