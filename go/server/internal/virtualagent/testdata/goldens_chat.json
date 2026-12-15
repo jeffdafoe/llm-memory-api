@@ -431,73 +431,6 @@
    "out": null
   }
  ],
- "colocated": [
-  {
-   "text": "## Around you\nhuddle: with Anne Hale, the keeper, a stranger, John, , Anne Hale",
-   "out": [
-    "Anne Hale",
-    "John",
-    "Anne Hale"
-   ]
-  },
-  {
-   "text": "huddle: (you are the only member)",
-   "out": []
-  },
-  {
-   "text": "huddle: not in a huddle",
-   "out": []
-  },
-  {
-   "text": "x\nhuddle: with The Mountain, the\tsmith, thereby",
-   "out": [
-    "The Mountain",
-    "thereby"
-   ]
-  },
-  {
-   "text": "xhuddle: with A",
-   "out": []
-  },
-  {
-   "text": "huddle: with ",
-   "out": []
-  },
-  {
-   "text": "huddle: with B\r\nhuddle: with C",
-   "out": [
-    "B"
-   ]
-  },
-  {
-   "text": "huddle: with D more",
-   "out": [
-    "D"
-   ]
-  },
-  {
-   "text": "",
-   "out": []
-  },
-  {
-   "text": "a\rhuddle: with E",
-   "out": [
-    "E"
-   ]
-  },
-  {
-   "text": "huddle:  with F",
-   "out": []
-  },
-  {
-   "text": "huddle: with  G , ,H , I ",
-   "out": [
-    "G",
-    "H",
-    "I"
-   ]
-  }
- ],
  "strip": [
   {
    "text": "You are a vendor. Use only the tools offered. When you have nothing more to add, say done.",
@@ -3592,255 +3525,6 @@
   {
    "agent": "salem-visitor",
    "cap": 50
-  }
- ],
- "cache": [
-  {
-   "name": "remember recall forget",
-   "ops": [
-    [
-     "recall",
-     "s1"
-    ],
-    [
-     "remember",
-     "s1",
-     [
-      "A",
-      "B"
-     ]
-    ],
-    [
-     "recall",
-     "s1"
-    ],
-    [
-     "remember",
-     "s1",
-     []
-    ],
-    [
-     "recall",
-     "s1"
-    ],
-    [
-     "forget",
-     "s1"
-    ],
-    [
-     "recall",
-     "s1"
-    ],
-    [
-     "remember",
-     null,
-     [
-      "A"
-     ]
-    ],
-    [
-     "recall",
-     null
-    ]
-   ],
-   "results": [
-    [],
-    "ok",
-    [
-     "A",
-     "B"
-    ],
-    "ok",
-    [
-     "A",
-     "B"
-    ],
-    "ok",
-    [],
-    "ok",
-    []
-   ]
-  },
-  {
-   "name": "idle expiry",
-   "ops": [
-    [
-     "remember",
-     "s1",
-     [
-      "A"
-     ]
-    ],
-    [
-     "advance",
-     600000
-    ],
-    [
-     "recall",
-     "s1"
-    ],
-    [
-     "advance",
-     600001
-    ],
-    [
-     "recall",
-     "s1"
-    ],
-    [
-     "remember",
-     "s2",
-     [
-      "B"
-     ]
-    ],
-    [
-     "advance",
-     600001
-    ],
-    [
-     "remember",
-     "s3",
-     [
-      "C"
-     ]
-    ],
-    [
-     "recall",
-     "s2"
-    ]
-   ],
-   "results": [
-    "ok",
-    "ok",
-    [
-     "A"
-    ],
-    "ok",
-    [],
-    "ok",
-    "ok",
-    "ok",
-    []
-   ]
-  },
-  {
-   "name": "cap evicts oldest",
-   "ops": [
-    [
-     "fill",
-     501
-    ],
-    [
-     "recall",
-     "f0"
-    ],
-    [
-     "recall",
-     "f1"
-    ],
-    [
-     "recall",
-     "f500"
-    ]
-   ],
-   "results": [
-    "ok",
-    [],
-    [
-     "p1"
-    ],
-    [
-     "p500"
-    ]
-   ]
-  },
-  {
-   "name": "cap after refresh",
-   "ops": [
-    [
-     "fill",
-     500
-    ],
-    [
-     "advance",
-     1
-    ],
-    [
-     "recall",
-     "f0"
-    ],
-    [
-     "advance",
-     1
-    ],
-    [
-     "remember",
-     "new",
-     [
-      "N"
-     ]
-    ],
-    [
-     "recall",
-     "f0"
-    ],
-    [
-     "recall",
-     "f1"
-    ],
-    [
-     "recall",
-     "new"
-    ]
-   ],
-   "results": [
-    "ok",
-    "ok",
-    [
-     "p0"
-    ],
-    "ok",
-    "ok",
-    [
-     "p0"
-    ],
-    [],
-    [
-     "N"
-    ]
-   ]
-  },
-  {
-   "name": "tie keeps insertion order",
-   "ops": [
-    [
-     "fill-same",
-     501
-    ],
-    [
-     "recall",
-     "f0"
-    ],
-    [
-     "recall",
-     "f1"
-    ],
-    [
-     "recall",
-     "f500"
-    ]
-   ],
-   "results": [
-    "ok",
-    [],
-    [
-     "p1"
-    ],
-    [
-     "p500"
-    ]
-   ]
   }
  ],
  "chat": [
@@ -6982,12 +6666,12 @@
      "messageIds": [
       601
      ],
-     "opts": "{\"toolsOffered\":[{\"name\":\"speak\",\"description\":\"Say something.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}},{\"name\":\"done\",\"description\":\"End the turn.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}],\"sceneId\":\"11111111-2222-3333-4444-555555555555\",\"sceneStructure\":\"Inn\",\"conversationId\":\"conv-1\",\"simActorId\":\"actor-9\",\"simActorName\":\"Elias\",\"ephemeralContext\":\"## Around you\\nhuddle: with Anne Hale\\n\\nWhat now?\",\"stableContext\":\"You are Elias, innkeeper.\",\"ackReplyOnInsert\":true}"
+     "opts": "{\"toolsOffered\":[{\"name\":\"speak\",\"description\":\"Say something.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}},{\"name\":\"done\",\"description\":\"End the turn.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}],\"sceneId\":\"11111111-2222-3333-4444-555555555555\",\"sceneStructure\":\"Inn\",\"conversationId\":\"conv-1\",\"simActorId\":\"actor-9\",\"simActorName\":\"Elias\",\"ephemeralContext\":\"## Around you\\nhuddle: with Anne Hale\\n\\nWhat now?\",\"stableContext\":\"You are Elias, innkeeper.\",\"ackReplyOnInsert\":true,\"nearbyPeople\":[\"Anne Hale\"]}"
     }
    ]
   },
   {
-   "name": "sim co-located cache across follow-up",
+   "name": "sim people nearby on each call",
    "config": {},
    "rows": {
     "load-agent": [
@@ -7814,7 +7498,7 @@
      "messageIds": [
       601
      ],
-     "opts": "{\"toolsOffered\":[{\"name\":\"speak\",\"description\":\"Say something.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}},{\"name\":\"done\",\"description\":\"End the turn.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}],\"sceneId\":\"11111111-2222-3333-4444-555555555555\",\"sceneStructure\":\"Inn\",\"conversationId\":\"conv-1\",\"simActorId\":\"actor-9\",\"simActorName\":\"Elias\",\"ephemeralContext\":\"huddle: with Anne Hale\"}"
+     "opts": "{\"toolsOffered\":[{\"name\":\"speak\",\"description\":\"Say something.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}},{\"name\":\"done\",\"description\":\"End the turn.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}],\"sceneId\":\"11111111-2222-3333-4444-555555555555\",\"sceneStructure\":\"Inn\",\"conversationId\":\"conv-1\",\"simActorId\":\"actor-9\",\"simActorName\":\"Elias\",\"ephemeralContext\":\"huddle: with Anne Hale\",\"nearbyPeople\":[\"Anne Hale\"]}"
     },
     {
      "agent": "va",
@@ -7825,7 +7509,7 @@
       602,
       603
      ],
-     "opts": "{\"toolsOffered\":[{\"name\":\"speak\",\"description\":\"Say something.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}},{\"name\":\"done\",\"description\":\"End the turn.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}],\"sceneId\":\"11111111-2222-3333-4444-555555555555\",\"sceneStructure\":\"Inn\",\"conversationId\":\"conv-1\",\"simActorId\":\"actor-9\",\"simActorName\":\"Elias\",\"isToolResultCall\":true}"
+     "opts": "{\"toolsOffered\":[{\"name\":\"speak\",\"description\":\"Say something.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}},{\"name\":\"done\",\"description\":\"End the turn.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}],\"sceneId\":\"11111111-2222-3333-4444-555555555555\",\"sceneStructure\":\"Inn\",\"conversationId\":\"conv-1\",\"simActorId\":\"actor-9\",\"simActorName\":\"Elias\",\"isToolResultCall\":true,\"nearbyPeople\":[\"Anne Hale\"]}"
     },
     {
      "agent": "va",
@@ -8506,7 +8190,7 @@
      "messageIds": [
       601
      ],
-     "opts": "{\"sceneStructure\":\"Inn\",\"conversationId\":\"conv-1\",\"simActorId\":\"actor-9\",\"simActorName\":\"Elias\"}"
+     "opts": "{\"sceneStructure\":\"Inn\",\"conversationId\":\"conv-1\",\"simActorId\":\"actor-9\",\"simActorName\":\"Elias\",\"nearbyPeople\":[\"Anne Hale\"]}"
     }
    ]
   },
@@ -8776,7 +8460,7 @@
      "messageIds": [
       601
      ],
-     "opts": "{\"toolsOffered\":[{\"name\":\"speak\",\"description\":\"Say something.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}},{\"name\":\"done\",\"description\":\"End the turn.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}],\"sceneId\":\"11111111-2222-3333-4444-555555555555\",\"sceneStructure\":\"Inn\",\"conversationId\":\"conv-1\",\"simActorId\":\"actor-9\",\"simActorName\":\"Elias\",\"stableContext\":\"Matter: a stolen ewe.\",\"historyScope\":\"scene\"}"
+     "opts": "{\"toolsOffered\":[{\"name\":\"speak\",\"description\":\"Say something.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}},{\"name\":\"done\",\"description\":\"End the turn.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}],\"sceneId\":\"11111111-2222-3333-4444-555555555555\",\"sceneStructure\":\"Inn\",\"conversationId\":\"conv-1\",\"simActorId\":\"actor-9\",\"simActorName\":\"Elias\",\"stableContext\":\"Matter: a stolen ewe.\",\"historyScope\":\"scene\",\"nearbyPeople\":[\"Anne Hale\"]}"
     }
    ]
   },

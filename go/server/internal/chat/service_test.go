@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -640,6 +641,39 @@ func TestSendWaitPending(t *testing.T) {
 	if c.VirtualAgent != "npc" || len(c.MessageIDs) != 1 || c.MessageIDs[0] != 500 || !c.IsToolResultCall || !c.AckReplyOnInsert || c.NotifyUnanswerable ||
 		c.HistoryScope == nil || *c.HistoryScope != "scene" || string(c.ToolsOffered) != `[]` {
 		t.Errorf("call %+v", c)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+// nearby_people in the engine's request body reaches the NPC's turn, on a
+// tool-result call too. The field name is a contract with the salem engine
+// (nearby_people in its llm/memapi client); a rename on one side leaves every
+// NPC without its Impressions and nothing else fails (LLM-1324).
+func TestSendNearbyPeopleReachTheTurn(t *testing.T) {
+	s, mock, agents, _ := newService(t)
+	agents.reply = json.RawMessage(`{"text":""}`)
+	expectActor(mock, "salem-engine", 1)
+	expectActors(mock, []string{"npc"}, []int{21})
+	mock.ExpectBegin()
+	expectText(mock, 100, str("r1"), 1, nil, nil, str("c1"), (*string)(nil), (*string)(nil), false, (*string)(nil))
+	expectDelivery(mock, 100, 21, false, 500)
+	mock.ExpectCommit()
+	expectVirtualSender(mock, 1, false)
+	expectVirtualRecipients(mock, []int{21}, "npc")
+	expectAccess(mock, 1, 21, true)
+
+	rec := httptest.NewRecorder()
+	body := `{"to_agents":["npc"],"tool_call_results":[{"id":"c1","content":"r1"}],"wait":true,"nearby_people":["Anne Hale"," Constable Gideon Marsh ","Anne Hale"]}`
+	if err := (&Routes{Service: s}).send(rec, request(body, "salem-engine")); err != nil || rec.Code != 200 {
+		t.Fatalf("%v, %d %s", err, rec.Code, rec.Body)
+	}
+	if len(agents.calls) != 1 {
+		t.Fatalf("calls %+v", agents.calls)
+	}
+	if got := strings.Join(agents.calls[0].NearbyPeople, "|"); got != "Anne Hale|Constable Gideon Marsh" {
+		t.Errorf("nearby people %q", got)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Error(err)

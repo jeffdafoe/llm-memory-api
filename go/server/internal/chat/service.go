@@ -51,6 +51,9 @@ type DirectChat struct {
 	HistoryScope     *string
 	EphemeralContext *string
 	StableContext    *string
+	// NearbyPeople are the people in the conversation with a sim NPC whom it
+	// knows by name. Its relationship files on them go into this turn.
+	NearbyPeople []string
 	// AckReplyOnInsert acks the reply row as it is written: a wait=true
 	// caller reads the reply in the response and never acks it.
 	AckReplyOnInsert bool
@@ -303,6 +306,8 @@ type SendInput struct {
 	HistoryScope     *string
 	EphemeralContext *string
 	StableContext    *string
+	// NearbyPeople is passed on to the recipient's turn and not stored.
+	NearbyPeople []string
 
 	// IsError marks retry and error rows that history readers skip.
 	IsError bool
@@ -720,7 +725,7 @@ func (s *Service) dispatchVirtualAgents(ctx context.Context, in SendInput, fromA
 			ToolsOffered: in.ToolsOffered, IsToolResultCall: in.ToolCallID != nil && *in.ToolCallID != "" || len(in.ToolCallResults) > 0,
 			SceneID: in.SceneID, SceneStructure: in.SceneStructure, ConversationID: in.ConversationID,
 			SimActorID: in.SimActorID, SimActorName: in.SimActorName, HistoryScope: in.HistoryScope,
-			EphemeralContext: in.EphemeralContext, StableContext: in.StableContext,
+			EphemeralContext: in.EphemeralContext, StableContext: in.StableContext, NearbyPeople: in.NearbyPeople,
 		})
 	}
 
