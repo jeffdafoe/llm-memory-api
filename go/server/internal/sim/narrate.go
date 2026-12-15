@@ -278,6 +278,15 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 		if !math.IsNaN(rate) && !math.IsInf(rate, 0) && rate > 0 {
 			return "(paid " + recipient + " " + coins + " — the town rate, a due settled, with no goods owed in return)", nil
 		}
+		// LLM-1336: a payment the court ordered carries the id of its case. The
+		// "for" text of such a row is the reason ("by order of the magistrates"),
+		// not goods, so " for " in front of it makes a wrong sentence. The text is
+		// also the same for every ruling, and "the magistrates" are only those in
+		// Salem Town; "the court" fits them and the Magistrate who comes to the
+		// village.
+		if jsutil.Truthy(prop(p, "court_case_id")) {
+			return "(paid " + recipient + " " + coins + ", by order of the court)", nil
+		}
 		forText, err := SanitizeLabel(or(prop(p, "for"), prop(p, "for_text"), ""))
 		if err != nil {
 			return "", err

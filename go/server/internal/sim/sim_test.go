@@ -39,6 +39,11 @@ func TestNarrateEvent(t *testing.T) {
 		{`{"kind":"paid","payload":{"recipient":"Hannah","amount":3,"for":"bread","rate_settled":0}}`, "(paid Hannah 3 coins for bread)"},
 		{`{"kind":"paid","payload":{"recipient":"Hannah","amount":3,"for":"bread","rate_settled":"nonsense"}}`, "(paid Hannah 3 coins for bread)"},
 		{`{"kind":"paid","payload":{"recipient":"Hannah","amount":3,"for":"bread","rate_settled":null}}`, "(paid Hannah 3 coins for bread)"},
+		// A payment the court ordered (salem courtCarryOutPayOrder): the "for" text is
+		// the reason, not goods. An empty case id is no court payment.
+		{`{"kind":"paid","payload":{"recipient":"Hannah Boggs","recipient_actor_id":"a1","amount":12,"for":"by order of the magistrates","court_case_id":"case-1"}}`,
+			"(paid Hannah Boggs 12 coins, by order of the court)"},
+		{`{"kind":"paid","payload":{"recipient":"Hannah","amount":3,"for":"bread","court_case_id":""}}`, "(paid Hannah 3 coins for bread)"},
 		{`{"kind":"walked","payload":{"destination":"the Tavern"}}`, "(walked to the Tavern)"},
 		{`{"kind":"move_to","payload":{"destination":"the Tavern"}}`, "(walked to the Tavern)"},
 		{`{"kind":"delivered","payload":{"recipient":"Bram","item":"bread","qty":2,"amount":6}}`, "(delivered 2x bread to Bram for 6 coins)"},
