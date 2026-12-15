@@ -113,6 +113,28 @@ func capPeople(sections []*personSection, max int) []*personSection {
 	return out
 }
 
+// maxImpressionWords is the longest relationship file a sim NPC may have.
+// The file goes into the NPC's prompt whole for each person nearby, so its
+// size is paid for on every turn. The writer is told a lower number
+// (impressionWordsAsked), because it overshoots.
+const (
+	maxImpressionWords   = 500
+	impressionWordsAsked = 350
+)
+
+// wordCount counts words as the writer's limit means them: runs of
+// characters between white space.
+func wordCount(s string) int { return len(strings.Fields(s)) }
+
+// acceptImpressions decides whether an updated file may replace the
+// existing one. A file over the limit is refused, except where the existing
+// file is longer still: a file from before the limit then gets shorter each
+// night instead of staying as it is.
+func acceptImpressions(existing, updated string) bool {
+	n := wordCount(updated)
+	return n <= maxImpressionWords || n < wordCount(existing)
+}
+
 func (j *Job) logCapped(action string, agent, chunkDate string, total, kept int) {
 	j.log(action, logger.Fields{
 		{Key: "agent", Value: agent}, {Key: "chunkDate", Value: chunkDate},

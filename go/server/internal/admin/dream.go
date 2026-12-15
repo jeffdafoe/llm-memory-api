@@ -61,6 +61,7 @@ type consolidateResult struct {
 	BeforeSize    int     `json:"before_size"`
 	AfterSize     *int    `json:"after_size"`
 	EmptyResponse bool    `json:"empty_response,omitempty"`
+	TooLong       bool    `json:"too_long,omitempty"`
 	Proposed      *string `json:"proposed,omitempty"`
 }
 
@@ -174,7 +175,9 @@ func (rt *DreamRoutes) consolidatePeople(w http.ResponseWriter, r *http.Request)
 			}
 			slug := strings.TrimPrefix(n.Slug, peoplePrefix)
 			display := personDisplay(n.Title, slug)
-			res, err := rt.Dream.RunPersonContextUpdate(ctx, a.name, peopleAgent, slug, display, "", today, dream.PersonOptions{DryRun: dryRun, NamespaceActorID: a.id})
+			res, err := rt.Dream.RunPersonContextUpdate(ctx, a.name, peopleAgent, slug, display, "", today, dream.PersonOptions{
+				DryRun: dryRun, NamespaceActorID: a.id, Impressions: a.mode == "sim",
+			})
 			if err != nil {
 				results = append(results, consolidatePersonError{a.name, display, slug, httpapi.ErrorMessage(err)})
 				continue
@@ -184,6 +187,7 @@ func (rt *DreamRoutes) consolidatePeople(w http.ResponseWriter, r *http.Request)
 				Changed: res.Changed, Written: res.Written,
 				BeforeSize:    jsutil.UTF16Len(res.ExistingFile),
 				EmptyResponse: res.EmptyResponse,
+				TooLong:       res.TooLong,
 			}
 			if res.UpdatedFile != "" {
 				size := jsutil.UTF16Len(res.UpdatedFile)

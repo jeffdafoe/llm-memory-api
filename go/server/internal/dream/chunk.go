@@ -3,12 +3,14 @@ package dream
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/notes"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/sim"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/virtualagent"
 )
 
@@ -42,10 +44,45 @@ var ledgerPrecedenceDirective = strings.Join([]string{
 	`- Lines marked "overheard" were spoken while you were present but addressed to someone else. They tell you about this person's character and dealings; they are not your own transactions with them.`,
 }, "\n")
 
+// impressionsDirective closes the people writer's message for a sim NPC,
+// whose file holds impressions and no dealings (LLM-1324). The engine
+// already shows the NPC the exact coin that passed between it and each
+// person nearby, and a writer that retells payments gets who paid whom wrong.
+//
+// It names the NPC, with its title if it has one, because the speech lines
+// may use the title alone ("Good day, Constable") and the writer then took
+// that for a third person.
+func impressionsDirective(self, title, person string) string {
+	who := "You are " + self + ", and this file is about " + person + ". Where the text above names you, or calls you by a title, it means you"
+	if title != "" {
+		who = "You are " + title + " " + self + ", and this file is about " + person + `. Where the text above says "` + self + `", "` + title + `" or "the ` + title + `", it means you`
+	}
+	return strings.Join([]string{
+		"## How to weigh these",
+		"",
+		"The ledger is the record of what actually happened. Speech is only what someone said. Use the ledger to judge whether this person kept their word, and do not copy it into the file.",
+		"",
+		"- No sums, prices, wages, quantities, counts or debts anywhere in the file. Write what a dealing showed about the person, or leave it out.",
+		"- " + who + `: write "I" and "me". Keep straight who did a thing and who it was done to.`,
+		`- Lines marked "overheard" were spoken while you were present but addressed to someone else. They tell you about this person's character; they are not your own dealings with them.`,
+	}, "\n")
+}
+
+// tooLongNotice is added to the message of the second try after a reply
+// over maxImpressionWords.
+func tooLongNotice(words int) string {
+	return "\n\n## Your last reply was too long\n\nIt had " + strconv.Itoa(words) + " words. The whole file must stay under " +
+		strconv.Itoa(impressionWordsAsked) + " words. Merge entries that show the same trait, and drop the oldest entries that show least about the person."
+}
+
 type personMessage struct {
 	selfLabel, display, today, existingFile string
 	ledger                                  []string
 	said                                    string
+	// impressions selects impressionsDirective over ledgerPrecedenceDirective;
+	// selfTitle is only used with it.
+	impressions bool
+	selfTitle   string
 }
 
 // buildPersonUserMessage is the people writer's user message: the current
@@ -67,6 +104,10 @@ func buildPersonUserMessage(m personMessage) string {
 	if existing == "" {
 		existing = "(empty — first encounter)"
 	}
+	directive := ledgerPrecedenceDirective
+	if m.impressions {
+		directive = impressionsDirective(sim.SlugToDisplay(m.selfLabel), m.selfTitle, m.display)
+	}
 	return "## Agent: " + m.selfLabel + "\n" +
 		"## Person: " + m.display + "\n" +
 		"## Today's date: " + m.today + "\n\n" +
@@ -76,7 +117,7 @@ func buildPersonUserMessage(m personMessage) string {
 		ledgerBlock +
 		"\n\n## What was said in your hearing\n\n" +
 		saidBlock +
-		"\n\n" + ledgerPrecedenceDirective
+		"\n\n" + directive
 }
 
 // PersonOptions are runPersonContextUpdate's options.
@@ -89,6 +130,12 @@ type PersonOptions struct {
 	// the agent.
 	SelfLabel string
 	Ledger    []string
+	// Impressions is set for a sim NPC: its file holds impressions only and
+	// has a word limit (maxImpressionWords).
+	Impressions bool
+	// SelfTitle is the NPC's title in the day's log (speakers.selfTitle), if
+	// it has one. Used with Impressions.
+	SelfTitle string
 	// DryRun skips the write.
 	DryRun bool
 	// NamespaceActorID is the agent's actor id as the caller read it before
@@ -106,6 +153,9 @@ type PersonResult struct {
 	Changed       bool
 	EmptyResponse bool
 	Truncated     bool
+	// TooLong: the reply was over the word limit, asking again gave none that
+	// may be saved, and the prior file was kept.
+	TooLong bool
 }
 
 // RunPersonContextUpdate is runPersonContextUpdate: one people-writer pass
@@ -113,7 +163,9 @@ type PersonResult struct {
 // context/people/<slug> (under the scope's prefix), asks the people agent
 // for the updated file and saves it when it changed. A truncated reply
 // keeps the prior file, since the writer rewrites the whole file and a
-// cut-off one would drop what it did not reach.
+// cut-off one would drop what it did not reach. With opts.Impressions a
+// reply over the word limit is asked for once more, and the prior file is
+// kept if that one is too long as well (acceptImpressions).
 func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName string, peopleAgent DreamAgent, slug, display, excerpts, today string, opts PersonOptions) (PersonResult, error) {
 	selfLabel := opts.SelfLabel
 	if selfLabel == "" {
@@ -141,31 +193,68 @@ func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName string, peop
 		existingFile = n.Content
 	}
 
-	res, err := j.Agents.Invoke(ctx, peopleAgent.Name, virtualagent.InvokeOptions{
-		AgentID: peopleAgent.ID, DreamBudget: true,
-		UserMessage: buildPersonUserMessage(personMessage{
-			selfLabel: selfLabel, display: display, today: today, existingFile: existingFile,
-			ledger: opts.Ledger, said: excerpts,
-		}),
-		Context:       "people",
-		SkipRateLimit: true,
-		SkipCostLimit: true,
-		Retry:         true,
+	prompt := buildPersonUserMessage(personMessage{
+		selfLabel: selfLabel, display: display, today: today, existingFile: existingFile,
+		ledger: opts.Ledger, said: excerpts, impressions: opts.Impressions, selfTitle: opts.SelfTitle,
 	})
-	if err != nil {
-		return PersonResult{}, err
-	}
-	if res.Truncated {
-		j.log("person-context-error", logger.Fields{
-			{Key: "agent", Value: agentName}, {Key: "person", Value: display}, {Key: "slug", Value: safeSlug},
-			{Key: "today", Value: today}, {Key: "reason", Value: "truncated"}, {Key: "finishReason", Value: res.FinishReason},
+	// ask is one call to the people writer. truncated is logged here, so
+	// both tries report it the same way.
+	ask := func(userMessage string) (updated string, truncated bool, err error) {
+		res, err := j.Agents.Invoke(ctx, peopleAgent.Name, virtualagent.InvokeOptions{
+			AgentID: peopleAgent.ID, DreamBudget: true,
+			UserMessage:   userMessage,
+			Context:       "people",
+			SkipRateLimit: true,
+			SkipCostLimit: true,
+			Retry:         true,
 		})
-		return PersonResult{ExistingFile: existingFile, Truncated: true}, nil
+		if err != nil {
+			return "", false, err
+		}
+		if res.Truncated {
+			j.log("person-context-error", logger.Fields{
+				{Key: "agent", Value: agentName}, {Key: "person", Value: display}, {Key: "slug", Value: safeSlug},
+				{Key: "today", Value: today}, {Key: "reason", Value: "truncated"}, {Key: "finishReason", Value: res.FinishReason},
+			})
+			return "", true, nil
+		}
+		updated, err = trimmedText(res.Text, "rawUpdatedFile")
+		return updated, false, err
 	}
 
-	updated, err := trimmedText(res.Text, "rawUpdatedFile")
+	updated, truncated, err := ask(prompt)
 	if err != nil {
 		return PersonResult{}, err
+	}
+	if truncated {
+		return PersonResult{ExistingFile: existingFile, Truncated: true}, nil
+	}
+	if opts.Impressions && wordCount(updated) > maxImpressionWords {
+		// The second try may fail, be cut off or be empty; the first reply
+		// is whole, so it then stands and meets the same test.
+		first := updated
+		second, truncated, retryErr := ask(prompt + tooLongNotice(wordCount(first)))
+		if retryErr != nil {
+			// The dream budget's refusal and a cancelled run stop more than
+			// this file, so the caller has to see them.
+			var over *virtualagent.OverCostLimitError
+			if errors.As(retryErr, &over) || ctx.Err() != nil || !acceptImpressions(existingFile, first) {
+				return PersonResult{}, retryErr
+			}
+			j.log("person-context-retry-error", logger.Fields{
+				{Key: "agent", Value: agentName}, {Key: "person", Value: display}, {Key: "slug", Value: safeSlug},
+				{Key: "today", Value: today}, {Key: "error", Value: message(retryErr)},
+			})
+		} else if !truncated && second != "" && wordCount(second) < wordCount(first) {
+			updated = second
+		}
+		if !acceptImpressions(existingFile, updated) {
+			j.log("person-context-too-long", logger.Fields{
+				{Key: "agent", Value: agentName}, {Key: "person", Value: display}, {Key: "slug", Value: safeSlug},
+				{Key: "today", Value: today}, {Key: "words", Value: wordCount(updated)}, {Key: "limit", Value: maxImpressionWords},
+			})
+			return PersonResult{ExistingFile: existingFile, TooLong: true}, nil
+		}
 	}
 	changed := updated != "" && updated != jsutil.Trim(existingFile)
 	empty := updated == ""
@@ -595,7 +684,8 @@ func (j *Job) soulPass(ctx context.Context, agent *agentRow, soulAgent DreamAgen
 // pass: complete is false when it stopped so.
 func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent DreamAgent, filtered, selfName, slugPrefix, chunkDate string) (complete bool) {
 	var sections []*personSection
-	for _, s := range buildPersonExcerptSections(filtered, selfName, extractSpeakers(filtered, selfName)) {
+	speakers := extractSpeakers(filtered, selfName)
+	for _, s := range buildPersonExcerptSections(filtered, selfName, speakers) {
 		if len(s.ledger) > 0 || len(s.said) > 0 {
 			sections = append(sections, s)
 		}
@@ -609,7 +699,10 @@ func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent Dream
 	for _, s := range sections {
 		res, err := j.RunPersonContextUpdate(ctx, agent.name, peopleAgent, s.slug, s.display,
 			strings.Join(s.said, "\n"), chunkDate,
-			PersonOptions{SlugPrefix: slugPrefix, SelfLabel: selfName, Ledger: s.ledger, NamespaceActorID: agent.actorID})
+			PersonOptions{
+				SlugPrefix: slugPrefix, SelfLabel: selfName, Ledger: s.ledger, NamespaceActorID: agent.actorID,
+				Impressions: agent.dreamMode == "sim", SelfTitle: speakers.selfTitle,
+			})
 		if err != nil {
 			j.log("chunk-people-error", logger.Fields{
 				{Key: "agent", Value: agent.name}, {Key: "chunkDate", Value: chunkDate},

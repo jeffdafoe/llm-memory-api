@@ -9167,7 +9167,7 @@
     {
      "kind": "invoke",
      "agent": "dream-sim-people-va",
-     "user": "## Agent: zbbs-constance-scott\n## Person: Josiah Thorne\n## Today's date: 2026-11-05\n\n## Current relationship file\n\n- sells milk\n\n## What the ledger records\n\n[Thursday 09:02 Constance Scott] (paid Josiah Thorne 1 coin for milk)\n\n## What was said in your hearing\n\n[Thursday 09:01 Josiah Thorne] \"Morning. I want milk today, remember that.\"\n[Thursday 09:03 Josiah Thorne] \"Ezekiel owes me, I said six coins to square us up.\"  (overheard — addressed to Ezekiel Crane)\n\n## How to weigh these\n\nThe ledger is the record of what actually happened — coin and goods that truly changed hands. It is authoritative and complete: if something is not in it, it did not happen. Speech is only what someone said, and people misremember, overstate, and promise more than they deliver. Where the two disagree, the ledger wins.\n\n- A payment, gift, or delivery counts ONLY if the ledger records it. Someone saying they paid you, or promising to make good on a debt, is not payment. Do not write an unbacked promise into the file as a settled matter.\n- Read the ledger direction exactly as written. \"(paid Josiah Thorne 1 coin for milk)\" means you spent a coin and received milk — a purchase you made, not a gift you were given.\n- Not everything that moves one way is owed back. A due, a levy, a gift, a wage — these are settled when they change hands, and the ledger records no return because none was ever coming. Do not turn a one-way line into a debt, and do not write that someone \"never delivered\" or \"gave nothing back\" unless the ledger itself shows goods promised and not handed over.\n- Lines marked \"overheard\" were spoken while you were present but addressed to someone else. They tell you about this person's character and dealings; they are not your own transactions with them.",
+     "user": "## Agent: zbbs-constance-scott\n## Person: Josiah Thorne\n## Today's date: 2026-11-05\n\n## Current relationship file\n\n- sells milk\n\n## What the ledger records\n\n[Thursday 09:02 Constance Scott] (paid Josiah Thorne 1 coin for milk)\n\n## What was said in your hearing\n\n[Thursday 09:01 Josiah Thorne] \"Morning. I want milk today, remember that.\"\n[Thursday 09:03 Josiah Thorne] \"Ezekiel owes me, I said six coins to square us up.\"  (overheard — addressed to Ezekiel Crane)\n\n## How to weigh these\n\nThe ledger is the record of what actually happened. Speech is only what someone said. Use the ledger to judge whether this person kept their word, and do not copy it into the file.\n\n- No sums, prices, wages, quantities, counts or debts anywhere in the file. Write what a dealing showed about the person, or leave it out.\n- You are Constance Scott, and this file is about Josiah Thorne. Where the text above names you, or calls you by a title, it means you: write \"I\" and \"me\". Keep straight who did a thing and who it was done to.\n- Lines marked \"overheard\" were spoken while you were present but addressed to someone else. They tell you about this person's character; they are not your own dealings with them.",
      "context": "people",
      "skipRateLimit": true,
      "skipCostLimit": true,
@@ -9196,7 +9196,7 @@
     {
      "kind": "invoke",
      "agent": "dream-sim-people-va",
-     "user": "## Agent: zbbs-constance-scott\n## Person: Ezekiel Crane\n## Today's date: 2026-11-05\n\n## Current relationship file\n\n(empty — first encounter)\n\n## What the ledger records\n\n[Thursday 09:05 Constance Scott] (earned 4 coins working for Ezekiel Crane)\n[Thursday 09:06 Ezekiel Crane] (delivered meat to John Ellis for 4 coins)\n\n## What was said in your hearing\n\n[Thursday 09:04 Ezekiel Crane] \"Josiah, you are wrong about that.\"  (overheard — addressed to Josiah Thorne)\n\n## How to weigh these\n\nThe ledger is the record of what actually happened — coin and goods that truly changed hands. It is authoritative and complete: if something is not in it, it did not happen. Speech is only what someone said, and people misremember, overstate, and promise more than they deliver. Where the two disagree, the ledger wins.\n\n- A payment, gift, or delivery counts ONLY if the ledger records it. Someone saying they paid you, or promising to make good on a debt, is not payment. Do not write an unbacked promise into the file as a settled matter.\n- Read the ledger direction exactly as written. \"(paid Josiah Thorne 1 coin for milk)\" means you spent a coin and received milk — a purchase you made, not a gift you were given.\n- Not everything that moves one way is owed back. A due, a levy, a gift, a wage — these are settled when they change hands, and the ledger records no return because none was ever coming. Do not turn a one-way line into a debt, and do not write that someone \"never delivered\" or \"gave nothing back\" unless the ledger itself shows goods promised and not handed over.\n- Lines marked \"overheard\" were spoken while you were present but addressed to someone else. They tell you about this person's character and dealings; they are not your own transactions with them.",
+     "user": "## Agent: zbbs-constance-scott\n## Person: Ezekiel Crane\n## Today's date: 2026-11-05\n\n## Current relationship file\n\n(empty — first encounter)\n\n## What the ledger records\n\n[Thursday 09:05 Constance Scott] (earned 4 coins working for Ezekiel Crane)\n[Thursday 09:06 Ezekiel Crane] (delivered meat to John Ellis for 4 coins)\n\n## What was said in your hearing\n\n[Thursday 09:04 Ezekiel Crane] \"Josiah, you are wrong about that.\"  (overheard — addressed to Josiah Thorne)\n\n## How to weigh these\n\nThe ledger is the record of what actually happened. Speech is only what someone said. Use the ledger to judge whether this person kept their word, and do not copy it into the file.\n\n- No sums, prices, wages, quantities, counts or debts anywhere in the file. Write what a dealing showed about the person, or leave it out.\n- You are Constance Scott, and this file is about Ezekiel Crane. Where the text above names you, or calls you by a title, it means you: write \"I\" and \"me\". Keep straight who did a thing and who it was done to.\n- Lines marked \"overheard\" were spoken while you were present but addressed to someone else. They tell you about this person's character; they are not your own dealings with them.",
      "context": "people",
      "skipRateLimit": true,
      "skipCostLimit": true,
@@ -9225,7 +9225,7 @@
     {
      "kind": "invoke",
      "agent": "dream-sim-people-va",
-     "user": "## Agent: zbbs-constance-scott\n## Person: John Ellis\n## Today's date: 2026-11-05\n\n## Current relationship file\n\n(empty — first encounter)\n\n## What the ledger records\n\n(nothing — no coin or goods changed hands between you and John Ellis today)\n\n## What was said in your hearing\n\n[Thursday 09:07 John Ellis] \"Thank you, Constance.\"\n[Thursday 09:08 John Ellis] \"Anne, the bread is late.\"  (overheard — addressed to Anne Hale)\n\n## How to weigh these\n\nThe ledger is the record of what actually happened — coin and goods that truly changed hands. It is authoritative and complete: if something is not in it, it did not happen. Speech is only what someone said, and people misremember, overstate, and promise more than they deliver. Where the two disagree, the ledger wins.\n\n- A payment, gift, or delivery counts ONLY if the ledger records it. Someone saying they paid you, or promising to make good on a debt, is not payment. Do not write an unbacked promise into the file as a settled matter.\n- Read the ledger direction exactly as written. \"(paid Josiah Thorne 1 coin for milk)\" means you spent a coin and received milk — a purchase you made, not a gift you were given.\n- Not everything that moves one way is owed back. A due, a levy, a gift, a wage — these are settled when they change hands, and the ledger records no return because none was ever coming. Do not turn a one-way line into a debt, and do not write that someone \"never delivered\" or \"gave nothing back\" unless the ledger itself shows goods promised and not handed over.\n- Lines marked \"overheard\" were spoken while you were present but addressed to someone else. They tell you about this person's character and dealings; they are not your own transactions with them.",
+     "user": "## Agent: zbbs-constance-scott\n## Person: John Ellis\n## Today's date: 2026-11-05\n\n## Current relationship file\n\n(empty — first encounter)\n\n## What the ledger records\n\n(nothing — no coin or goods changed hands between you and John Ellis today)\n\n## What was said in your hearing\n\n[Thursday 09:07 John Ellis] \"Thank you, Constance.\"\n[Thursday 09:08 John Ellis] \"Anne, the bread is late.\"  (overheard — addressed to Anne Hale)\n\n## How to weigh these\n\nThe ledger is the record of what actually happened. Speech is only what someone said. Use the ledger to judge whether this person kept their word, and do not copy it into the file.\n\n- No sums, prices, wages, quantities, counts or debts anywhere in the file. Write what a dealing showed about the person, or leave it out.\n- You are Constance Scott, and this file is about John Ellis. Where the text above names you, or calls you by a title, it means you: write \"I\" and \"me\". Keep straight who did a thing and who it was done to.\n- Lines marked \"overheard\" were spoken while you were present but addressed to someone else. They tell you about this person's character; they are not your own dealings with them.",
      "context": "people",
      "skipRateLimit": true,
      "skipCostLimit": true,
@@ -9245,7 +9245,7 @@
     {
      "kind": "invoke",
      "agent": "dream-sim-people-va",
-     "user": "## Agent: zbbs-constance-scott\n## Person: Anne Hale\n## Today's date: 2026-11-05\n\n## Current relationship file\n\n(empty — first encounter)\n\n## What the ledger records\n\n[18:26 Constance Scott] (gave flour to Anne Hale)\n[Fri 10:00 Somebody] (paid Anne Hale 2 coins)\n\n## What was said in your hearing\n\n[Thursday 09:09 Anne Hale] \"Sorry John, I was worried about the oven.\"  (overheard — addressed to John Ellis)\nand it kept smoking\n\n## How to weigh these\n\nThe ledger is the record of what actually happened — coin and goods that truly changed hands. It is authoritative and complete: if something is not in it, it did not happen. Speech is only what someone said, and people misremember, overstate, and promise more than they deliver. Where the two disagree, the ledger wins.\n\n- A payment, gift, or delivery counts ONLY if the ledger records it. Someone saying they paid you, or promising to make good on a debt, is not payment. Do not write an unbacked promise into the file as a settled matter.\n- Read the ledger direction exactly as written. \"(paid Josiah Thorne 1 coin for milk)\" means you spent a coin and received milk — a purchase you made, not a gift you were given.\n- Not everything that moves one way is owed back. A due, a levy, a gift, a wage — these are settled when they change hands, and the ledger records no return because none was ever coming. Do not turn a one-way line into a debt, and do not write that someone \"never delivered\" or \"gave nothing back\" unless the ledger itself shows goods promised and not handed over.\n- Lines marked \"overheard\" were spoken while you were present but addressed to someone else. They tell you about this person's character and dealings; they are not your own transactions with them.",
+     "user": "## Agent: zbbs-constance-scott\n## Person: Anne Hale\n## Today's date: 2026-11-05\n\n## Current relationship file\n\n(empty — first encounter)\n\n## What the ledger records\n\n[18:26 Constance Scott] (gave flour to Anne Hale)\n[Fri 10:00 Somebody] (paid Anne Hale 2 coins)\n\n## What was said in your hearing\n\n[Thursday 09:09 Anne Hale] \"Sorry John, I was worried about the oven.\"  (overheard — addressed to John Ellis)\nand it kept smoking\n\n## How to weigh these\n\nThe ledger is the record of what actually happened. Speech is only what someone said. Use the ledger to judge whether this person kept their word, and do not copy it into the file.\n\n- No sums, prices, wages, quantities, counts or debts anywhere in the file. Write what a dealing showed about the person, or leave it out.\n- You are Constance Scott, and this file is about Anne Hale. Where the text above names you, or calls you by a title, it means you: write \"I\" and \"me\". Keep straight who did a thing and who it was done to.\n- Lines marked \"overheard\" were spoken while you were present but addressed to someone else. They tell you about this person's character; they are not your own dealings with them.",
      "context": "people",
      "skipRateLimit": true,
      "skipCostLimit": true,
@@ -13948,9 +13948,6 @@
      "text": "# Pails"
     },
     {
-     "text": "- buys pails"
-    },
-    {
      "text": "- pails learned"
     }
    ],
@@ -14520,35 +14517,6 @@
      "subsystem": "dream",
      "action": "chunk-saved",
      "details": "{\"agent\":\"salem-vendor\",\"slug\":\"josiah-thorne/dreams/2026-11-06-pails\",\"contentLength\":7}"
-    },
-    {
-     "kind": "read",
-     "namespace": "salem-vendor",
-     "slug": "josiah-thorne/context/people/moses-james"
-    },
-    {
-     "kind": "invoke",
-     "agent": "dream-sim-people-va",
-     "user": "## Agent: Josiah Thorne\n## Person: Moses James\n## Today's date: 2026-11-06\n\n## Current relationship file\n\n(empty — first encounter)\n\n## What the ledger records\n\n[Thursday 09:02 Josiah Thorne] (sold 2 pails to Moses James for 2 coins)\n\n## What was said in your hearing\n\n[Thursday 09:01 Moses James] \"I want two pails.\"\n\n## How to weigh these\n\nThe ledger is the record of what actually happened — coin and goods that truly changed hands. It is authoritative and complete: if something is not in it, it did not happen. Speech is only what someone said, and people misremember, overstate, and promise more than they deliver. Where the two disagree, the ledger wins.\n\n- A payment, gift, or delivery counts ONLY if the ledger records it. Someone saying they paid you, or promising to make good on a debt, is not payment. Do not write an unbacked promise into the file as a settled matter.\n- Read the ledger direction exactly as written. \"(paid Josiah Thorne 1 coin for milk)\" means you spent a coin and received milk — a purchase you made, not a gift you were given.\n- Not everything that moves one way is owed back. A due, a levy, a gift, a wage — these are settled when they change hands, and the ledger records no return because none was ever coming. Do not turn a one-way line into a debt, and do not write that someone \"never delivered\" or \"gave nothing back\" unless the ledger itself shows goods promised and not handed over.\n- Lines marked \"overheard\" were spoken while you were present but addressed to someone else. They tell you about this person's character and dealings; they are not your own transactions with them.",
-     "context": "people",
-     "skipRateLimit": true,
-     "skipCostLimit": true,
-     "skipRetry": false
-    },
-    {
-     "kind": "save",
-     "namespace": "salem-vendor",
-     "title": "People — Moses James",
-     "content": "- buys pails",
-     "slug": "josiah-thorne/context/people/moses-james",
-     "created_by": "dream-sim-people-va",
-     "upsert": true
-    },
-    {
-     "kind": "log",
-     "subsystem": "dream",
-     "action": "chunk-people-updated",
-     "details": "{\"agent\":\"salem-vendor\",\"chunkDate\":\"2026-11-06\",\"person\":\"Moses James\",\"size\":12}"
     },
     {
      "kind": "read",
