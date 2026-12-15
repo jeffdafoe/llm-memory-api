@@ -106,8 +106,13 @@ func (a *answerAgents) Invoke(_ context.Context, _ string, opts virtualagent.Inv
 	return &a.answers[n], nil
 }
 
-// file is a relationship file of n words.
-func file(n int) string { return strings.TrimSpace(strings.Repeat("word ", n)) }
+// file is a relationship file of n words, 0 or more than 2.
+func file(n int) string {
+	if n == 0 {
+		return ""
+	}
+	return "- [2026-12-14]" + strings.Repeat(" word", n-2)
+}
 
 func text(s string) virtualagent.InvokeResult {
 	return virtualagent.InvokeResult{Text: s, FinishReason: "stop"}
@@ -167,6 +172,120 @@ func TestImpressionWordLimit(t *testing.T) {
 				if got := strings.Contains(o.UserMessage, "## Your last reply was too long"); got != (i == 1) {
 					t.Errorf("call %d: too-long notice %v", i, got)
 				}
+			}
+		})
+	}
+}
+
+func TestHasImpressionEntry(t *testing.T) {
+	for _, c := range []struct {
+		name, text string
+		want       bool
+	}{
+		{"summary and entry", "A steady man.\n\n- [2026-12-14] He kept his word.", true},
+		{"entry only", "- [2026-12-14] He kept his word.", true},
+		{"older file with no dash", "[2026-08-08] A polite drifter.", true},
+		{"windows line breaks", "A steady man.\r\n\r\n- [2026-12-14] He kept his word.", true},
+		{"indented entry", "A steady man.\n  - [2026-12-14] He kept his word.", true},
+		{"a note about the file", "The file is unchanged \u2014 nothing new passed between us.", false},
+		{"a question", "I can't return the file unchanged because its text isn't in the input.", false},
+		{"a date with no text", "A steady man.\n- [2026-12-14] \nNothing new.", false},
+		{"a date inside a sentence", "The entry - [2026-12-14] stays as it was.", false},
+		{"empty marker", "(empty \u2014 first encounter)", false},
+		{"nothing", "", false},
+	} {
+		if got := hasImpressionEntry(c.text); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// A reply that is not a relationship file does not replace one (LLM-1324).
+func TestReplyWithNoEntriesIsNotSaved(t *testing.T) {
+	const stray = "The file is unchanged \u2014 nothing new passed between us."
+	const undated = "A traveling factor, brisk and fair-spoken."
+	for _, c := range []struct {
+		name, existing string
+		answers        []virtualagent.InvokeResult
+		companion      bool
+		saved          string
+		noEntries      bool
+		tooLong        bool
+	}{
+		{"stray reply, file kept", file(300), []virtualagent.InvokeResult{text(stray)}, false, "", true, false},
+		{"stray reply, first meeting", "", []virtualagent.InvokeResult{text("(empty \u2014 first encounter)")}, false, "", true, false},
+		{"an undated file returned as it was", undated, []virtualagent.InvokeResult{text(undated)}, false, "", false, false},
+		{"an undated file gets its first entry", undated, []virtualagent.InvokeResult{text(file(20))}, false, file(20), false, false},
+		{"stray second try, first may be saved", file(2000), []virtualagent.InvokeResult{text(file(700)), text(stray)}, false, file(700), false, false},
+		{"stray second try, first too long", file(300), []virtualagent.InvokeResult{text(file(700)), text(stray)}, false, "", false, true},
+		{"long stray reply, second try is a file", file(300), []virtualagent.InvokeResult{text(strings.Repeat("word ", 700)), text(file(340))}, false, file(340), false, false},
+		{"long stray reply, second try as long", file(2000), []virtualagent.InvokeResult{text(strings.Repeat("word ", 700)), text(file(700))}, false, file(700), false, false},
+		{"both tries stray, old long file", file(2000), []virtualagent.InvokeResult{text(strings.Repeat("word ", 700)), text(stray)}, false, "", true, false},
+		{"companion files need no entry", file(300), []virtualagent.InvokeResult{text(undated)}, true, undated, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := &stream{}
+			store := &fakeNotes{s: s}
+			if c.existing != "" {
+				store.in = map[string]string{"context/people/josiah-thorne": c.existing}
+			}
+			agents := &answerAgents{answers: c.answers}
+			j := &Job{Log: fakeLog{s}, Notes: store, Agents: agents}
+			res, err := j.RunPersonContextUpdate(context.Background(), "zbbs-hannah-boggs", DreamAgent{ID: 12, Name: "dream-sim-people"},
+				"josiah-thorne", "Josiah Thorne", "x", "2026-12-15", PersonOptions{Impressions: !c.companion})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(agents.opts) != len(c.answers) {
+				t.Errorf("%d calls, want %d", len(agents.opts), len(c.answers))
+			}
+			saved, logged := "", false
+			for _, e := range s.events {
+				if e["kind"] == "save" {
+					saved = e["content"].(string)
+				}
+				logged = logged || e["kind"] == "log" && e["action"] == "person-context-no-entries"
+			}
+			if saved != c.saved || res.Written != (c.saved != "") {
+				t.Errorf("saved %q (written %v), want %q", saved, res.Written, c.saved)
+			}
+			if res.NoEntries != c.noEntries || logged != c.noEntries || res.TooLong != c.tooLong {
+				t.Errorf("noEntries %v (logged %v), tooLong %v; want %v, %v", res.NoEntries, logged, res.TooLong, c.noEntries, c.tooLong)
+			}
+		})
+	}
+}
+
+// When the note a writer rewrites cannot be read, it is not asked for a new
+// one: that would replace the note that is there.
+func TestFailedReadOfExistingNoteWritesNothing(t *testing.T) {
+	down := errors.New("connection refused")
+	agent := &agentRow{name: "zbbs-hannah-boggs", actorID: 1, dreamMode: "sim"}
+	writer := DreamAgent{ID: 12, Name: "writer"}
+	for _, c := range []struct {
+		name, slug string
+		run        func(j *Job) error
+	}{
+		{"relationship file", "context/people/josiah-thorne", func(j *Job) error {
+			_, err := j.RunPersonContextUpdate(context.Background(), agent.name, writer, "josiah-thorne", "Josiah Thorne", "x", "2026-12-15", PersonOptions{Impressions: true})
+			return err
+		}},
+		{"soul", "context/soul", func(j *Job) error {
+			return j.soulPass(context.Background(), agent, writer, "2026-12-15", "a dream")
+		}},
+		{"learnings", "learnings/2026-12-15-sim-day", func(j *Job) error {
+			return j.learningsPass(context.Background(), agent, writer, "the day", agent.name, "", "2026-12-15")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := &stream{}
+			agents := &answerAgents{answers: []virtualagent.InvokeResult{text(file(20))}}
+			j := &Job{Config: storeOf(nil), Log: fakeLog{s}, Agents: agents, Notes: &fakeNotes{s: s, readErr: map[string]error{c.slug: down}}}
+			if err := c.run(j); !errors.Is(err, down) {
+				t.Errorf("error %v, want the failed read", err)
+			}
+			if len(agents.opts) != 0 || savedWords(s) != 0 {
+				t.Errorf("%d calls and %d words saved, want none", len(agents.opts), savedWords(s))
 			}
 		})
 	}
@@ -246,7 +365,7 @@ func savedWords(s *stream) int {
 func TestBudgetSpentOnSecondTryStopsThePass(t *testing.T) {
 	s := &stream{}
 	agents := &answerAgents{
-		answers: []virtualagent.InvokeResult{text(file(700)), text("unused"), text("- a file")},
+		answers: []virtualagent.InvokeResult{text(file(700)), text("unused"), text(file(10))},
 		errs:    map[int]error{1: &virtualagent.OverCostLimitError{Agent: "dream-sim-people", Reason: "Daily dream_daily_budget exceeded"}},
 	}
 	j := &Job{Config: storeOf(nil), Log: fakeLog{s}, Agents: agents,
@@ -265,7 +384,7 @@ func TestBudgetSpentOnSecondTryStopsThePass(t *testing.T) {
 func TestPeoplePassSimOptions(t *testing.T) {
 	for mode, want := range map[string]bool{"sim": true, "companion": false} {
 		s := &stream{}
-		agents := &answerAgents{answers: []virtualagent.InvokeResult{text("- a"), text("- b")}}
+		agents := &answerAgents{answers: []virtualagent.InvokeResult{text(file(10)), text(file(11))}}
 		j := &Job{Config: storeOf(nil), Log: fakeLog{s}, Agents: agents, Notes: &fakeNotes{s: s}}
 		agent := &agentRow{name: "zbbs-gideon-marsh", actorID: 1, dreamMode: mode}
 		if !j.peoplePass(context.Background(), agent, DreamAgent{ID: 12, Name: "writer"}, constableDay, agent.name, "", "2026-12-15") || len(agents.opts) != 2 {

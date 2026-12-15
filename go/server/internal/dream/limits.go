@@ -3,6 +3,7 @@ package dream
 import (
 	"errors"
 	"math"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -134,6 +135,15 @@ func acceptImpressions(existing, updated string) bool {
 	n := wordCount(updated)
 	return n <= maxImpressionWords || n < wordCount(existing)
 }
+
+// impressionEntry is a dated entry at the start of a line:
+// "- [2026-12-15] He kept his word." Some older files have no dash.
+var impressionEntry = regexp.MustCompile(`(?m)^[ \t]*(?:- )?\[\d{4}-\d{2}-\d{2}\][ \t]*\S`)
+
+// hasImpressionEntry tells a relationship file from a reply that only talks
+// about one. Asked to return an unchanged file, the writer sometimes answers
+// "The file is unchanged", and saving that would lose the file.
+func hasImpressionEntry(s string) bool { return impressionEntry.MatchString(s) }
 
 func (j *Job) logCapped(action string, agent, chunkDate string, total, kept int) {
 	j.log(action, logger.Fields{
