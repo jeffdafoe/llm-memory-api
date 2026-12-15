@@ -138,7 +138,7 @@ func acceptImpressions(existing, updated string) bool {
 
 // impressionEntry is a dated entry at the start of a line:
 // "- [2026-12-15] He kept his word." Some older files have no dash.
-var impressionEntry = regexp.MustCompile(`(?m)^[ \t]*(?:- )?\[\d{4}-\d{2}-\d{2}\]`)
+var impressionEntry = regexp.MustCompile(`(?m)^[ \t]*(?:- )?\[\d{4}-\d{2}-\d{2}\][ \t]*\S`)
 
 // hasImpressionEntry tells a relationship file from a reply that only talks
 // about one. Asked to return an unchanged file, the writer sometimes answers

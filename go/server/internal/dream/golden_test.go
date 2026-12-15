@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"reflect"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsonutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
@@ -721,6 +723,8 @@ type fakeNotes struct {
 	lists  map[string][]string
 	fail   []*string
 	nSaves int
+	// readErr fails the read of one slug.
+	readErr map[string]error
 }
 
 func (n *fakeNotes) Save(_ context.Context, in notes.SaveInput) (notes.SavedNote, error) {
@@ -734,9 +738,12 @@ func (n *fakeNotes) Save(_ context.Context, in notes.SaveInput) (notes.SavedNote
 
 func (n *fakeNotes) Read(_ context.Context, namespace, slug string) (notes.Note, error) {
 	n.s.add(map[string]any{"kind": "read", "namespace": namespace, "slug": slug})
+	if err := n.readErr[slug]; err != nil {
+		return notes.Note{}, err
+	}
 	content, ok := n.in[slug]
 	if !ok {
-		return notes.Note{}, errors.New("Note not found: " + slug)
+		return notes.Note{}, apierr.New(http.StatusNotFound, "Note not found: "+slug)
 	}
 	return notes.Note{Slug: slug, Content: content}, nil
 }

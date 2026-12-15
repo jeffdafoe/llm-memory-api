@@ -189,6 +189,7 @@ func TestHasImpressionEntry(t *testing.T) {
 		{"indented entry", "A steady man.\n  - [2026-12-14] He kept his word.", true},
 		{"a note about the file", "The file is unchanged \u2014 nothing new passed between us.", false},
 		{"a question", "I can't return the file unchanged because its text isn't in the input.", false},
+		{"a date with no text", "A steady man.\n- [2026-12-14] \nNothing new.", false},
 		{"a date inside a sentence", "The entry - [2026-12-14] stays as it was.", false},
 		{"empty marker", "(empty \u2014 first encounter)", false},
 		{"nothing", "", false},
@@ -218,6 +219,7 @@ func TestReplyWithNoEntriesIsNotSaved(t *testing.T) {
 		{"stray second try, first may be saved", file(2000), []virtualagent.InvokeResult{text(file(700)), text(stray)}, false, file(700), false, false},
 		{"stray second try, first too long", file(300), []virtualagent.InvokeResult{text(file(700)), text(stray)}, false, "", false, true},
 		{"long stray reply, second try is a file", file(300), []virtualagent.InvokeResult{text(strings.Repeat("word ", 700)), text(file(340))}, false, file(340), false, false},
+		{"long stray reply, second try as long", file(2000), []virtualagent.InvokeResult{text(strings.Repeat("word ", 700)), text(file(700))}, false, file(700), false, false},
 		{"both tries stray, old long file", file(2000), []virtualagent.InvokeResult{text(strings.Repeat("word ", 700)), text(stray)}, false, "", true, false},
 		{"companion files need no entry", file(300), []virtualagent.InvokeResult{text(undated)}, true, undated, false, false},
 	} {
@@ -249,6 +251,41 @@ func TestReplyWithNoEntriesIsNotSaved(t *testing.T) {
 			}
 			if res.NoEntries != c.noEntries || logged != c.noEntries || res.TooLong != c.tooLong {
 				t.Errorf("noEntries %v (logged %v), tooLong %v; want %v, %v", res.NoEntries, logged, res.TooLong, c.noEntries, c.tooLong)
+			}
+		})
+	}
+}
+
+// When the note a writer rewrites cannot be read, it is not asked for a new
+// one: that would replace the note that is there.
+func TestFailedReadOfExistingNoteWritesNothing(t *testing.T) {
+	down := errors.New("connection refused")
+	agent := &agentRow{name: "zbbs-hannah-boggs", actorID: 1, dreamMode: "sim"}
+	writer := DreamAgent{ID: 12, Name: "writer"}
+	for _, c := range []struct {
+		name, slug string
+		run        func(j *Job) error
+	}{
+		{"relationship file", "context/people/josiah-thorne", func(j *Job) error {
+			_, err := j.RunPersonContextUpdate(context.Background(), agent.name, writer, "josiah-thorne", "Josiah Thorne", "x", "2026-12-15", PersonOptions{Impressions: true})
+			return err
+		}},
+		{"soul", "context/soul", func(j *Job) error {
+			return j.soulPass(context.Background(), agent, writer, "2026-12-15", "a dream")
+		}},
+		{"learnings", "learnings/2026-12-15-sim-day", func(j *Job) error {
+			return j.learningsPass(context.Background(), agent, writer, "the day", agent.name, "", "2026-12-15")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := &stream{}
+			agents := &answerAgents{answers: []virtualagent.InvokeResult{text(file(20))}}
+			j := &Job{Config: storeOf(nil), Log: fakeLog{s}, Agents: agents, Notes: &fakeNotes{s: s, readErr: map[string]error{c.slug: down}}}
+			if err := c.run(j); !errors.Is(err, down) {
+				t.Errorf("error %v, want the failed read", err)
+			}
+			if len(agents.opts) != 0 || savedWords(s) != 0 {
+				t.Errorf("%d calls and %d words saved, want none", len(agents.opts), savedWords(s))
 			}
 		})
 	}

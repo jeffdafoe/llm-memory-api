@@ -3,10 +3,12 @@ package dream
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/notes"
@@ -161,6 +163,21 @@ type PersonResult struct {
 	NoEntries bool
 }
 
+// existingNote is the content of the note a writer is about to rewrite, ""
+// when there is none. Any other failed read is returned: a writer told there
+// is no note yet starts a new one, and saving that would replace the real one.
+func (j *Job) existingNote(ctx context.Context, namespace, slug string) (string, error) {
+	n, err := j.Notes.Read(ctx, namespace, slug)
+	var apiErr *apierr.Error
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return n.Content, nil
+}
+
 // RunPersonContextUpdate is runPersonContextUpdate: one people-writer pass
 // over one (agent, person) relationship file. It reads
 // context/people/<slug> (under the scope's prefix), asks the people agent
@@ -192,9 +209,9 @@ func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName string, peop
 	}
 	display = safeDisplay
 
-	existingFile := ""
-	if n, err := j.Notes.Read(ctx, agentName, peopleSlug); err == nil {
-		existingFile = n.Content
+	existingFile, err := j.existingNote(ctx, agentName, peopleSlug)
+	if err != nil {
+		return PersonResult{}, err
 	}
 
 	prompt := buildPersonUserMessage(personMessage{
@@ -256,7 +273,7 @@ func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName string, peop
 				{Key: "agent", Value: agentName}, {Key: "person", Value: display}, {Key: "slug", Value: safeSlug},
 				{Key: "today", Value: today}, {Key: "error", Value: message(retryErr)},
 			})
-		} else if !truncated && wordCount(second) < wordCount(first) && hasImpressionEntry(second) {
+		} else if !truncated && hasImpressionEntry(second) && (wordCount(second) < wordCount(first) || !hasImpressionEntry(first)) {
 			updated = second
 		}
 		if !acceptImpressions(existingFile, updated) {
@@ -594,9 +611,9 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 // the stub, which the writer would otherwise compound. A truncated reply,
 // an empty one, or one that opens with the model's reasoning is not saved.
 func (j *Job) soulPass(ctx context.Context, agent *agentRow, soulAgent DreamAgent, chunkDate, dreamContent string) error {
-	existingSoul := ""
-	if n, err := j.Notes.Read(ctx, agent.name, "context/soul"); err == nil {
-		existingSoul = n.Content
+	existingSoul, err := j.existingNote(ctx, agent.name, "context/soul")
+	if err != nil {
+		return err
 	}
 	// A missing key (the server started before its migration) is off, as
 	// for dream_backload_count.
@@ -746,9 +763,9 @@ func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent Dream
 // empty reply writes nothing.
 func (j *Job) learningsPass(ctx context.Context, agent *agentRow, learningsAgent DreamAgent, filtered, selfName, slugPrefix, chunkDate string) error {
 	slug := slugPrefix + "learnings/" + chunkDate + "-sim-day"
-	existing := ""
-	if n, err := j.Notes.Read(ctx, agent.name, slug); err == nil {
-		existing = n.Content
+	existing, err := j.existingNote(ctx, agent.name, slug)
+	if err != nil {
+		return err
 	}
 	msg := "## Agent: " + selfName + "\n" + "## Date: " + chunkDate + "\n\n"
 	if existing != "" {
