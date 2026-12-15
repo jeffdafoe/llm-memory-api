@@ -423,7 +423,9 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 		if complaint != "" {
 			complaint = ": " + complaint
 		}
-		return "(brought a matter before the magistrates in Salem Town" + concerning + complaint + ")", nil
+		// The engine setting court_live (salem LLM-1320) decides if the court sits in
+		// Salem Town or in the village. The row does not carry it, so name no place.
+		return "(brought a matter before the court" + concerning + complaint + ")", nil
 	// order_lapsed (salem LLM-993): a lapsed order's refund or forfeited deposit,
 	// pre-rendered per party by the engine.
 	// farm_tools_worn (salem LLM-1005): the shovels the daily farm-upkeep
