@@ -62,7 +62,8 @@ func TestOwnTitle(t *testing.T) {
 		{"someone else's ledger line", "[Monday 13:02 Goodwife Hannah Boggs]" + ledger, "zbbs-gideon-marsh", ""},
 		// Speech is headed by whoever spoke, who may only share the name.
 		{"speech only", `[Monday 13:02 Mary Anne Hale] "Good day."`, "zbbs-anne-hale", ""},
-		{"one-word name", "[Monday 13:02 Goody Anne]" + ledger, "zbbs-anne", ""},
+		{"one-word name", "[Monday 13:02 Goody Anne]" + ledger, "zbbs-anne", "Goody"},
+		{"agent with no name", "[Monday 13:02 Goody Anne]" + ledger, "zbbs-", ""},
 		{"not a village agent", "[Monday 13:02 My Home Server]" + ledger, "home-server", ""},
 	} {
 		if got := ownTitle(c.log, c.agent); got != c.want {
@@ -86,11 +87,16 @@ type answerAgents struct {
 	answers []virtualagent.InvokeResult
 	errs    map[int]error
 	opts    []virtualagent.InvokeOptions
+	// onCall runs before call n (from 0) is answered.
+	onCall func(n int)
 }
 
 func (a *answerAgents) Invoke(_ context.Context, _ string, opts virtualagent.InvokeOptions) (*virtualagent.InvokeResult, error) {
 	n := len(a.opts)
 	a.opts = append(a.opts, opts)
+	if a.onCall != nil {
+		a.onCall(n)
+	}
 	if err := a.errs[n]; err != nil {
 		return nil, err
 	}
@@ -192,7 +198,35 @@ func TestSecondTryFails(t *testing.T) {
 			if err == nil && !res.Written {
 				t.Error("not reported as written")
 			}
+			// Where the first reply is saved, the log is the only report of
+			// the failed second try.
+			logged := false
+			for _, e := range s.events {
+				logged = logged || e["kind"] == "log" && e["action"] == "person-context-retry-error"
+			}
+			if logged == c.fails {
+				t.Errorf("retry error logged: %v", logged)
+			}
 		})
+	}
+}
+
+// A run cancelled during the second try saves nothing, even when that call
+// still answers and the first reply could have been saved.
+func TestCancelledDuringSecondTrySavesNothing(t *testing.T) {
+	s := &stream{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	agents := &answerAgents{answers: []virtualagent.InvokeResult{text(file(700)), text(file(300))}, onCall: func(n int) {
+		if n == 1 {
+			cancel()
+		}
+	}}
+	j := &Job{Log: fakeLog{s}, Agents: agents, Notes: &fakeNotes{s: s, in: map[string]string{"context/people/josiah-thorne": file(2000)}}}
+	_, err := j.RunPersonContextUpdate(ctx, "zbbs-hannah-boggs", DreamAgent{ID: 12, Name: "dream-sim-people"},
+		"josiah-thorne", "Josiah Thorne", "x", "2026-12-15", PersonOptions{Impressions: true})
+	if !errors.Is(err, context.Canceled) || savedWords(s) != 0 || len(agents.opts) != 2 {
+		t.Errorf("error %v, %d words saved, %d calls", err, savedWords(s), len(agents.opts))
 	}
 }
 

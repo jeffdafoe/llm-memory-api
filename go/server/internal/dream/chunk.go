@@ -234,11 +234,18 @@ func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName string, peop
 		// is whole, so it then stands and meets the same test.
 		first := updated
 		second, truncated, retryErr := ask(prompt + tooLongNotice(wordCount(first)))
+		// The dream budget's refusal and a cancelled run stop more than this
+		// file, so the caller has to see them. A run can be cancelled while
+		// the call still answers.
+		var over *virtualagent.OverCostLimitError
+		if errors.As(retryErr, &over) {
+			return PersonResult{}, retryErr
+		}
+		if err := ctx.Err(); err != nil {
+			return PersonResult{}, err
+		}
 		if retryErr != nil {
-			// The dream budget's refusal and a cancelled run stop more than
-			// this file, so the caller has to see them.
-			var over *virtualagent.OverCostLimitError
-			if errors.As(retryErr, &over) || ctx.Err() != nil || !acceptImpressions(existingFile, first) {
+			if !acceptImpressions(existingFile, first) {
 				return PersonResult{}, retryErr
 			}
 			j.log("person-context-retry-error", logger.Fields{

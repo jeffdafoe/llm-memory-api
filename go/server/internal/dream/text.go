@@ -579,13 +579,13 @@ func extractSpeakers(content, agentName string) *speakers {
 // person, he got a relationship file about himself that took all his payments
 // (LLM-1324).
 //
-// Only ledger lines count: the distiller heads them with the NPC whose day it
-// is, and speech with whoever spoke. So a villager "Mary Anne Hale" who talks
-// to Anne Hale is not taken for her. An NPC with a one-word name, or a day
-// with no ledger line, has no title here.
+// Only ledger lines count: the engine's push holds the NPC's own rows and,
+// from other people, speech alone, so every ledger line is the NPC's own. A
+// villager "Mary Anne Hale" who talks to Anne Hale is not taken for her. A
+// day with no ledger line gives no title.
 func ownTitle(content, agentName string) string {
 	name := strings.Fields(sim.SlugToDisplay(agentName))
-	if !strings.HasPrefix(agentName, "zbbs-") || len(name) < 2 {
+	if !strings.HasPrefix(agentName, "zbbs-") || len(name) == 0 {
 		return ""
 	}
 	self := peopleslug.Slug(strings.Join(name, " "))
