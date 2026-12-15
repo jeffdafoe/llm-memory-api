@@ -342,6 +342,9 @@ type speaker struct {
 type speakers struct {
 	order []string
 	bySlg map[string]*speaker
+	// selfTitle is the title the log puts before the dreaming NPC's own
+	// name ("Constable" for "Constable Gideon Marsh"), "" when it has none.
+	selfTitle string
 }
 
 func newSpeakers() *speakers { return &speakers{bySlg: map[string]*speaker{}} }
@@ -494,15 +497,20 @@ func discussionHeader(line string) (string, bool) {
 // Lines without a header continue the current speaker. The agent's own
 // lines are dropped, so it never gets a people note about itself; a salem
 // "zbbs-" agent name is stripped first, so "zbbs-john-ellis" matches "John
-// Ellis".
+// Ellis", and so does that name with the NPC's own title before it
+// (ownTitle).
 func extractSpeakers(content, agentName string) *speakers {
 	out := newSpeakers()
 	self := peopleslug.Slug(strings.TrimPrefix(agentName, "zbbs-"))
+	titledSelf := self
+	if out.selfTitle = ownTitle(content, agentName); out.selfTitle != "" {
+		titledSelf = peopleslug.Slug(out.selfTitle + " " + self)
+	}
 	current := ""
 
 	add := func(display string, line *string) {
 		slug := peopleslug.Slug(display)
-		if slug == "" || slug == self {
+		if slug == "" || slug == self || slug == titledSelf {
 			current = ""
 			return
 		}
@@ -563,6 +571,35 @@ func extractSpeakers(content, agentName string) *speakers {
 		}
 	}
 	return out
+}
+
+// ownTitle is the title the day's log puts before the dreaming NPC's own
+// name, "" when it has none. The engine shows an office in the name, so agent
+// "zbbs-gideon-marsh" is "Constable Gideon Marsh" in his log; read as another
+// person, he got a relationship file about himself that took all his payments
+// (LLM-1324).
+//
+// Only ledger lines count: the engine's push holds the NPC's own rows and,
+// from other people, speech alone, so every ledger line is the NPC's own. A
+// villager "Mary Anne Hale" who talks to Anne Hale is not taken for her. A
+// day with no ledger line gives no title.
+func ownTitle(content, agentName string) string {
+	name := strings.Fields(sim.SlugToDisplay(agentName))
+	if !strings.HasPrefix(agentName, "zbbs-") || len(name) == 0 {
+		return ""
+	}
+	self := peopleslug.Slug(strings.Join(name, " "))
+	for _, line := range strings.Split(content, "\n") {
+		if !ledgerLine(line) {
+			continue
+		}
+		words := strings.Fields(ledgerLineSpeaker(line))
+		n := len(words) - len(name)
+		if n > 0 && peopleslug.Slug(strings.Join(words[n:], " ")) == self {
+			return strings.Join(words[:n], " ")
+		}
+	}
+	return ""
 }
 
 // parseJSONArray is JSON.parse(text) when it gives an array.
@@ -727,8 +764,17 @@ func buildPersonExcerptSections(filtered, selfName string, sp *speakers) []*pers
 		}
 		return p.first != nil && p.first.test(text)
 	}
+	// People call an officer by the title alone ("Good morrow, Constable").
+	var selfOffice *nameMatcher
+	if sp.selfTitle != "" {
+		m := newNameMatcher(sp.selfTitle)
+		selfOffice = &m
+	}
 	namesSelf := func(text string) bool {
 		if selfFull != nil && selfFull.test(text) {
+			return true
+		}
+		if selfOffice != nil && selfOffice.test(text) {
 			return true
 		}
 		return selfFirst != nil && selfFirst.test(text)

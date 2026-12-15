@@ -689,7 +689,10 @@ func (j *Job) processSharedAgent(ctx context.Context, agent *agentRow, found map
 		})
 		return nil
 	}
-	names := agentNames{dream: found["dream-sim"], people: found["dream-sim-people"], learnings: found["dream-sim-learnings"]}
+	// No people writer: nothing loads a pooled villager's relationship
+	// files into its prompt. The engine keeps its own memory of people for
+	// these villagers (LLM-1324).
+	names := agentNames{dream: found["dream-sim"], learnings: found["dream-sim-learnings"]}
 
 	actorResults := []logger.Fields{}
 	setupError := ""
