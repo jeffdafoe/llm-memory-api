@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
@@ -33,11 +34,20 @@ func (rt *Routes) Register(mux *httpapi.RawMux) {
 }
 
 // simEngine is the only sender that may attach context the model sees but
-// chat history does not keep (ephemeral_context, stable_context).
+// chat history does not keep (ephemeral_context, stable_context,
+// nearby_people).
 const simEngine = "salem-engine"
 
 // maxContextChars bounds ephemeral_context and stable_context (UTF-16 units).
 const maxContextChars = 65536
+
+// The limits of nearby_people. The engine sends at most four names
+// (maxNearbyPeople in its perception package); these only bound the notes one
+// call can make the server read.
+const (
+	maxNearbyPeople     = 20
+	maxNearbyPersonName = 100
+)
 
 var uuidPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
@@ -134,6 +144,41 @@ func contextField(w http.ResponseWriter, f httpapi.Fields, name, from string) (*
 	return &s, false
 }
 
+// nearbyPeople is nearby_people: the display names of the people in the
+// conversation with the NPC whom it knows. Only the sim engine may send it,
+// and it sends it on every call of a turn, the tool-result calls too. A name
+// sent twice is kept once.
+func nearbyPeople(w http.ResponseWriter, f httpapi.Fields, from string) ([]string, bool) {
+	const name = "nearby_people"
+	if !present(f.Raw(name)) {
+		return nil, false
+	}
+	if from != simEngine {
+		httpapi.WriteError(w, http.StatusForbidden, "FORBIDDEN", name+" is only supported for sim engine chat")
+		return nil, true
+	}
+	var names []*string
+	if !isArrayValue(f.Raw(name)) || json.Unmarshal(f.Raw(name), &names) != nil {
+		httpapi.BadRequest(w, name+" must be an array of strings")
+		return nil, true
+	}
+	if len(names) > maxNearbyPeople {
+		httpapi.BadRequest(w, name+" may hold at most "+strconv.Itoa(maxNearbyPeople)+" names")
+		return nil, true
+	}
+	var out []string
+	for _, n := range names {
+		if n == nil || jsutil.Trim(*n) == "" || jsutil.UTF16Len(*n) > maxNearbyPersonName {
+			httpapi.BadRequest(w, name+" entries must be non-empty strings up to "+strconv.Itoa(maxNearbyPersonName)+" chars")
+			return nil, true
+		}
+		if person := jsutil.Trim(*n); !slices.Contains(out, person) {
+			out = append(out, person)
+		}
+	}
+	return out, false
+}
+
 // toolCallResults reads tool_call_results; the message is the 400 to
 // answer, "" when the value is valid.
 func toolCallResults(raw json.RawMessage) ([]ToolCallResult, string) {
@@ -198,6 +243,9 @@ func (rt *Routes) send(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 	if in.EphemeralContext, done = contextField(w, f, "ephemeral_context", from); done {
+		return nil
+	}
+	if in.NearbyPeople, done = nearbyPeople(w, f, from); done {
 		return nil
 	}
 	toolCalls, toolsOffered, toolCallID := f.Raw("tool_calls"), f.Raw("tools_offered"), f.Raw("tool_call_id")

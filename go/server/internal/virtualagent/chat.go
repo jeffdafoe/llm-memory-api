@@ -216,34 +216,16 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 
 	// A sim turn comes from the salem village engine. It skips RAG (the
 	// replayed history is its recall; a search on a perception finds
-	// noise) and takes the Impressions counterparts from the people the
-	// perception names around it, not from the sender.
+	// noise), and its Impressions are of the people the engine names as
+	// nearby, not of the sender.
 	isSimChat := d.FromAgent == "salem-engine"
 	isSimNpc := isSimChat
 	var ragContext, peopleContext string
 	if isSimNpc {
-		// The people around the NPC are in the message or, since the engine
-		// moved surroundings out of the stored perception, in
-		// ephemeral_context, so both are read.
-		source := deref(d.Message)
-		if d.ephemeralContext != "" {
-			source = jsText(d.Message) + "\n" + d.ephemeralContext
-		}
-		coLocated := dedupe(extractCoLocatedNames(source))
-		sceneID := deref(d.SceneID)
-		if d.IsToolResultCall {
-			// A tool-result follow-up carries no perception: use the people
-			// the scene's last fresh perception named.
-			coLocated = s.recallSceneCoLocated(sceneID)
-		} else if len(coLocated) > 0 {
-			s.rememberSceneCoLocated(sceneID, coLocated)
-		} else {
-			// A fresh perception with nobody around clears the scene's entry.
-			s.forgetSceneCoLocated(sceneID)
-		}
-		if len(coLocated) > 0 {
-			peopleContext = s.loadPeopleContext(ctx, agent.Name, coLocated)
-		}
+		// The engine sends the names as data. They were once read out of the
+		// perception's text, and a change of its wording left every NPC
+		// without its Impressions for months, unnoticed (LLM-1324).
+		peopleContext = s.loadPeopleContext(ctx, agent.Name, d.NearbyPeople)
 	} else {
 		if d.Message == nil {
 			return nil, typeError("Cannot read properties of undefined (reading 'trim')")

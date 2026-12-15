@@ -60,10 +60,6 @@ type chatGoldens struct {
 		Ms  *float64 `json:"ms"`
 		Out *string  `json:"out"`
 	} `json:"gap"`
-	CoLocated []struct {
-		Text string   `json:"text"`
-		Out  []string `json:"out"`
-	} `json:"colocated"`
 	Strip []struct {
 		Text string `json:"text"`
 		Out  string `json:"out"`
@@ -130,11 +126,6 @@ type chatGoldens struct {
 		Agent string `json:"agent"`
 		Cap   int    `json:"cap"`
 	} `json:"caps"`
-	Cache []struct {
-		Name    string            `json:"name"`
-		Ops     []json.RawMessage `json:"ops"`
-		Results json.RawMessage   `json:"results"`
-	} `json:"cache"`
 	Chat []chatScenario `json:"chat"`
 	// SQL is Node's text of the direct-chat query kinds, whitespace folded.
 	SQL map[string]string `json:"sql"`
@@ -238,18 +229,6 @@ func TestChatPureFunctionsMatchNode(t *testing.T) {
 		}
 		if jsonOf(got) != jsonOf(c.Out) {
 			t.Errorf("gap %v: got %s want %s", ms, jsonOf(got), jsonOf(c.Out))
-		}
-	}
-	for _, c := range g.CoLocated {
-		got := extractCoLocatedNames(c.Text)
-		if got == nil {
-			got = []string{}
-		}
-		if c.Out == nil {
-			c.Out = []string{}
-		}
-		if jsonOf(got) != jsonOf(c.Out) {
-			t.Errorf("co-located %q: got %s want %s", c.Text, jsonOf(got), jsonOf(c.Out))
 		}
 	}
 	for _, c := range g.Strip {
@@ -396,59 +375,6 @@ func TestChatPromptsMatchNode(t *testing.T) {
 	}
 }
 
-func TestSceneCacheMatchesNode(t *testing.T) {
-	for _, c := range loadChatGoldens(t).Cache {
-		t.Run(c.Name, func(t *testing.T) {
-			s, r := newService(t, &scenario{})
-			var results []any
-			for _, raw := range c.Ops {
-				var op []json.RawMessage
-				json.Unmarshal(raw, &op)
-				var name string
-				json.Unmarshal(op[0], &name)
-				arg := func(i int) string {
-					var v string
-					json.Unmarshal(op[i], &v)
-					return v
-				}
-				switch name {
-				case "recall":
-					results = append(results, s.recallSceneCoLocated(arg(1)))
-				case "remember":
-					var names []string
-					json.Unmarshal(op[2], &names)
-					s.rememberSceneCoLocated(arg(1), names)
-					results = append(results, "ok")
-				case "forget":
-					s.forgetSceneCoLocated(arg(1))
-					results = append(results, "ok")
-				case "advance":
-					var ms float64
-					json.Unmarshal(op[1], &ms)
-					r.advance(ms)
-					results = append(results, "ok")
-				case "fill", "fill-same":
-					var n int
-					json.Unmarshal(op[1], &n)
-					for i := 0; i < n; i++ {
-						id := "f" + jsutil.NumberString(float64(i))
-						s.rememberSceneCoLocated(id, []string{"p" + jsutil.NumberString(float64(i))})
-						if name == "fill" {
-							r.advance(1)
-						}
-					}
-					results = append(results, "ok")
-				}
-			}
-			var want any
-			json.Unmarshal(c.Results, &want)
-			if jsonOf(results) != jsonOf(want) {
-				t.Errorf("results:\n got %s\nwant %s", jsonOf(results), jsonOf(want))
-			}
-		})
-	}
-}
-
 // chatHarness adds to the recorder what only direct chat calls: chatSend,
 // recorded as a "chat-send" query, and a provider the Node stub refuses.
 type chatHarness struct {
@@ -501,6 +427,11 @@ func directChatFrom(t *testing.T, in chatInput) chat.DirectChat {
 	}
 	if v, ok := o.Get("toolsOffered"); ok {
 		d.ToolsOffered = json.RawMessage(jsutil.Marshal(v))
+	}
+	if v, ok := o.Value("nearbyPeople").([]any); ok {
+		for _, name := range v {
+			d.NearbyPeople = append(d.NearbyPeople, name.(string))
+		}
 	}
 	return d
 }

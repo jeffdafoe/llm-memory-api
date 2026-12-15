@@ -88,7 +88,6 @@ type Service struct {
 	overrideMu    sync.Mutex
 	overrideCache map[string]overrideEntry
 	pingOnce      sync.Once
-	sceneCache    sceneCache
 	// inFlight holds the discussion generations running now, by
 	// "<discussion>:<agent>" (Node's inFlightVA).
 	inFlightMu sync.Mutex
