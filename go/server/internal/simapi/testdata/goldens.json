@@ -627,7 +627,7 @@
      "complaint": "unpaid\nrate"
     }
    },
-   "text": "(brought a matter before the magistrates in Salem Town, concerning Moses James, x, 5: unpaid rate)"
+   "text": "(brought a matter before the court, concerning Moses James, x, 5: unpaid rate)"
   },
   {
    "event": {
@@ -635,7 +635,7 @@
     "kind": "brought_case",
     "payload": {}
    },
-   "text": "(brought a matter before the magistrates in Salem Town)"
+   "text": "(brought a matter before the court)"
   },
   {
    "event": {
