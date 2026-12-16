@@ -10,9 +10,13 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	// Puts the timezone database in the binary, so the village's timezone
+	// loads on a host that has none.
+	_ "time/tzdata"
 
 	"github.com/jackc/pgx/v5"
 
@@ -65,13 +69,14 @@ func badRequest(msg string) error { return apierr.New(http.StatusBadRequest, msg
 
 // DistillInput is the /sim/conversation-day body: the agent (already
 // sanitized; AgentIsString false when the field was not a string), the
-// day, the events and, for a shared-VA push, slug_prefix and actor, as
-// parsed JSON values (jsutil).
+// day, the events, the village's timezone and, for a shared-VA push,
+// slug_prefix and actor, as parsed JSON values (jsutil).
 type DistillInput struct {
 	Agent         string
 	AgentIsString bool
 	Day           any
 	Events        any
+	Timezone      any
 	SlugPrefix    any
 	Actor         any
 }
@@ -85,8 +90,35 @@ type narrationLine struct {
 // weekdays index time.Weekday.
 var weekdays = []string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}
 
-// formatTimestamp is "Weekday HH:MM" of the instant in UTC, or "??:??".
-func formatTimestamp(v any) (string, error) {
+// villageLocation is the timezone the line labels are written in. The dream
+// writers take the labels at face value, so UTC labels make an evening sale
+// in the village a midnight one (LLM-1346). A push without a timezone is
+// labeled in UTC. So is one with a timezone that cannot be used, with an error
+// in the log: the engine reads a 400 as "not a dreaming agent" and goes on to
+// the next day, so a refusal here would lose the day.
+func (s *Service) villageLocation(agent string, v any) *time.Location {
+	if v == nil || v == jsutil.Undefined || v == "" {
+		return time.UTC
+	}
+	name, isString := v.(string)
+	// "Local" loads, but it is this server's timezone, not the village's.
+	if isString && name != "Local" {
+		if loc, err := time.LoadLocation(name); err == nil {
+			return loc
+		}
+	}
+	shown := "(not a string)"
+	if isString {
+		shown = strconv.Quote(jsutil.TruncateUTF16(name, 100))
+	}
+	s.Log.LogError("sim-distill", "unknown-timezone", logger.ErrorOpts{
+		Agent: agent, Message: "unknown timezone, the day's labels are in UTC: " + shown,
+	})
+	return time.UTC
+}
+
+// formatTimestamp is "Weekday HH:MM" of the instant in loc, or "??:??".
+func formatTimestamp(v any, loc *time.Location) (string, error) {
 	ms, ok, err := jsutil.DateValue(v, time.Local)
 	if err != nil {
 		return "", err
@@ -94,14 +126,16 @@ func formatTimestamp(v any) (string, error) {
 	if !ok {
 		return "??:??", nil
 	}
-	t := time.UnixMilli(int64(ms)).UTC()
+	t := time.UnixMilli(int64(ms)).In(loc)
 	return weekdays[t.Weekday()] + " " + t.Format("15:04"), nil
 }
 
 // Distill is distillSimConversationDay: one sim NPC's in-sim day, pushed
 // by the engine, written as conversations/<day>-sim-day ("[Weekday HH:MM
 // Speaker] text" lines) in the agent's namespace, under the villager's
-// prefix for a shared-VA push. Re-pushing a day overwrites its note. A
+// prefix for a shared-VA push. The day is a UTC day and the labels are in
+// the village's timezone, so a log starts on the evening before: 19:00 in
+// New York in winter, 20:00 in summer. Re-pushing a day overwrites its note. A
 // shared-VA push also enrolls the villager in sim_shared_actor, the dream
 // roster.
 func (s *Service) Distill(ctx context.Context, in DistillInput) (logger.Fields, error) {
@@ -174,6 +208,7 @@ func (s *Service) Distill(ctx context.Context, in DistillInput) (logger.Fields, 
 		return nil, badRequest("invalid day: " + day)
 	}
 	endMs := startMs + 24*60*60*1000
+	loc := s.villageLocation(in.Agent, in.Timezone)
 
 	var lines []narrationLine
 	seq := 0
@@ -206,7 +241,7 @@ func (s *Service) Distill(ctx context.Context, in DistillInput) (logger.Fields, 
 				return nil, err
 			}
 		}
-		stamp, err := formatTimestamp(at)
+		stamp, err := formatTimestamp(at, loc)
 		if err != nil {
 			return nil, err
 		}

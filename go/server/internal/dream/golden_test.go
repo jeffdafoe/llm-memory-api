@@ -307,7 +307,7 @@ func TestPromptMessagesMatchNode(t *testing.T) {
 		got := buildSoulUserMessage(soulMessage{
 			agentName: optString(t, c.In, "agentName"), startupInstructions: optString(t, c.In, "startupInstructions"),
 			existingSoul: optString(t, c.In, "existingSoul"), needsRebuild: rebuild,
-			backloadDreams: optString(t, c.In, "backloadDreams"), chunkDate: optString(t, c.In, "chunkDate"),
+			backloadDreams: optString(t, c.In, "backloadDreams"), logDate: optString(t, c.In, "chunkDate"),
 			dreamContent: optString(t, c.In, "dreamContent"),
 		})
 		if got != c.Message {
