@@ -65,7 +65,7 @@ const stub = "a degraded truncated stub soul"
 
 func TestBuildSoulUserMessage(t *testing.T) {
 	msg := buildSoulUserMessage(soulMessage{agentName: "work", existingSoul: stub, needsRebuild: true,
-		backloadDreams: "### dreams/2026-07-14-x\n\nyesterday material", chunkDate: "2026-07-15", dreamContent: "today chunk"})
+		backloadDreams: "### dreams/2026-07-14-x\n\nyesterday material", logDate: "2026-07-15", dreamContent: "today chunk"})
 	for _, want := range []string{"(none on file — rebuilding from recent dreams)", "## Dream snapshot for initial soul rebuild", "There is no usable prior soul document.", "yesterday material"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("rebuild with backload: no %q", want)
@@ -75,20 +75,20 @@ func TestBuildSoulUserMessage(t *testing.T) {
 		t.Error("rebuild with backload: the stub leaked into the prompt")
 	}
 
-	msg = buildSoulUserMessage(soulMessage{agentName: "work", existingSoul: stub, needsRebuild: true, chunkDate: "2026-07-15", dreamContent: "today chunk"})
+	msg = buildSoulUserMessage(soulMessage{agentName: "work", existingSoul: stub, needsRebuild: true, logDate: "2026-07-15", dreamContent: "today chunk"})
 	if strings.Contains(msg, stub) || !strings.Contains(msg, "(none on file — rebuilding from recent dreams)") ||
 		!strings.Contains(msg, "## Dream snapshot for 2026-07-15") || !strings.Contains(msg, "today chunk") || strings.Contains(msg, "initial soul rebuild") {
 		t.Errorf("rebuild without backload: %q", msg)
 	}
 
 	soul := "a healthy multi-paragraph soul"
-	msg = buildSoulUserMessage(soulMessage{agentName: "work", startupInstructions: "You are Work.", existingSoul: soul, chunkDate: "2026-07-15", dreamContent: "today chunk"})
+	msg = buildSoulUserMessage(soulMessage{agentName: "work", startupInstructions: "You are Work.", existingSoul: soul, logDate: "2026-07-15", dreamContent: "today chunk"})
 	if !strings.Contains(msg, soul) || !strings.Contains(msg, "## Character description\n\nYou are Work.") || !strings.Contains(msg, "## Dream snapshot for 2026-07-15") ||
 		strings.Contains(msg, "rebuilding from recent dreams") || strings.Contains(msg, "initial soul rebuild") || !strings.HasSuffix(msg, sim.SoulLengthDirective) {
 		t.Errorf("evolve: %q", msg)
 	}
 
-	msg = buildSoulUserMessage(soulMessage{agentName: "work", existingSoul: "soul", chunkDate: "2026-07-15", dreamContent: "today"})
+	msg = buildSoulUserMessage(soulMessage{agentName: "work", existingSoul: "soul", logDate: "2026-07-15", dreamContent: "today"})
 	if strings.Contains(msg, "## Character description") {
 		t.Error("empty startup instructions gave a character section")
 	}

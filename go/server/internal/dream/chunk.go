@@ -384,6 +384,13 @@ func jsLength(v any) (int, bool) {
 // writers' failures are logged and do not.
 func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentNames, c chunk, sc scope) (logger.Fields, error) {
 	chunkDate := utcDate(c.from)
+	// logDate is the day the writers are told. A sim villager's log of day D
+	// is pushed after D ends and read by the run of D+1, so there it is the
+	// log's own day, set below (LLM-1346). The notes' slugs and titles keep
+	// chunkDate.
+	logDate := chunkDate
+	dates := lineDates{}
+	simAgent := agent.dreamMode == "sim" || agent.dreamMode == "sim-shared"
 	notesMode := agent.source() == "notes"
 
 	slugPrefix, err := resolveScopePrefix(sc.prefix)
@@ -451,6 +458,7 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 			return nil, err
 		}
 		var contents []string
+		newestLog := ""
 		for rows.Next() {
 			var slug, content string
 			var created time.Time
@@ -459,10 +467,18 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 				return nil, err
 			}
 			contents = append(contents, content)
+			if simAgent {
+				logDay := simDayOf(slug)
+				newestLog = max(newestLog, logDay)
+				dates.add(content, logDay)
+			}
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return nil, err
+		}
+		if newestLog != "" {
+			logDate = newestLog
 		}
 		logCount = len(contents)
 		fullLog = strings.Join(contents, "\n\n---\n\n")
@@ -504,7 +520,7 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 		userMessage = `Curated notes written or updated by agent "` + agent.name + `" on ` + chunkDate +
 			" (this agent's memory lives in hand-curated notes — journals, identity documents, session summaries — rather than conversation logs):\n\n"
 	} else {
-		userMessage = `Conversation logs for agent "` + selfName + `" on ` + chunkDate + ":\n\n"
+		userMessage = `Conversation logs for agent "` + selfName + `" on ` + logDate + ":\n\n"
 	}
 	userMessage += filtered + "\n\nAlso provide a brief title summarizing the overarching subject of the day."
 
@@ -551,7 +567,7 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 	if names.soul.Name != "" && slugPrefix == "" {
 		if j.budgetSpent.Load() {
 			dropped = append(dropped, "soul")
-		} else if err := j.soulPass(ctx, agent, names.soul, chunkDate, content); err != nil {
+		} else if err := j.soulPass(ctx, agent, names.soul, chunkDate, logDate, content); err != nil {
 			if j.noteBudget(err) {
 				dropped = append(dropped, "soul")
 			}
@@ -562,7 +578,7 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 	// Notes mode writes only dreams and the soul: the speaker parser would
 	// read curated prose as phantom speakers.
 	if names.people.Name != "" && !notesMode {
-		if j.budgetSpent.Load() || !j.peoplePass(ctx, agent, names.people, filtered, selfName, slugPrefix, chunkDate) {
+		if j.budgetSpent.Load() || !j.peoplePass(ctx, agent, names.people, filtered, selfName, slugPrefix, chunkDate, logDate, dates) {
 			dropped = append(dropped, "people")
 		}
 	}
@@ -572,7 +588,7 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 	if names.learnings.Name != "" && !notesMode {
 		if j.budgetSpent.Load() {
 			dropped = append(dropped, "learnings")
-		} else if err := j.learningsPass(ctx, agent, names.learnings, filtered, selfName, slugPrefix, chunkDate); err != nil {
+		} else if err := j.learningsPass(ctx, agent, names.learnings, filtered, selfName, slugPrefix, chunkDate, logDate); err != nil {
 			if j.noteBudget(err) {
 				dropped = append(dropped, "learnings")
 			}
@@ -610,7 +626,7 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 // truncated write) it rebuilds from the latest dreams instead of evolving
 // the stub, which the writer would otherwise compound. A truncated reply,
 // an empty one, or one that opens with the model's reasoning is not saved.
-func (j *Job) soulPass(ctx context.Context, agent *agentRow, soulAgent DreamAgent, chunkDate, dreamContent string) error {
+func (j *Job) soulPass(ctx context.Context, agent *agentRow, soulAgent DreamAgent, chunkDate, logDate, dreamContent string) error {
 	existingSoul, err := j.existingNote(ctx, agent.name, "context/soul")
 	if err != nil {
 		return err
@@ -661,7 +677,7 @@ func (j *Job) soulPass(ctx context.Context, agent *agentRow, soulAgent DreamAgen
 		UserMessage: buildSoulUserMessage(soulMessage{
 			agentName: agent.name, startupInstructions: str(agent.startupInstructions),
 			existingSoul: existingSoul, needsRebuild: needsRebuild, backloadDreams: backload,
-			chunkDate: chunkDate, dreamContent: dreamContent,
+			logDate: logDate, dreamContent: dreamContent,
 		}),
 		Context: "soul", SkipRateLimit: true, SkipCostLimit: true, Retry: true,
 	})
@@ -717,7 +733,7 @@ func (j *Job) soulPass(ctx context.Context, agent *agentRow, soulAgent DreamAgen
 // has a ledger line or speech. One person's failure is logged and the
 // others go on, except a refusal for the dream budget, which stops the
 // pass: complete is false when it stopped so.
-func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent DreamAgent, filtered, selfName, slugPrefix, chunkDate string) (complete bool) {
+func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent DreamAgent, filtered, selfName, slugPrefix, chunkDate, logDate string, dates lineDates) (complete bool) {
 	var sections []*personSection
 	speakers := extractSpeakers(filtered, selfName)
 	for _, s := range buildPersonExcerptSections(filtered, selfName, speakers) {
@@ -732,8 +748,11 @@ func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent Dream
 		sections = kept
 	}
 	for _, s := range sections {
+		// The writer dates its new entry with this, so a person seen only on
+		// the first evening of a sim log gets that evening's date.
+		today := dates.last(s.lines, logDate)
 		res, err := j.RunPersonContextUpdate(ctx, agent.name, peopleAgent, s.slug, s.display,
-			strings.Join(s.said, "\n"), chunkDate,
+			strings.Join(s.said, "\n"), today,
 			PersonOptions{
 				SlugPrefix: slugPrefix, SelfLabel: selfName, Ledger: s.ledger, NamespaceActorID: agent.actorID,
 				Impressions: agent.dreamMode == "sim", SelfTitle: speakers.selfTitle,
@@ -761,13 +780,13 @@ func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent Dream
 // learningsPass writes learnings/<date>-sim-day, refining the day's note
 // when one exists. A truncated reply keeps the prior note; NONE or an
 // empty reply writes nothing.
-func (j *Job) learningsPass(ctx context.Context, agent *agentRow, learningsAgent DreamAgent, filtered, selfName, slugPrefix, chunkDate string) error {
+func (j *Job) learningsPass(ctx context.Context, agent *agentRow, learningsAgent DreamAgent, filtered, selfName, slugPrefix, chunkDate, logDate string) error {
 	slug := slugPrefix + "learnings/" + chunkDate + "-sim-day"
 	existing, err := j.existingNote(ctx, agent.name, slug)
 	if err != nil {
 		return err
 	}
-	msg := "## Agent: " + selfName + "\n" + "## Date: " + chunkDate + "\n\n"
+	msg := "## Agent: " + selfName + "\n" + "## Date: " + logDate + "\n\n"
 	if existing != "" {
 		msg += "## Existing learnings for today (refine, integrate; do not duplicate)\n\n" + existing + "\n\n"
 	}
