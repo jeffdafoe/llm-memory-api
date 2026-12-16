@@ -75,7 +75,10 @@ jobs:
     # TEST_PG_URL is missing.
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        # Google's public mirror of Docker Hub. Docker Hub itself refused
+        # pulls from GitHub's runners, and then no build is made and main
+        # cannot be deployed (LLM-1348).
+        image: mirror.gcr.io/pgvector/pgvector:pg17
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -140,7 +143,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        image: mirror.gcr.io/pgvector/pgvector:pg17
         env:
           POSTGRES_PASSWORD: postgres
         ports:
