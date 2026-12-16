@@ -661,6 +661,42 @@ func TestOpenAIResponsesEndpoint(t *testing.T) {
 	}
 }
 
+// LLM-1339: the models that bill cache writes are told not to cache
+// unless the agent has prompt caching on. The models without a write
+// charge never get the field: OpenAI documents it for gpt-5.6 and later.
+// The list is written out so that a wrong price in the registry cannot
+// change what the test expects.
+func TestOpenAICacheWritesOff(t *testing.T) {
+	t.Setenv("OPENAI_API_BASE", "")
+	billed := map[string]bool{
+		"gpt-6.2-sol": true, "gpt-6.1-sol": true, "gpt-6.1-terra": true, "gpt-6-luna": true,
+		"gpt-5.6-sol": true, "gpt-5.6-terra": true, "gpt-5.6-luna": true,
+		"gpt-5.5": false, "gpt-5.5-pro": false, "gpt-5.4": false, "gpt-5.4-mini": false, "gpt-5.4-nano": false, "gpt-5.4-pro": false,
+	}
+	for _, m := range openaiModels {
+		writes, listed := billed[m.ID]
+		if !listed {
+			t.Errorf("%s: not in this test's list; does OpenAI bill its cache writes?", m.ID)
+			continue
+		}
+		if has := capability(m.Capabilities, "cache_prompts") != nil; has != writes {
+			t.Errorf("%s: cache_prompts setting offered = %v, bills writes = %v", m.ID, has, writes)
+		}
+		for conf, want := range map[string]bool{
+			`{}`: writes, `{"cache_prompts":false}`: writes, `{"cache_prompts":null}`: writes, `{"cache_prompts":"false"}`: writes,
+			`{"cache_prompts":true}`: false,
+		} {
+			v, sent := responsesCall(t, m.ID, conf, "").body(t, 0)["prompt_cache_options"]
+			if sent != want || (sent && jsonText(v) != `{"mode":"explicit"}`) {
+				t.Errorf("%s %s: prompt_cache_options sent = %v (%v), want %v", m.ID, conf, sent, v, want)
+			}
+		}
+	}
+	if _, sent := responsesCall(t, "gpt-5.9-new", `{}`, "").body(t, 0)["prompt_cache_options"]; sent {
+		t.Error("sent for a model the registry does not know")
+	}
+}
+
 // LLM-1027: OpenAI dropped Flex. A service_tier left in a stored config
 // is not sent, and a reported tier does not change the cost.
 func TestOpenAIServiceTierIgnored(t *testing.T) {

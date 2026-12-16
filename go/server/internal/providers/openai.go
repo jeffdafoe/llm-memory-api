@@ -24,12 +24,24 @@ func openaiMaxTokens() Capability {
 	return numberCap("max_completion_tokens", "Max Output Tokens", "Maximum number of tokens the model will generate in its response.", 8192, 1, 32768)
 }
 
+// openaiCachePrompts is the cache switch of the models that bill cache
+// writes (gpt-5.6 and later; openaiCallResponses acts on it). It uses the
+// same setting name as Anthropic's, so the agent's cache_prompts column
+// applies.
+func openaiCachePrompts() Capability {
+	return boolCap("cache_prompts", "Prompt Caching", "Lets OpenAI cache each prompt for 30 minutes. 25% write premium on new input, 90-95% discount on input read back. Off sends every prompt at the ordinary input price.", false)
+}
+
 func gpt5Capabilities() Capabilities {
 	return Capabilities{
 		openaiTemperature(),
 		selectCap("reasoning_effort", "Reasoning Effort", "Controls how much time the model spends thinking. Supports none (default), low, medium, high, and xhigh.", "none", "none", "low", "medium", "high", "xhigh"),
 		openaiMaxTokens(),
 	}
+}
+
+func gpt56Capabilities() Capabilities {
+	return append(gpt5Capabilities(), openaiCachePrompts())
 }
 
 // gpt-6.x: OpenAI's default effort is medium, the levels vary per model,
@@ -43,6 +55,7 @@ func gpt6Capabilities(levels []string) Capabilities {
 	return Capabilities{
 		selectCap("reasoning_effort", "Reasoning Effort", "Controls how much time the model spends thinking. Supports "+strings.Join(levels, ", ")+". OpenAI default is medium.", "medium", append([]string(nil), levels...)...),
 		openaiMaxTokens(),
+		openaiCachePrompts(),
 	}
 }
 
@@ -80,9 +93,9 @@ var openaiModels = Models{
 	{ID: "gpt-6.1-sol", Label: "GPT-6.1 Sol", ConfigVersion: 3, Pricing: openaiWritePricing(2.00, 10, 0.10, 2.50), LongContext: openaiLongContext(), Capabilities: gpt6Capabilities(gpt6ReasoningNoNone)},
 	{ID: "gpt-6.1-terra", Label: "GPT-6.1 Terra", ConfigVersion: 3, Pricing: openaiWritePricing(1.00, 5, 0.05, 1.25), LongContext: openaiLongContext(), Capabilities: gpt6Capabilities(gpt6ReasoningAll)},
 	{ID: "gpt-6-luna", Label: "GPT-6 Luna", ConfigVersion: 3, Pricing: openaiWritePricing(0.10, 0.50, 0.01, 0.125), LongContext: openaiLongContext(), Capabilities: gpt6Capabilities(gpt6ReasoningAll)},
-	{ID: "gpt-5.6-sol", Label: "GPT-5.6 Sol", ConfigVersion: 2, Pricing: openaiWritePricing(4.00, 20, 0.40, 5.00), LongContext: openaiLongContext(), Capabilities: gpt5Capabilities()},
-	{ID: "gpt-5.6-terra", Label: "GPT-5.6 Terra", ConfigVersion: 2, Pricing: openaiWritePricing(2.00, 12, 0.20, 2.50), LongContext: openaiLongContext(), Capabilities: gpt5Capabilities()},
-	{ID: "gpt-5.6-luna", Label: "GPT-5.6 Luna", ConfigVersion: 2, Pricing: openaiWritePricing(0.20, 1.20, 0.02, 0.25), LongContext: openaiLongContext(), Capabilities: gpt5Capabilities()},
+	{ID: "gpt-5.6-sol", Label: "GPT-5.6 Sol", ConfigVersion: 2, Pricing: openaiWritePricing(4.00, 20, 0.40, 5.00), LongContext: openaiLongContext(), Capabilities: gpt56Capabilities()},
+	{ID: "gpt-5.6-terra", Label: "GPT-5.6 Terra", ConfigVersion: 2, Pricing: openaiWritePricing(2.00, 12, 0.20, 2.50), LongContext: openaiLongContext(), Capabilities: gpt56Capabilities()},
+	{ID: "gpt-5.6-luna", Label: "GPT-5.6 Luna", ConfigVersion: 2, Pricing: openaiWritePricing(0.20, 1.20, 0.02, 0.25), LongContext: openaiLongContext(), Capabilities: gpt56Capabilities()},
 	{ID: "gpt-5.5", Label: "GPT-5.5", ConfigVersion: 2, Pricing: openaiPricing(5.00, 30, 0.50), LongContext: openaiLongContext(), Capabilities: gpt5Capabilities()},
 	{ID: "gpt-5.5-pro", Label: "GPT-5.5 Pro", ConfigVersion: 2, Pricing: openaiNoCachePricing(30, 180), LongContext: openaiLongContext(), Capabilities: gpt5Capabilities()},
 	{ID: "gpt-5.4", Label: "GPT-5.4", ConfigVersion: 2, Pricing: openaiPricing(2.50, 15, 0.25), LongContext: openaiLongContext(), Capabilities: gpt5Capabilities()},
@@ -107,6 +120,13 @@ func isReasoningModel(model string) bool {
 
 func isGpt6(model string) bool {
 	return strings.HasPrefix(model, "gpt-6")
+}
+
+// billsCacheWrites reports whether OpenAI charges for writing the prompt
+// cache on this model: the registry gives those models a write price.
+func billsCacheWrites(model string) bool {
+	entry := openaiModels.Get(model)
+	return entry != nil && entry.Pricing != nil && entry.Pricing.CacheWrite != nil
 }
 
 func usesResponsesEndpoint(model string) bool {
@@ -520,6 +540,17 @@ func openaiCallResponses(ctx context.Context, p *Providers, model, apiKey string
 		}
 	} else if truthy(effort) && !isStr(effort, "none") {
 		body.Set("reasoning", obj("effort", effort))
+	}
+
+	// From gpt-5.6 on OpenAI caches every prompt by default and bills the
+	// write at 1.25x input (LLM-1339). Our agents send a new prompt on
+	// almost every call, so the cached text is hardly ever read back.
+	// "explicit" caches only up to breakpoints the request marks, and we
+	// mark none, so nothing is cached. Earlier models have no write charge
+	// and do not document this field, so it is not sent to them. Only a
+	// real true turns caching on: a stored "false" text must not.
+	if billsCacheWrites(model) && member(conf, "cache_prompts") != true {
+		body.Set("prompt_cache_options", obj("mode", "explicit"))
 	}
 
 	useTools := opts != nil && len(opts.Tools) > 0
