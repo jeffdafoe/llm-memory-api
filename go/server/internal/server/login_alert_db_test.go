@@ -105,7 +105,7 @@ func TestFailedAlertMailDB(t *testing.T) {
 func TestFailedLoginsLogTheAddressDB(t *testing.T) {
 	fx := newAccountFixture(t)
 	dir := t.TempDir()
-	h := Handler(NewServices(fx.pool, config.NewStore(), dir))
+	h := Handler(NewServices(fx.pool, config.NewStore(), dir, Build{}))
 	authorize, _ := json.Marshal(map[string]string{
 		"response_type": "code", "client_id": "https://claude.ai/oauth/mcp-oauth-client-metadata",
 		"redirect_uri": "https://claude.ai/api/mcp/auth_callback", "code_challenge": strings.Repeat("a", 43),
