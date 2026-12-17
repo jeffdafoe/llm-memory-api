@@ -237,8 +237,8 @@ jobs:
           [ "$templates" = "2" ] || { echo "templates list: $templates"; cat "$RUNNER_TEMP/server.log"; exit 1; }
           echo "admin login ok, $templates templates"
 
-      # The stamp, read from the running server: the start log names it, a
-      # login gets it, and without a login the answer is 401.
+      # The stamp, read from the running server: the start log names it,
+      # ci-admin (a superadmin) gets it, and without a login the answer is 401.
       - name: The running server reports its version
         run: |
           fail() { echo "$1"; cat "$RUNNER_TEMP/server.log"; exit 1; }

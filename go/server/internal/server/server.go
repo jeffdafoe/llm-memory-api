@@ -258,7 +258,7 @@ func Handler(s *Services) http.Handler {
 		Logins: s.Logins, Admin: s.Admin,
 	}).Register(v1)
 	(&syserrors.Routes{Recorder: s.Errors, Router: s.Router, Log: s.Log}).Register(v1)
-	registerVersion(v1, s.Router, s.Build)
+	registerVersion(v1, s.Router, s.Admin, s.Build)
 	// routes/sim.js is mounted after the routes above in Node; its /sim gate
 	// sits in front of the mux because it applies to every method and
 	// path under /sim (simapi.Routes.Mount).

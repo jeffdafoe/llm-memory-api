@@ -6,6 +6,7 @@ import (
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 )
 
 // Build says which build runs and since when. main fills it in: the version
@@ -26,16 +27,18 @@ type versionResponse struct {
 	StartedAt string `json:"started_at"`
 }
 
-// registerVersion adds POST /v1/system/version. The /v1 mux is behind the
-// session middleware, so only a logged-in caller reaches it. Keep it there:
-// the repo is public, and an open version would tell anybody which security
-// fixes this server does not have yet.
-func registerVersion(v1 *httpapi.RawMux, router *httpapi.Router, build Build) {
-	v1.Handle(http.MethodPost, "/system/version", router.Route("system", "version",
-		func(w http.ResponseWriter, r *http.Request) error {
-			return httpapi.WriteJSON(w, http.StatusOK, versionResponse{
-				Version:   build.Version,
-				StartedAt: jsutil.DateISO(build.StartedAt), // always UTC
-			})
-		}))
+// registerVersion adds POST /v1/system/version, for superadmins (the grant
+// '*:*') only. The repo is public, so the version tells its reader which
+// security fixes this server does not have yet. A login alone is no
+// protection: with open registration anybody can make an account.
+func registerVersion(v1 *httpapi.RawMux, router *httpapi.Router, admin *permissions.Admin, build Build) {
+	version := router.Route("system", "version", func(w http.ResponseWriter, r *http.Request) error {
+		return httpapi.WriteJSON(w, http.StatusOK, versionResponse{
+			Version:   build.Version,
+			StartedAt: jsutil.DateISO(build.StartedAt), // always UTC
+		})
+	})
+	// RequirePerm checks the account that the session middleware in front of
+	// /v1 found, and calls version only when it holds the grant.
+	v1.Handle(http.MethodPost, "/system/version", admin.RequirePerm("*", "*", version))
 }

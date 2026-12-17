@@ -60,30 +60,74 @@ func sessionRows(t *testing.T, token string) *pgxmock.Rows {
 	return rows.AddRow("7", 3, hash, salt, time.Now().Add(24*time.Hour), "bob", []string{})
 }
 
-// An agent's session and a web session both read the version, with no
-// permission of any kind.
-func TestVersionForAnyLogin(t *testing.T) {
-	for _, kind := range []string{auth.SessionKindAPI, auth.SessionKindWeb} {
-		t.Run(kind, func(t *testing.T) {
-			h, mock := newBuildHandler(t)
-			if kind == auth.SessionKindWeb {
-				// A token is tried as an agent session first.
-				mock.ExpectQuery("FROM sessions").WithArgs(auth.SessionKindAPI, pgxmock.AnyArg()).WillReturnRows(sessionRows(t, ""))
-				// The session middleware asks whether a web account is a
-				// superadmin. This one has no permissions.
-				mock.ExpectQuery("admin_permissions").WithArgs(3).WillReturnRows(pgxmock.NewRows([]string{"resource", "action"}))
-			}
-			mock.ExpectQuery("FROM sessions").WithArgs(kind, pgxmock.AnyArg()).WillReturnRows(sessionRows(t, "bob-token"))
-			mock.ExpectExec("UPDATE actors SET last_seen").WithArgs(3).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
-			expectVersionLogged(mock, 200)
+// expectLogin sets up the lookups of one login of bob (actor 3), and returns
+// its token. A token is tried as an agent session, then as a web session,
+// then as an API key; each kind before the right one misses.
+func expectLogin(t *testing.T, mock pgxmock.PgxPoolIface, kind string) string {
+	t.Helper()
+	mock.ExpectExec("UPDATE actors SET last_seen").WithArgs(3).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+	if kind == auth.SessionKindAPI {
+		mock.ExpectQuery("FROM sessions").WithArgs(auth.SessionKindAPI, pgxmock.AnyArg()).WillReturnRows(sessionRows(t, "bob-token"))
+		return "bob-token"
+	}
+	mock.ExpectQuery("FROM sessions").WithArgs(auth.SessionKindAPI, pgxmock.AnyArg()).WillReturnRows(sessionRows(t, ""))
+	if kind == auth.SessionKindWeb {
+		mock.ExpectQuery("FROM sessions").WithArgs(auth.SessionKindWeb, pgxmock.AnyArg()).WillReturnRows(sessionRows(t, "bob-token"))
+		return "bob-token"
+	}
+	mock.ExpectQuery("FROM sessions").WithArgs(auth.SessionKindWeb, pgxmock.AnyArg()).WillReturnRows(sessionRows(t, ""))
+	key, salt := auth.GenerateKey(), auth.GenerateSalt()
+	hash, err := auth.Hash(key, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock.ExpectQuery("FROM agent_api_keys").WithArgs(auth.TokenLookupHash(key)).WillReturnRows(
+		pgxmock.NewRows([]string{"id", "actor_id", "key_hash", "key_salt", "agent"}).AddRow(5, 3, hash, salt, "bob"))
+	mock.ExpectExec("UPDATE agent_api_keys SET last_used_at").WithArgs(5).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+	return key
+}
 
-			rec := postVersion(h, "bob-token")
-			want := `{"version":"0123abcd","started_at":"2026-12-17T20:04:05.678Z"}`
-			if rec.Code != 200 || rec.Body.String() != want {
-				t.Fatalf("got %d %s, want 200 %s", rec.Code, rec.Body, want)
-			}
-			testutil.WaitMet(t, mock)
-		})
+// Every kind of login reads the version when its account is a superadmin,
+// and none does without that grant: not a new account (no grants), and not
+// one with every right on the dashboard or the right to read everything.
+func TestVersionIsForSuperadmins(t *testing.T) {
+	type grant struct{ resource, action string }
+	for _, kind := range []string{auth.SessionKindAPI, auth.SessionKindWeb, "api-key"} {
+		for _, c := range []struct {
+			name    string
+			grants  []grant
+			allowed bool
+		}{
+			{"superadmin", []grant{{"*", "*"}}, true},
+			{"no grants", nil, false},
+			{"other grants", []grant{{"dashboard", "*"}, {"*", "read"}}, false},
+		} {
+			t.Run(kind+"/"+c.name, func(t *testing.T) {
+				h, mock := newBuildHandler(t)
+				token := expectLogin(t, mock, kind)
+				rows := pgxmock.NewRows([]string{"resource", "action"})
+				for _, g := range c.grants {
+					rows.AddRow(g.resource, g.action)
+				}
+				// Once: the session middleware asks for a web account's
+				// grants first, and the route finds them in the cache.
+				mock.ExpectQuery("FROM admin_permissions").WithArgs(3).WillReturnRows(rows)
+				status, want := 200, `{"version":"0123abcd","started_at":"2026-12-17T20:04:05.678Z"}`
+				if !c.allowed {
+					status, want = 403, `{"error":{"code":"FORBIDDEN","message":"Insufficient permissions"}}`
+				}
+				expectVersionLogged(mock, status)
+
+				rec := postVersion(h, token)
+				if rec.Code != status || rec.Body.String() != want {
+					t.Fatalf("got %d %s, want %d %s", rec.Code, rec.Body, status, want)
+				}
+				if !c.allowed {
+					checkNoBuild(t, "the refusal", rec)
+				}
+				testutil.WaitMet(t, mock)
+			})
+		}
 	}
 }
 
@@ -111,31 +155,6 @@ func TestVersionNeedsALogin(t *testing.T) {
 		checkNoBuild(t, "the refusal", rec)
 		testutil.WaitMet(t, mock)
 	}
-}
-
-// An API key is the third kind of login; the salem engine uses one.
-func TestVersionForAnAPIKey(t *testing.T) {
-	h, mock := newBuildHandler(t)
-	key, salt := auth.GenerateKey(), auth.GenerateSalt()
-	hash, err := auth.Hash(key, salt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Both session lookups miss before the key is tried.
-	for _, kind := range []string{auth.SessionKindAPI, auth.SessionKindWeb} {
-		mock.ExpectQuery("FROM sessions").WithArgs(kind, pgxmock.AnyArg()).WillReturnRows(sessionRows(t, ""))
-	}
-	mock.ExpectQuery("FROM agent_api_keys").WithArgs(auth.TokenLookupHash(key)).WillReturnRows(
-		pgxmock.NewRows([]string{"id", "actor_id", "key_hash", "key_salt", "agent"}).AddRow(5, 3, hash, salt, "bob"))
-	mock.ExpectExec("UPDATE agent_api_keys SET last_used_at").WithArgs(5).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
-	mock.ExpectExec("UPDATE actors SET last_seen").WithArgs(3).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
-	expectVersionLogged(mock, 200)
-
-	rec := postVersion(h, key)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"version":"0123abcd"`) {
-		t.Fatalf("got %d %s", rec.Code, rec.Body)
-	}
-	testutil.WaitMet(t, mock)
 }
 
 // checkNoBuild fails when an answer names the version or the start time, in
