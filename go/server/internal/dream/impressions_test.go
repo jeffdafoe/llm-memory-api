@@ -271,10 +271,10 @@ func TestFailedReadOfExistingNoteWritesNothing(t *testing.T) {
 			return err
 		}},
 		{"soul", "context/soul", func(j *Job) error {
-			return j.soulPass(context.Background(), agent, writer, "2026-12-15", "a dream")
+			return j.soulPass(context.Background(), agent, writer, "2026-12-15", "2026-12-15", "a dream")
 		}},
 		{"learnings", "learnings/2026-12-15-sim-day", func(j *Job) error {
-			return j.learningsPass(context.Background(), agent, writer, "the day", agent.name, "", "2026-12-15")
+			return j.learningsPass(context.Background(), agent, writer, "the day", agent.name, "", "2026-12-15", "2026-12-15")
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -371,7 +371,7 @@ func TestBudgetSpentOnSecondTryStopsThePass(t *testing.T) {
 	j := &Job{Config: storeOf(nil), Log: fakeLog{s}, Agents: agents,
 		Notes: &fakeNotes{s: s, in: map[string]string{"context/people/hannah-boggs": file(2000)}}}
 	agent := &agentRow{name: "zbbs-gideon-marsh", actorID: 1, dreamMode: "sim"}
-	complete := j.peoplePass(context.Background(), agent, DreamAgent{ID: 12, Name: "dream-sim-people"}, constableDay, agent.name, "", "2026-12-15")
+	complete := j.peoplePass(context.Background(), agent, DreamAgent{ID: 12, Name: "dream-sim-people"}, constableDay, agent.name, "", "2026-12-15", "2026-12-15", nil)
 	if complete || !j.budgetSpent.Load() {
 		t.Errorf("complete %v, budget spent %v", complete, j.budgetSpent.Load())
 	}
@@ -387,7 +387,7 @@ func TestPeoplePassSimOptions(t *testing.T) {
 		agents := &answerAgents{answers: []virtualagent.InvokeResult{text(file(10)), text(file(11))}}
 		j := &Job{Config: storeOf(nil), Log: fakeLog{s}, Agents: agents, Notes: &fakeNotes{s: s}}
 		agent := &agentRow{name: "zbbs-gideon-marsh", actorID: 1, dreamMode: mode}
-		if !j.peoplePass(context.Background(), agent, DreamAgent{ID: 12, Name: "writer"}, constableDay, agent.name, "", "2026-12-15") || len(agents.opts) != 2 {
+		if !j.peoplePass(context.Background(), agent, DreamAgent{ID: 12, Name: "writer"}, constableDay, agent.name, "", "2026-12-15", "2026-12-15", nil) || len(agents.opts) != 2 {
 			t.Fatalf("%s: %d calls", mode, len(agents.opts))
 		}
 		if got := strings.Contains(agents.opts[0].UserMessage, "You are Constable Gideon Marsh, and this file is about Hannah Boggs."); got != want {

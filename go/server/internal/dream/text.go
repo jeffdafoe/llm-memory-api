@@ -3,6 +3,7 @@ package dream
 import (
 	"context"
 	"math"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -143,7 +144,7 @@ type soulMessage struct {
 	agentName, startupInstructions, existingSoul string
 	needsRebuild                                 bool
 	backloadDreams                               string
-	chunkDate, dreamContent                      string
+	logDate, dreamContent                        string
 }
 
 // buildSoulUserMessage is the soul writer's user message. A rebuild
@@ -166,7 +167,7 @@ func buildSoulUserMessage(m soulMessage) string {
 			"There is no usable prior soul document. Synthesize an initial soul from the recent dream history below; do not treat this as a single-day incremental update.\n\n" +
 			m.backloadDreams)
 	} else {
-		b.WriteString("\n\n## Dream snapshot for " + m.chunkDate + "\n\n" + m.dreamContent)
+		b.WriteString("\n\n## Dream snapshot for " + m.logDate + "\n\n" + m.dreamContent)
 	}
 	b.WriteString("\n\n" + sim.SoulLengthDirective)
 	return b.String()
@@ -672,6 +673,61 @@ func firstWord(text string) string {
 	return text
 }
 
+// simDayNote matches the slug of a sim villager's day log, which the
+// distiller names after the day the log covers.
+var simDayNote = regexp.MustCompile(`(?:^|/)conversations/([0-9]{4}-[0-9]{2}-[0-9]{2})-sim-day$`)
+
+// simDayOf is the day in a day log's slug, "" for any other note.
+func simDayOf(slug string) string {
+	if m := simDayNote.FindStringSubmatch(slug); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// lineDates holds the village date of each line of the sim day logs in a
+// chunk. It is filled while each line's own log is known: a run after an
+// engine outage reads several logs at once, and a weekday alone does not tell
+// two weeks apart. Empty for any other dream.
+type lineDates map[string]string
+
+// add dates the "[Weekday HH:MM Name]" lines of the log of logDay. The log
+// covers a UTC day and its labels are in village time, so a line falls on
+// logDay or on the day before or after it. A line that two logs hold word for
+// word keeps the newer date.
+func (d lineDates) add(content, logDay string) {
+	day, err := time.Parse(time.DateOnly, logDay)
+	if err != nil {
+		return
+	}
+	dates := map[string]string{}
+	for offset := -1; offset <= 1; offset++ {
+		at := day.AddDate(0, 0, offset)
+		dates[at.Weekday().String()] = at.Format(time.DateOnly)
+	}
+	for _, line := range strings.Split(content, "\n") {
+		if _, ok := simHeader(line); !ok {
+			continue
+		}
+		if date := dates[line[1:wordEnd(line, 1)]]; date != "" {
+			// The YYYY-MM-DD form sorts by date.
+			d[line] = max(d[line], date)
+		}
+	}
+}
+
+// last is the newest date among the lines, or otherwise when none has one.
+func (d lineDates) last(lines []string, otherwise string) string {
+	last := ""
+	for _, line := range lines {
+		last = max(last, d[line])
+	}
+	if last == "" {
+		return otherwise
+	}
+	return last
+}
+
 // ledgerLineSpeaker reads the speaker out of a line's bracket header,
 // dropping a leading weekday and clock time: "[Friday 18:26 Constance
 // Scott]" and "[18:26 home]" both work. "" when there is no header. It is
@@ -705,10 +761,12 @@ func ledgerLineSpeaker(line string) string {
 }
 
 // personSection is one person's day: the ledger lines (what happened) and
-// the speech (what was said).
+// the speech (what was said). lines holds them all as they are in the log,
+// without the "overheard" mark that said adds.
 type personSection struct {
 	slug, display string
 	ledger, said  []string
+	lines         []string
 }
 
 type person struct {
@@ -787,11 +845,13 @@ func buildPersonExcerptSections(filtered, selfName string, sp *speakers) []*pers
 		speakerSlug := peopleslug.Slug(ledgerLineSpeaker(line))
 		if speakerSlug != "" && speakerSlug != selfSlug && bySlug[speakerSlug] != nil {
 			bySlug[speakerSlug].ledger = append(bySlug[speakerSlug].ledger, line)
+			bySlug[speakerSlug].lines = append(bySlug[speakerSlug].lines, line)
 			continue
 		}
 		for _, p := range people {
 			if p.full.test(line) {
 				bySlug[p.slug].ledger = append(bySlug[p.slug].ledger, line)
+				bySlug[p.slug].lines = append(bySlug[p.slug].lines, line)
 			}
 		}
 	}
@@ -802,6 +862,7 @@ func buildPersonExcerptSections(filtered, selfName string, sp *speakers) []*pers
 			if ledgerLine(line) {
 				continue
 			}
+			section.lines = append(section.lines, line)
 			addressee := ""
 			for _, p := range people {
 				if p.slug != s.slug && namesPerson(line, p) {

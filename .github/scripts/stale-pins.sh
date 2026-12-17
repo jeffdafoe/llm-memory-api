@@ -237,11 +237,11 @@ check_eol() {
 
 check_postgres() {
     # The only images in ci.yml are the Postgres service containers
-    # (pgvector/pgvector:pgNN), so every image line must name a Postgres
-    # major. A new, unrelated image makes this an error until it is handled
+    # (pgvector/pgvector:pgNN, pulled from a mirror), so every image line
+    # must name a Postgres major. A new, unrelated image makes this an error until it is handled
     # here, which is louder than skipping a Postgres job by mistake.
     file_pins "PostgreSQL" .github/workflows/ci.yml image \
-        '^(pgvector/pgvector:pg|postgres:)([0-9]+)([.-].*)?$' 2
+        '^((mirror\.gcr\.io/)?pgvector/pgvector:pg|postgres:)([0-9]+)([.-].*)?$' 3
     check_eol postgresql "PostgreSQL" \
         "infrastructure/group_vars/all.yml postgresql_version=$(yaml_var infrastructure/group_vars/all.yml postgresql_version)" \
         "${FILE_PINS[@]}"

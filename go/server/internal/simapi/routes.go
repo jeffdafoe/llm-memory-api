@@ -92,7 +92,7 @@ func (rt *Routes) conversationDay(w http.ResponseWriter, r *http.Request) error 
 		return err
 	}
 	in := DistillInput{
-		Day: member(b, "day"), Events: member(b, "events"),
+		Day: member(b, "day"), Events: member(b, "events"), Timezone: member(b, "timezone"),
 		SlugPrefix: member(b, "slug_prefix"), Actor: member(b, "actor"),
 	}
 	if agent, ok := member(b, "agent").(string); ok {
