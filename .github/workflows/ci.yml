@@ -243,12 +243,15 @@ jobs:
         run: |
           fail() { echo "$1"; cat "$RUNNER_TEMP/server.log"; exit 1; }
           url=http://127.0.0.1:3100/v1/system/version
-          grep -qx "Memory API version $GITHUB_SHA" "$RUNNER_TEMP/server.log" || fail "no version line in the start log"
+          lines=$(grep -cx "Memory API version $GITHUB_SHA" "$RUNNER_TEMP/server.log" || true)
+          [ "$lines" = "1" ] || fail "version lines in the start log: $lines"
           status=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$url")
           [ "$status" = "401" ] || fail "without a login: $status"
           token=$(curl -s -X POST http://127.0.0.1:3100/v1/admin/login -H 'Content-Type: application/json' \
             -d '{"username":"ci-admin","password":"ci-admin-password"}' | jq -r '.session_token // empty')
-          answer=$(curl -s -X POST "$url" -H "Authorization: Bearer $token")
+          [ -n "$token" ] || fail "login failed"
+          # -f: an answer of 400 or above fails the step.
+          answer=$(curl -sf -X POST "$url" -H "Authorization: Bearer $token") || fail "the version read failed"
           [ "$(echo "$answer" | jq -r .version)" = "$GITHUB_SHA" ] || fail "version: $answer"
           # started_at is a time in UTC, within the last ten minutes.
           echo "$answer" | jq -e '(.started_at | sub("\\.[0-9]+Z$"; "Z") | fromdate) as $at | now - $at >= 0 and now - $at < 600' \

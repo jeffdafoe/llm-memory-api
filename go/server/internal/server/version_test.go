@@ -108,12 +108,51 @@ func TestVersionNeedsALogin(t *testing.T) {
 		if rec.Code != c.status || rec.Body.String() != c.body {
 			t.Errorf("token %q: got %d %s, want %d %s", c.token, rec.Code, rec.Body, c.status, c.body)
 		}
+		checkNoBuild(t, "the refusal", rec)
 		testutil.WaitMet(t, mock)
 	}
 }
 
+// An API key is the third kind of login; the salem engine uses one.
+func TestVersionForAnAPIKey(t *testing.T) {
+	h, mock := newBuildHandler(t)
+	key, salt := auth.GenerateKey(), auth.GenerateSalt()
+	hash, err := auth.Hash(key, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both session lookups miss before the key is tried.
+	for _, kind := range []string{auth.SessionKindAPI, auth.SessionKindWeb} {
+		mock.ExpectQuery("FROM sessions").WithArgs(kind, pgxmock.AnyArg()).WillReturnRows(sessionRows(t, ""))
+	}
+	mock.ExpectQuery("FROM agent_api_keys").WithArgs(auth.TokenLookupHash(key)).WillReturnRows(
+		pgxmock.NewRows([]string{"id", "actor_id", "key_hash", "key_salt", "agent"}).AddRow(5, 3, hash, salt, "bob"))
+	mock.ExpectExec("UPDATE agent_api_keys SET last_used_at").WithArgs(5).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+	mock.ExpectExec("UPDATE actors SET last_seen").WithArgs(3).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+	expectVersionLogged(mock, 200)
+
+	rec := postVersion(h, key)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"version":"0123abcd"`) {
+		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	}
+	testutil.WaitMet(t, mock)
+}
+
+// checkNoBuild fails when an answer names the version or the start time, in
+// the body or in a header.
+func checkNoBuild(t *testing.T, what string, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	answer := rec.Body.String()
+	for name, values := range rec.Header() {
+		answer += "\n" + name + ": " + strings.Join(values, ", ")
+	}
+	if strings.Contains(answer, testBuild.Version) || strings.Contains(answer, "2026-12-17") {
+		t.Errorf("%s gives the build away:\n%s", what, answer)
+	}
+}
+
 // What anybody can read without a login names neither the version nor the
-// start time, in the body or in a header.
+// start time.
 func TestVersionIsNotPublic(t *testing.T) {
 	for _, path := range []string{"/health", "/v1/system/version", "/nope"} {
 		h, mock := newBuildHandler(t)
@@ -127,13 +166,7 @@ func TestVersionIsNotPublic(t *testing.T) {
 		if path == "/health" && rec.Body.String() != `{"status":"ok"}` {
 			t.Errorf("/health = %s", rec.Body)
 		}
-		answer := rec.Body.String()
-		for name, values := range rec.Header() {
-			answer += "\n" + name + ": " + strings.Join(values, ", ")
-		}
-		if strings.Contains(answer, testBuild.Version) || strings.Contains(answer, "2026-12-17") {
-			t.Errorf("GET %s gives the build away:\n%s", path, answer)
-		}
+		checkNoBuild(t, "GET "+path, rec)
 		testutil.WaitMet(t, mock)
 	}
 }
