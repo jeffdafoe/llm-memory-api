@@ -664,7 +664,7 @@ func (c BigCount) MarshalJSON() ([]byte, error) {
 }
 
 // Search runs the scored search, then stamps last_accessed on the notes it
-// returned, in the background. When the query cannot be embedded (the
+// returned, in the background, unless in.NoAccessStamp. When the query cannot be embedded (the
 // provider fails, or takes longer than embedding_timeout_seconds) it runs
 // the keyword search instead (buildKeywordSearch) and says so in Mode.
 func (s *Service) Search(ctx context.Context, in SearchInput) (SearchResults, error) {
@@ -736,7 +736,7 @@ func (s *Service) Search(ctx context.Context, in SearchInput) (SearchResults, er
 		return SearchResults{}, err
 	}
 
-	if len(out.Results) > 0 {
+	if len(out.Results) > 0 && !in.NoAccessStamp {
 		s.stampLastAccessed(out.Results)
 	}
 	return out, nil
