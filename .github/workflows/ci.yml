@@ -75,7 +75,10 @@ jobs:
     # TEST_PG_URL is missing.
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        # Google's public mirror of Docker Hub. Docker Hub itself refused
+        # pulls from GitHub's runners, and then no build is made and main
+        # cannot be deployed (LLM-1348).
+        image: mirror.gcr.io/pgvector/pgvector:pg17
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -140,7 +143,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        image: mirror.gcr.io/pgvector/pgvector:pg17
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -167,9 +170,11 @@ jobs:
           go-version-file: go/server/go.mod
           cache: false
 
+      # Stamped as build-artifacts stamps it; "The running server reports its
+      # version" below reads it back.
       - name: Build the server
         working-directory: go/server
-        run: go build -o "$RUNNER_TEMP/memory-api" ./cmd/memory-api
+        run: go build -ldflags "-X main.version=$GITHUB_SHA" -o "$RUNNER_TEMP/memory-api" ./cmd/memory-api
 
       - name: Create the database and its user
         run: |
@@ -231,6 +236,26 @@ jobs:
             -H 'Content-Type: application/json' -d '{}' | jq '.templates | length')
           [ "$templates" = "2" ] || { echo "templates list: $templates"; cat "$RUNNER_TEMP/server.log"; exit 1; }
           echo "admin login ok, $templates templates"
+
+      # The stamp, read from the running server: the start log names it,
+      # ci-admin (a superadmin) gets it, and without a login the answer is 401.
+      - name: The running server reports its version
+        run: |
+          fail() { echo "$1"; cat "$RUNNER_TEMP/server.log"; exit 1; }
+          url=http://127.0.0.1:3100/v1/system/version
+          lines=$(grep -cx "Memory API version $GITHUB_SHA" "$RUNNER_TEMP/server.log" || true)
+          [ "$lines" = "1" ] || fail "version lines in the start log: $lines"
+          status=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$url")
+          [ "$status" = "401" ] || fail "without a login: $status"
+          token=$(curl -s -X POST http://127.0.0.1:3100/v1/admin/login -H 'Content-Type: application/json' \
+            -d '{"username":"ci-admin","password":"ci-admin-password"}' | jq -r '.session_token // empty')
+          [ -n "$token" ] || fail "login failed"
+          # -f: an answer of 400 or above fails the step.
+          answer=$(curl -sf -X POST "$url" -H "Authorization: Bearer $token") || fail "the version read failed"
+          [ "$(echo "$answer" | jq -r .version)" = "$GITHUB_SHA" ] || fail "version: $answer"
+          # started_at is a time in UTC, within the last ten minutes.
+          echo "$answer" | jq -e '(.started_at | sub("\\.[0-9]+Z$"; "Z") | fromdate) as $at | now - $at >= 0 and now - $at < 600' \
+            || fail "started_at: $answer"
 
       - name: Server log
         if: always()
