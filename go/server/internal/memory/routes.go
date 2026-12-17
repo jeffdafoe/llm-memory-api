@@ -193,6 +193,9 @@ func (rt *Routes) search(w http.ResponseWriter, r *http.Request) error {
 
 	limit, limitErr := jsutil.ToNumberE(f.Raw("limit"))
 	in := SearchInput{Query: query, Limit: limit, LimitErr: limitErr, SlugPrefix: prefix}
+	// Only a JSON true skips the stamp. Any other value is ignored, as a
+	// slug_prefix of the wrong type is.
+	in.NoAccessStamp = string(f.Raw("no_access_stamp")) == "true"
 	a := httpapi.ActorOf(r)
 	if f.Truthy("namespace") {
 		namespace, err := f.RequireString("namespace")
