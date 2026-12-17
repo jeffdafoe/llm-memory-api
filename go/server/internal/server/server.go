@@ -70,11 +70,13 @@ type Services struct {
 	Signups *registration.Limits
 	// NameChecks limits the agent names an account has reviewed.
 	NameChecks *admin.NameChecks
+	// Build is what POST /v1/system/version reports.
+	Build Build
 }
 
 // NewServices wires the shared services over one database and config store.
 // logDir is where activity.log goes; empty turns file logging off.
-func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
+func NewServices(conn db.DB, store *config.Store, logDir string, build Build) *Services {
 	actorCache := actors.NewCache(conn)
 	log := logger.New(conn, actorCache, logDir)
 	recorder := &syserrors.Recorder{DB: conn, Actors: actorCache, Errorf: log.Errorf}
@@ -152,6 +154,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string) *Services {
 		Logins:      attempts.NewLoginGuard(nil),
 		Signups:     registration.NewLimits(nil),
 		NameChecks:  nameChecks,
+		Build:       build,
 		MCP: &mcp.Server{
 			DB: conn, Config: store, Log: log, Events: bc, Namespaces: namespaces, Admin: admin,
 			Shares: &permissions.NoteShares{DB: conn}, Notes: notesService, Memory: mem,
@@ -255,6 +258,7 @@ func Handler(s *Services) http.Handler {
 		Logins: s.Logins, Admin: s.Admin,
 	}).Register(v1)
 	(&syserrors.Routes{Recorder: s.Errors, Router: s.Router, Log: s.Log}).Register(v1)
+	registerVersion(v1, s.Router, s.Admin, s.Build)
 	// routes/sim.js is mounted after the routes above in Node; its /sim gate
 	// sits in front of the mux because it applies to every method and
 	// path under /sim (simapi.Routes.Mount).
