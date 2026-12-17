@@ -51,7 +51,7 @@ func newAccountFixture(t *testing.T) *accountFixture {
 	fx.exec(`INSERT INTO note_synchronization (id, actor_id, namespace, slug, local_path) VALUES
 	    (101, 2, 'norma', '', '/norma'), (102, 3, 'bob', '', '/bob')`)
 
-	fx.s = NewServices(pool, config.NewStore(), "")
+	fx.s = NewServices(pool, config.NewStore(), "", Build{})
 	fx.srv = httptest.NewServer(Handler(fx.s))
 	t.Cleanup(func() {
 		fx.s.Hub.Close()

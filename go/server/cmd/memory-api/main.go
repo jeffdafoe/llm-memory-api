@@ -49,10 +49,10 @@ const (
 	maxHeaderBytes = 64 * 1024
 )
 
-// version is set at build time with -ldflags "-X main.version=...": the tag
-// for a release (.goreleaser.yml), the commit for a per-commit build
-// (build-artifacts in .github/workflows/ci.yml). A plain `go build` leaves
-// "dev".
+// version is set at build time with -ldflags "-X main.version=...": the
+// version for a server release (its tag without "server-v", release-server.yml),
+// the commit for a per-commit build (build-artifacts in ci.yml, both in
+// .github/workflows). A plain `go build` leaves "dev".
 var version = "dev"
 
 func main() {
@@ -106,6 +106,10 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 }
 
 func run() error {
+	build := server.Build{Version: version, StartedAt: time.Now()}
+	// First, so that the log names the build also when the start fails.
+	fmt.Printf("Memory API version %s\n", build.Version)
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -128,7 +132,7 @@ func run() error {
 		return fmt.Errorf("load config table: %w", err)
 	}
 
-	services := server.NewServices(pool, store, server.LogDir())
+	services := server.NewServices(pool, store, server.LogDir(), build)
 	// Before the listener, so that no request is counted twice. A failed read
 	// only gives addresses a new day.
 	if err := services.Signups.Load(ctx, pool); err != nil {

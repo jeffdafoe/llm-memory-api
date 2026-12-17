@@ -17,7 +17,7 @@ import (
 func newHandler(t *testing.T) (http.Handler, pgxmock.PgxPoolIface) {
 	t.Helper()
 	mock := testutil.NewMock(t)
-	return Handler(NewServices(mock, config.NewStore(), "")), mock
+	return Handler(NewServices(mock, config.NewStore(), "", Build{})), mock
 }
 
 func TestHealth(t *testing.T) {
@@ -63,7 +63,7 @@ func TestPrivacyPageIsPublic(t *testing.T) {
 	store.Set("privacy_policy", "# Operator policy\n\nKept {{request_log_retention_days}} days.")
 	// Not the default 7, so a handler that ignored config would fail here.
 	store.Set("request_log_retention_days", "14")
-	h := Handler(NewServices(mock, store, ""))
+	h := Handler(NewServices(mock, store, "", Build{}))
 	mock.ExpectExec("INSERT INTO request_log").WithArgs(
 		"GET", "/privacy", 200, pgxmock.AnyArg(), (*int)(nil), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
 	).WillReturnResult(pgxmock.NewResult("INSERT", 1))

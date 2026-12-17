@@ -17,7 +17,7 @@ import (
 // counted once are refused on every login that checks the same secret. The
 // address is the hop nginx added, not one the client sent.
 func TestLoginsShareOneGuard(t *testing.T) {
-	services := NewServices(testutil.NewMock(t), config.NewStore(), "")
+	services := NewServices(testutil.NewMock(t), config.NewStore(), "", Build{})
 	h := Handler(services)
 	for _, secret := range []attempts.Secret{attempts.Password, attempts.Passphrase} {
 		for i := 0; i < 5; i++ {
