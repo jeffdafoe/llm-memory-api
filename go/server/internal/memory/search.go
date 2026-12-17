@@ -31,6 +31,12 @@ type SearchInput struct {
 	// SlugPrefix narrows the search to source files under the prefix. ""
 	// means no filter.
 	SlugPrefix string
+	// NoAccessStamp leaves last_accessed as it is on the returned notes. It
+	// is for a search that nobody asked for (the salem engine looks up a
+	// villager's own notes when he arrives somewhere): a stamp would reset the
+	// notes' decay age and keep them from the least-recently-used prune, so
+	// the same few notes would stay for good (LLM-1374).
+	NoAccessStamp bool
 	// ExcludeSlugPrefixes leaves out source files under any of the
 	// prefixes, matched like SlugPrefix. A virtual agent's recall uses it to
 	// skip notes that mix what several correspondents wrote (LLM-1285).

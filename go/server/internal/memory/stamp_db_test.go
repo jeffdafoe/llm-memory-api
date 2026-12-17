@@ -2,9 +2,12 @@ package memory
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +15,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/httpapi"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
 )
 
@@ -291,6 +296,56 @@ func TestSearchStampsTheReturnedNotes(t *testing.T) {
 	}
 }
 
+// A search with NoAccessStamp returns the same notes and starts no stamp, in
+// both modes; the notes keep the last_accessed they had. LLM-1374.
+func TestSearchWithNoAccessStampLeavesLastAccessed(t *testing.T) {
+	for _, c := range stampModes {
+		t.Run(c.name, func(t *testing.T) {
+			s, pool, _ := fallbackService(t, c.embedder)
+			ctx := stampTestContext(t)
+			seedChunk(t, pool, "agent-a", "notes/pond", "The heron fished the pond at dawn.", someVector)
+			var id int
+			if err := pool.QueryRow(ctx,
+				"UPDATE documents SET last_accessed = '2026-01-02 03:04:05+00' WHERE slug = 'notes/pond' RETURNING id").Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			before := lastAccessedOf(ctx, t, pool, id)
+			stamps := &stampCountDB{DB: pool}
+			s.DB = stamps
+
+			res, err := s.Search(ctx, SearchInput{Query: "heron", Namespace: "agent-a", Limit: 10, NoAccessStamp: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := hits(res); !sameList(got, []string{"agent-a:notes/pond"}) {
+				t.Fatalf("results %v, want the pond note", got)
+			}
+			// A stamp would run in the background after the search returned, so
+			// the test gives a wrong one time to start.
+			time.Sleep(200 * time.Millisecond)
+			if n := stamps.n.Load(); n != 0 {
+				t.Errorf("the search ran %d stamps, want none", n)
+			}
+			if at := lastAccessedOf(ctx, t, pool, id); at == nil || before == nil || !at.Equal(*before) {
+				t.Errorf("last_accessed %v, want it unchanged (%v)", at, before)
+			}
+		})
+	}
+}
+
+// stampCountDB counts the statements that write last_accessed.
+type stampCountDB struct {
+	db.DB
+	n atomic.Int32
+}
+
+func (d *stampCountDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if strings.Contains(sql, "last_accessed") {
+		d.n.Add(1)
+	}
+	return d.DB.Exec(ctx, sql, args...)
+}
+
 // A search returns a note. Before its background stamp runs, the note is
 // deleted and a new note is saved at the same slug. The stamp changes no
 // row: the new note was not returned and keeps last_accessed NULL, and the
@@ -374,4 +429,49 @@ func waitStampBlocked(pool *pgxpool.Pool, holder int) error {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return context.DeadlineExceeded
+}
+
+// The search route passes no_access_stamp on only when it is a JSON true.
+// Without the field, or with a value of another type, the search stamps.
+func TestSearchRouteNoAccessStamp(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		field string
+		stamp bool
+	}{
+		{"true", `,"no_access_stamp":true`, false},
+		{"absent", ``, true},
+		{"false", `,"no_access_stamp":false`, true},
+		{"a string", `,"no_access_stamp":"true"`, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, pool, _ := fallbackService(t, fixedEmbedder{})
+			ctx := stampTestContext(t)
+			exec(t, pool, "INSERT INTO actors (id, name) VALUES (7, 'agent-a')")
+			seedChunk(t, pool, "agent-a", "notes/pond", "The heron fished the pond at dawn.", someVector)
+			stamps := &stampCountDB{DB: pool}
+			s.DB = stamps
+			rt := &Routes{Service: s, Namespaces: &permissions.Namespaces{DB: pool}}
+			body := `{"query":"heron","namespace":"agent-a"` + c.field + `}`
+			r := httptest.NewRequest("POST", "/v1/memory/search", nil).WithContext(ctx)
+			r = httpapi.WithStateValue(r, &httpapi.State{AuthenticatedAgent: "agent-a", ActorID: 7, Body: json.RawMessage(body)})
+			rec := httptest.NewRecorder()
+			if err := rt.search(rec, r); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(rec.Body.String(), "notes/pond") {
+				t.Fatalf("answer %s, want the pond note", rec.Body.String())
+			}
+			deadline := time.Now().Add(200 * time.Millisecond)
+			if c.stamp {
+				deadline = time.Now().Add(5 * time.Second)
+			}
+			for stamps.n.Load() == 0 && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if got := stamps.n.Load() > 0; got != c.stamp {
+				t.Errorf("stamped %v, want %v", got, c.stamp)
+			}
+		})
+	}
 }
