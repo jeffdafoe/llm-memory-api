@@ -396,13 +396,16 @@ func TestPeoplePassSimOptions(t *testing.T) {
 	}
 }
 
+// The rule on the NPC's own questions (LLM-1324): only a sim NPC's message has it.
+const ownQuestionsRule = "Leave out your own questions to this person"
+
 // A sim NPC's message names the NPC and the person and asks for no
 // dealings; a companion's message keeps the ledger rules.
 func TestImpressionsMessage(t *testing.T) {
 	m := personMessage{selfLabel: "zbbs-gideon-marsh", display: "Hannah Boggs", today: "2026-12-15", said: "x", impressions: true}
 	msg := buildPersonUserMessage(m)
 	if !strings.Contains(msg, "You are Gideon Marsh, and this file is about Hannah Boggs.") || !strings.Contains(msg, "No sums, prices, wages") ||
-		strings.Contains(msg, ledgerPrecedenceDirective) {
+		!strings.Contains(msg, ownQuestionsRule) || strings.Contains(msg, ledgerPrecedenceDirective) {
 		t.Errorf("sim message: %q", msg)
 	}
 	m.selfTitle = "Constable"
@@ -410,7 +413,8 @@ func TestImpressionsMessage(t *testing.T) {
 		t.Errorf("titled sim message: %q", msg)
 	}
 	m.impressions = false
-	if msg := buildPersonUserMessage(m); !strings.HasSuffix(msg, ledgerPrecedenceDirective) || strings.Contains(msg, "You are Gideon Marsh") {
+	if msg := buildPersonUserMessage(m); !strings.HasSuffix(msg, ledgerPrecedenceDirective) || strings.Contains(msg, "You are Gideon Marsh") ||
+		strings.Contains(msg, ownQuestionsRule) {
 		t.Errorf("companion message: %q", msg)
 	}
 }
