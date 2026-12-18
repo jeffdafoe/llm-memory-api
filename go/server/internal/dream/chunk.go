@@ -54,6 +54,12 @@ var ledgerPrecedenceDirective = strings.Join([]string{
 // It names the NPC, with its title if it has one, because the speech lines
 // may use the title alone ("Good day, Constable") and the writer then took
 // that for a third person.
+//
+// The rule on the NPC's own questions repeats one in dream-sim-people's
+// instructions, here at the end where the writer follows it better. Without
+// it the files kept a closed matter alive: the Constable asked every door
+// about a stranger, each "no" became an entry, and the next day that entry
+// sent him to ask again (LLM-1324).
 func impressionsDirective(self, title, person string) string {
 	who := "You are " + self + ", and this file is about " + person + ". Where the text above names you, or calls you by a title, it means you"
 	if title != "" {
@@ -66,6 +72,7 @@ func impressionsDirective(self, title, person string) string {
 		"",
 		"- No sums, prices, wages, quantities, counts or debts anywhere in the file. Write what a dealing showed about the person, or leave it out.",
 		"- " + who + `: write "I" and "me". Keep straight who did a thing and who it was done to.`,
+		"- If you questioned this person about something and they had nothing to tell (they did not see it, do not know it, or gave the same answer as before), that is not an entry. Do not name the thing you asked about.",
 		`- Lines marked "overheard" were spoken while you were present but addressed to someone else. They tell you about this person's character; they are not your own dealings with them.`,
 	}, "\n")
 }
