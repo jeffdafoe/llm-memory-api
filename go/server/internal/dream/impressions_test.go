@@ -397,7 +397,7 @@ func TestPeoplePassSimOptions(t *testing.T) {
 }
 
 // The rule on the NPC's own questions (LLM-1324): only a sim NPC's message has it.
-const ownQuestionsRule = "If you questioned this person about something and they had nothing to tell"
+const ownQuestionsRule = "Leave out your own questions to this person"
 
 // A sim NPC's message names the NPC and the person and asks for no
 // dealings; a companion's message keeps the ledger rules.

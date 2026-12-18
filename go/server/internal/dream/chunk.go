@@ -72,7 +72,7 @@ func impressionsDirective(self, title, person string) string {
 		"",
 		"- No sums, prices, wages, quantities, counts or debts anywhere in the file. Write what a dealing showed about the person, or leave it out.",
 		"- " + who + `: write "I" and "me". Keep straight who did a thing and who it was done to.`,
-		"- If you questioned this person about something and they had nothing to tell (they did not see it, do not know it, or gave the same answer as before), that is not an entry. Do not name the thing you asked about.",
+		"- Leave out your own questions to this person, and any denial, lack of knowledge or repeated answer that adds nothing. Keep an earlier account of what they saw or did themselves on its own date. If an answer newly shows something about them, write that without repeating the question.",
 		`- Lines marked "overheard" were spoken while you were present but addressed to someone else. They tell you about this person's character; they are not your own dealings with them.`,
 	}, "\n")
 }

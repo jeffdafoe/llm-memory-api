@@ -56,7 +56,7 @@ If the current file holds entries like these, rewrite them this way. If an entry
 
 Leave out routine dealings that fit what the file already says, and the mere passage of another day. Write no plans and no tasks: nothing the NPC should do, find out or ask next.
 
-When the NPC questioned this person about something and they had nothing to tell (they did not see it, do not know it, or gave the same answer as before), that is not an entry. Do not name the thing the NPC asked about. Write what the answer showed about the person only if it is new, for example "swears only to what his own eyes have seen". A matter stays in the file only for what this person did or saw in it themselves, not because the NPC keeps asking about it. Rewrite current entries that only record such questions and answers, or drop them if nothing is left.
+The NPC's own questions are not news about the person. Leave out the question, and any denial, lack of knowledge or repeated answer that adds nothing. Keep an existing account of what the person saw or did themselves, on its original date. If an answer newly shows something about the person, write that impression without repeating the question. Rewrite current entries that only record such questions and answers, or drop them if nothing is left.
 
 ## Updating
 
