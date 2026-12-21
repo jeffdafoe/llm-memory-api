@@ -400,7 +400,7 @@ func TestPeoplePassSimOptions(t *testing.T) {
 const ownQuestionsRule = "Leave out your own questions to this person"
 
 // The same rule for the person's questions and renewed promises (LLM-1403).
-const repeatMattersRule = "When this person asks you again about a matter this file already holds"
+const repeatMattersRule = "a question they ask you again"
 
 // A sim NPC's message names the NPC and the person and asks for no
 // dealings; a companion's message keeps the ledger rules.
