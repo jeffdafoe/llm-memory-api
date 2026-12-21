@@ -25,6 +25,9 @@
     - name: Set the journal retention period
       include_tasks: ../roles/common/tasks/journald-retention.yml
 
+    - name: Install needrestart in list-only mode
+      include_tasks: ../roles/common/tasks/needrestart.yml
+
     # The rest of the certbot role runs only from setup.yml, as above. This
     # part moves a certificate that an earlier install obtained with
     # --standalone (which cannot renew while nginx runs) to nginx.

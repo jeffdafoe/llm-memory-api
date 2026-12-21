@@ -458,6 +458,7 @@ type ReportInput struct {
 	HeldBack     float64       `json:"heldBack"`
 	EOLFindings  []EOLFinding  `json:"eolFindings"`
 	Reboot       *Reboot       `json:"reboot"`
+	Restarts     *Restarts     `json:"restarts"`
 	CertFindings []CertFinding `json:"certFindings"`
 	Failures     []string      `json:"failures"`
 }
@@ -474,7 +475,7 @@ type Report struct {
 func BuildReport(in ReportInput) *Report {
 	heldBack := in.HeldBack != 0 && !math.IsNaN(in.HeldBack)
 	if len(in.Upgrades) == 0 && len(in.Removals) == 0 && !heldBack && len(in.EOLFindings) == 0 &&
-		in.Reboot == nil && len(in.CertFindings) == 0 && len(in.Failures) == 0 {
+		in.Reboot == nil && in.Restarts == nil && len(in.CertFindings) == 0 && len(in.Failures) == 0 {
 		return nil
 	}
 
@@ -499,6 +500,9 @@ func BuildReport(in ReportInput) *Report {
 	}
 	if in.Reboot != nil {
 		counts = append(counts, "reboot needed")
+	}
+	if in.Restarts != nil {
+		counts = append(counts, countRestarts(in.Restarts)...)
 	}
 	if n := len(security); n > 0 {
 		counts = append(counts, plural(n, "security update"))
@@ -548,6 +552,9 @@ func BuildReport(in ReportInput) *Report {
 			lines = append(lines, "- Asked for by: "+strings.Join(quoted, ", ")+".")
 		}
 		lines = append(lines, "", "Installed fixes in these packages are not in effect until the server restarts. Reboot with `sudo reboot`; every service on the server stops for about a minute.", "")
+	}
+	if in.Restarts != nil {
+		lines = append(lines, describeRestarts(in.Restarts)...)
 	}
 	if len(security) > 0 {
 		lines = append(lines, "## Security updates", "")

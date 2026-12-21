@@ -180,6 +180,31 @@ func (c *Checker) Check(ctx context.Context, recipient string) error {
 		failures = append(failures, "Could not check whether a reboot is needed: "+err.Error())
 	}
 
+	// A normal batch run exits 0 whatever it finds (needrestart's script has
+	// no findings-based exit outside nagios mode); a non-zero exit is an
+	// error (a die, bad options). So a non-zero exit is a failed check even
+	// when stdout parses: a run that died partway leaves valid but partial
+	// output, which would otherwise read as all clear. Findings it printed
+	// before it stopped are still reported beside the failure.
+	var restarts *Restarts
+	stdout, stderr, err = c.Run(ctx, append(os.Environ(), "LC_ALL=C"), "needrestart", "-b")
+	var exitErr *exec.ExitError
+	if err != nil && !errors.As(err, &exitErr) {
+		failures = append(failures, "`needrestart -b` failed: "+commandFailure(err, stderr, false, "needrestart -b"))
+	} else {
+		if err != nil {
+			failures = append(failures, "`needrestart -b` failed: "+commandFailure(err, stderr, false, "needrestart -b"))
+		}
+		result := ParseNeedrestart(string(stdout))
+		restarts = result.Restarts
+		for _, problem := range result.Problems {
+			if err != nil && problem == noBatchOutput {
+				continue
+			}
+			failures = append(failures, "Reading the needrestart output: "+problem)
+		}
+	}
+
 	certs := CollectCertificates(c.path("/etc/letsencrypt"), today)
 	failures = append(failures, certs.Failures...)
 
@@ -206,6 +231,7 @@ func (c *Checker) Check(ctx context.Context, recipient string) error {
 		HeldBack:     apt.HeldBack,
 		EOLFindings:  eolFindings,
 		Reboot:       reboot,
+		Restarts:     restarts,
 		CertFindings: certs.Findings,
 		Failures:     failures,
 	})
