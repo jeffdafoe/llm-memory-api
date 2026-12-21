@@ -1,0 +1,40 @@
+---
+# needrestart, in list-only mode. The weekly staleness check
+# (memory-api staleness-check) runs `needrestart -b` to report services that
+# still run deleted libraries after an upgrade, and obsolete CPU microcode.
+# Runs from the role (setup.yml) and from deploy.yml.
+#
+# The package also installs an apt hook that runs needrestart after every
+# upgrade. Its default restart mode is interactive, which offers to restart
+# services (and can restart them). Nothing on this server restarts by itself
+# (Jeff: no automatic changes), so the drop-in sets list-only mode: the hook
+# only prints what needs a restart. Batch mode (-b), which the staleness check
+# uses, never restarts anything in any mode.
+#
+# The drop-in is written before the package is installed, so the hook is in
+# list-only mode from its first run. needrestart reads
+# /etc/needrestart/conf.d/*.conf in sorted order as Perl, so the last file
+# wins; the 90- prefix puts this one after any shipped snippet.
+
+- name: Create the needrestart drop-in directory
+  file:
+    path: /etc/needrestart/conf.d
+    state: directory
+    mode: '0755'
+
+- name: Set needrestart to list-only mode
+  copy:
+    dest: /etc/needrestart/conf.d/90-list-only.conf
+    mode: '0644'
+    content: |
+      # Managed by Ansible (roles/common/tasks/needrestart.yml).
+      # List only: never restart services from the apt hook.
+      $nrconf{restart} = 'l';
+
+# policy_rc_d 101 stops package scripts from starting or restarting any
+# service during this install, as a guard for the no-restart rule.
+- name: Install needrestart
+  apt:
+    name: needrestart
+    state: present
+    policy_rc_d: 101

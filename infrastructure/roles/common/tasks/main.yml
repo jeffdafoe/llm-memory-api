@@ -63,6 +63,11 @@
 - name: Set the journal retention period
   include_tasks: journald-retention.yml
 
+# --- needrestart ---
+
+- name: Install needrestart in list-only mode
+  include_tasks: needrestart.yml
+
 # --- Swap ---
 
 - name: Set up the swap file

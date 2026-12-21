@@ -46,6 +46,10 @@ func exitError(t *testing.T, stderr string) ([]byte, error) {
 
 const cleanApt = "Reading package lists...\n0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n"
 
+// cleanNeedrestart is a clean run on a virtual machine: the kernel is current
+// and the microcode cannot be read (UCSTA 0).
+const cleanNeedrestart = "NEEDRESTART-VER: 3.8\nNEEDRESTART-KCUR: 6.12.113+deb13-amd64\nNEEDRESTART-KEXP: 6.12.113+deb13-amd64\nNEEDRESTART-KSTA: 1\nNEEDRESTART-UCSTA: 0\n"
+
 type fakeSystem struct {
 	t        *testing.T
 	root     string
@@ -65,6 +69,7 @@ func newFakeSystem(t *testing.T) *fakeSystem {
 		commands: map[string]func() ([]byte, []byte, error){
 			"apt-get update -qq":      func() ([]byte, []byte, error) { return nil, nil, nil },
 			"apt-get -s dist-upgrade": func() ([]byte, []byte, error) { return []byte(cleanApt), nil, nil },
+			"needrestart -b":          func() ([]byte, []byte, error) { return []byte(cleanNeedrestart), nil, nil },
 		},
 		eol: map[string]string{
 			"/debian/13.json":     `{"cycle":"13","eol":"2028-08-09"}`,
@@ -242,6 +247,111 @@ func TestFailedSendFailsTheRun(t *testing.T) {
 	err := f.checker().Check(context.Background(), "admin")
 	if err == nil || err.Error() != `Agent "admin" not found` {
 		t.Fatalf("err %v", err)
+	}
+}
+
+func TestNeedrestartServicesAreMailed(t *testing.T) {
+	f := newFakeSystem(t)
+	f.commands["needrestart -b"] = func() ([]byte, []byte, error) {
+		return []byte("NEEDRESTART-VER: 3.8\nNEEDRESTART-KSTA: 1\nNEEDRESTART-SVC: nginx.service\n"), nil, nil
+	}
+	if err := f.checker().Check(context.Background(), "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.sent) != 1 {
+		t.Fatalf("sent %d mails", len(f.sent))
+	}
+	for _, want := range []string{
+		"admin\nStaleness check (host5): 1 service to restart\n",
+		"## Restarts needed\n",
+		"- Service `nginx.service`\n",
+	} {
+		if !strings.Contains(f.sent[0], want) {
+			t.Errorf("mail lacks %q:\n%s", want, f.sent[0])
+		}
+	}
+}
+
+func TestNeedrestartFailures(t *testing.T) {
+	// A run that dies after printing a finding: the failure and the finding
+	// are both reported.
+	f := newFakeSystem(t)
+	f.commands["needrestart -b"] = func() ([]byte, []byte, error) {
+		stderr, err := exitError(t, "")
+		return []byte("NEEDRESTART-VER: 3.8\nNEEDRESTART-SVC: ssh.service\n"), stderr, err
+	}
+	if err := f.checker().Check(context.Background(), "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.sent) != 1 || !strings.Contains(f.sent[0], "Staleness check (host5): 1 service to restart, 1 failed check\n") ||
+		!strings.Contains(f.sent[0], "- Service `ssh.service`\n") ||
+		!strings.Contains(f.sent[0], "- `needrestart -b` failed: Command failed: needrestart -b\n") {
+		t.Fatalf("sent %q", f.sent)
+	}
+
+	// A failed run with no version line, a service and a malformed record:
+	// the failure, the service and the malformed record are reported; the
+	// missing version is not, since the failure already covers it.
+	f = newFakeSystem(t)
+	f.commands["needrestart -b"] = func() ([]byte, []byte, error) {
+		stderr, err := exitError(t, "")
+		return []byte("NEEDRESTART-SVC: nginx.service\nNEEDRESTART-SESS:\n"), stderr, err
+	}
+	if err := f.checker().Check(context.Background(), "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.sent) != 1 {
+		t.Fatalf("sent %d mails", len(f.sent))
+	}
+	for _, want := range []string{
+		"Staleness check (host5): 1 service to restart, 2 failed checks\n",
+		"- Service `nginx.service`\n",
+		"- `needrestart -b` failed: Command failed: needrestart -b\n",
+		"- Reading the needrestart output: empty needrestart line: \"NEEDRESTART-SESS:\"\n",
+	} {
+		if !strings.Contains(f.sent[0], want) {
+			t.Errorf("mail lacks %q:\n%s", want, f.sent[0])
+		}
+	}
+	if strings.Contains(f.sent[0], "NEEDRESTART-VER") {
+		t.Errorf("missing-version problem reported beside a failed run:\n%s", f.sent[0])
+	}
+
+	cases := []struct {
+		name string
+		run  func() ([]byte, []byte, error)
+		want string
+	}{
+		{"not installed", nil, "- `needrestart -b` failed: spawnSync needrestart ENOENT\n"},
+		{"non-zero exit with its stderr", func() ([]byte, []byte, error) {
+			stderr, err := exitError(t, "Your outdated kernel is not supported.\n")
+			return nil, stderr, err
+		}, "- `needrestart -b` failed: Your outdated kernel is not supported.\n"},
+		{"non-zero exit with no stderr", func() ([]byte, []byte, error) {
+			stderr, err := exitError(t, "")
+			return nil, stderr, err
+		}, "- `needrestart -b` failed: Command failed: needrestart -b\n"},
+		// Interrupted after the version line: valid but partial output.
+		{"non-zero exit after the version line only", func() ([]byte, []byte, error) {
+			stderr, err := exitError(t, "")
+			return []byte("NEEDRESTART-VER: 3.8\n"), stderr, err
+		}, "- `needrestart -b` failed: Command failed: needrestart -b\n"},
+		{"exit 0 with no batch output", func() ([]byte, []byte, error) { return nil, nil, nil },
+			"- Reading the needrestart output: needrestart printed no NEEDRESTART-VER line, so its output is not batch output\n"},
+	}
+	for _, c := range cases {
+		f := newFakeSystem(t)
+		if c.run == nil {
+			delete(f.commands, "needrestart -b")
+		} else {
+			f.commands["needrestart -b"] = c.run
+		}
+		if err := f.checker().Check(context.Background(), "admin"); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.sent) != 1 || !strings.Contains(f.sent[0], "Staleness check (host5): 1 failed check\n") || !strings.Contains(f.sent[0], c.want) {
+			t.Errorf("%s: sent %q", c.name, f.sent)
+		}
 	}
 }
 
