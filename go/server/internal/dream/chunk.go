@@ -60,6 +60,15 @@ var ledgerPrecedenceDirective = strings.Join([]string{
 // it the files kept a closed matter alive: the Constable asked every door
 // about a stranger, each "no" became an entry, and the next day that entry
 // sent him to ask again (LLM-1324).
+//
+// The loop also ran the other way: the other villagers' files on him kept
+// each asking and each renewed promise to send word, so they raised the
+// stranger themselves when they met him. Hence the rule covers the person's
+// questions too. An answer that shows only character is written without
+// naming the matter, because "without repeating the question" still left the
+// stranger in the entry. New first-hand evidence stays, in an entry of its
+// own: a rule that waited for the matter itself to change lost a first
+// sighting and a first promise in replays (LLM-1403).
 func impressionsDirective(self, title, person string) string {
 	who := "You are " + self + ", and this file is about " + person + ". Where the text above names you, or calls you by a title, it means you"
 	if title != "" {
@@ -72,7 +81,7 @@ func impressionsDirective(self, title, person string) string {
 		"",
 		"- No sums, prices, wages, quantities, counts or debts anywhere in the file. Write what a dealing showed about the person, or leave it out.",
 		"- " + who + `: write "I" and "me". Keep straight who did a thing and who it was done to.`,
-		"- Leave out your own questions to this person, and any denial, lack of knowledge or repeated answer that adds nothing. Keep an earlier account of what they saw or did themselves on its own date. If an answer newly shows something about them, write that without repeating the question.",
+		"- Leave out your own questions to this person, a question they ask you again, an answer that adds nothing (a denial, a lack of knowledge, the same account given again), and a promise that is only made again. It is again when this file already holds the matter or today's speech shows it; otherwise do not guess. Keep new first-hand evidence or a real change, even in a repeated conversation, in an entry of its own, and keep each earlier account on its own date. If the only new thing is what the exchange showed about them, write that in words that name neither the question nor the matter.",
 		`- Lines marked "overheard" were spoken while you were present but addressed to someone else. They tell you about this person's character; they are not your own dealings with them.`,
 	}, "\n")
 }
