@@ -60,6 +60,13 @@ var ledgerPrecedenceDirective = strings.Join([]string{
 // it the files kept a closed matter alive: the Constable asked every door
 // about a stranger, each "no" became an entry, and the next day that entry
 // sent him to ask again (LLM-1324).
+//
+// The loop also ran the other way: the other villagers' files on him kept
+// each asking and each renewed promise to send word, so they raised the
+// stranger themselves when they met him. Hence the rule covers the person's
+// questions too. An answer that shows character is written without naming
+// the matter, because "without repeating the question" still left the
+// stranger in the entry (LLM-1403).
 func impressionsDirective(self, title, person string) string {
 	who := "You are " + self + ", and this file is about " + person + ". Where the text above names you, or calls you by a title, it means you"
 	if title != "" {
@@ -72,7 +79,7 @@ func impressionsDirective(self, title, person string) string {
 		"",
 		"- No sums, prices, wages, quantities, counts or debts anywhere in the file. Write what a dealing showed about the person, or leave it out.",
 		"- " + who + `: write "I" and "me". Keep straight who did a thing and who it was done to.`,
-		"- Leave out your own questions to this person, and any denial, lack of knowledge or repeated answer that adds nothing. Keep an earlier account of what they saw or did themselves on its own date. If an answer newly shows something about them, write that without repeating the question.",
+		"- Leave out your own questions to this person, and any denial, lack of knowledge or repeated answer that adds nothing. When this person asks you again about a matter this file already holds, or a promise about it is made again, that is not new either: such a matter gets a new entry only when something in it changed. Keep an earlier account of what they saw or did themselves on its own date. If an answer newly shows something about them, write that in words that name neither the question nor the matter asked about.",
 		`- Lines marked "overheard" were spoken while you were present but addressed to someone else. They tell you about this person's character; they are not your own dealings with them.`,
 	}, "\n")
 }
