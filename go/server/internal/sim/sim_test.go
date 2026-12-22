@@ -179,6 +179,31 @@ func TestNarratePaidShapes(t *testing.T) {
 	}
 }
 
+// LLM-1440: the engine closes the order of a mend, a room and the wright's work with a
+// delivered row too, and its service key says which it was. A row without the key is goods,
+// or a service from before the key, and reads as it always did.
+func TestNarrateServiceDone(t *testing.T) {
+	for _, c := range []struct{ payload, want string }{
+		{`"item":"mending","qty":1,"amount":4,"service":"mending"`, "(mended Bram's clothes for 4 coins)"},
+		{`"item":"mending","qty":1,"amount":0,"service":"mending"`, "(mended Bram's clothes)"},
+		{`"item":"nights_stay","qty":1,"amount":4,"service":"room"`, "(let a room to Bram for 1 night, for 4 coins)"},
+		{`"item":"nights_stay","qty":3,"amount":12,"service":"room"`, "(let a room to Bram for 3 nights, for 12 coins)"},
+		{`"item":"nights_stay","amount":1,"service":"room"`, "(let a room to Bram for 1 coin)"},
+		{`"item":"equipment_service","qty":1,"amount":16,"service":"wright_work"`, "(finished the equipment service for Bram, at a price of 16 coins)"},
+		{`"item":"business_repair","qty":1,"amount":0,"service":"wright_work"`, "(finished the business repair for Bram)"},
+		{`"qty":1,"service":"wright_work"`, "(finished the work for Bram)"},
+		{`"item":"haircut","qty":1,"amount":2,"service":"other"`, "(provided haircut to Bram for 2 coins)"},
+		{`"item":"mending","qty":1,"amount":4`, "(delivered mending to Bram for 4 coins)"},
+		{`"item":"bread","qty":2,"amount":6,"service":""`, "(delivered 2x bread to Bram for 6 coins)"},
+		{`"item":"bread","qty":2,"amount":6,"service":true`, "(delivered 2x bread to Bram for 6 coins)"},
+	} {
+		event := `{"kind":"delivered","payload":{"recipient":"Bram",` + c.payload + `}}`
+		if got := narrate(t, event); got != c.want {
+			t.Errorf("%s:\n got %q\nwant %q", event, got, c.want)
+		}
+	}
+}
+
 func TestUnmappedKindLoggedOnce(t *testing.T) {
 	var logged []string
 	u := &UnmappedKinds{Log: func(kind string) { logged = append(logged, kind) }}
