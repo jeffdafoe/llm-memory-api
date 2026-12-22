@@ -258,11 +258,12 @@ func AutoDiscoverDiscussion(client *APIClient, cfg *Config, logger *Logger) (int
 		}
 
 		if attempt == maxAttempts {
-			// The server lists our own account's invitations first, so what
-			// a cut list can hide is one from a discuss_allow agent
+			// Of the invitations, the server keeps our own account's before
+			// all others, so the one missing here is most likely from a
+			// discuss_allow agent
 			if pending.Truncated {
-				return 0, fmt.Errorf("no invitation to join automatically after %ds, but there are more "+
-					"invitations than the server lists: specify a discussion ID", cfg.JoinTimeout)
+				return 0, fmt.Errorf("no invitation to join after %ds, but the server's list is "+
+					"incomplete, so one may be missing: specify a discussion ID", cfg.JoinTimeout)
 			}
 			if len(skipped) > 0 {
 				return 0, fmt.Errorf("no pending invitations from your account's agents after %ds "+
