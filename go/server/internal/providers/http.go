@@ -133,22 +133,40 @@ func fetchHeaders(headers []header) (http.Header, error) {
 	return out, nil
 }
 
-// fetchRedirects is fetch's redirect rule on top of the client's own: at
-// most 20 redirects, and Authorization dropped for good once any hop has
-// changed origin (scheme, host and port). Go copies the first request's
-// headers onto every hop and its default would send Authorization on to
-// another port or a subdomain, so each hop of the chain is checked.
-func fetchRedirects(next func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+// redirectPolicy is what a request does when the answer is a redirect, on top
+// of the client's own rule (next).
+//
+// Only a GET follows one: OpenRouter's public model and endpoint lists, which
+// carry no key. Everything else is a model call, a POST with the provider's
+// key, the agent's own headers and the prompt. No provider API redirects one,
+// so the call stops there: http.ErrUseLastResponse makes the client return the
+// 3xx answer itself, which the adapters report as an API error.
+//
+// A GET follows at most 20 redirects. Once any hop has changed origin (scheme,
+// host and port), every header but Accept is dropped for good, whatever its
+// name: a key can be in Authorization, x-api-key, x-goog-api-key or a header
+// from the agent's configuration. Go itself drops only the few names it knows,
+// and not for another port or a subdomain. It copies the first request's
+// headers onto every hop, so each hop checks the whole chain.
+func redirectPolicy(next func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
 		// via holds the first request and each redirect so far, so this is
-		// the len(via)-th redirect.
+		// the len(via)-th redirect. req is the hop about to be sent, and may
+		// already be a GET: Go turns a POST into one for a 301, 302 or 303.
+		if via[0].Method != http.MethodGet {
+			return http.ErrUseLastResponse
+		}
 		if len(via) > 20 {
 			return errors.New("redirect count exceeded")
 		}
 		chain := append(append([]*http.Request(nil), via...), req)
 		for i := 1; i < len(chain); i++ {
 			if origin(chain[i].URL) != origin(chain[i-1].URL) {
-				req.Header.Del("Authorization")
+				for name := range req.Header {
+					if name != "Accept" {
+						delete(req.Header, name)
+					}
+				}
 				break
 			}
 		}
@@ -173,7 +191,7 @@ func origin(u *neturl.URL) string {
 	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Hostname()) + ":" + port
 }
 
-// send makes one request with fetch's header and redirect rules.
+// send makes one request with fetch's header rules and redirectPolicy.
 func (p *Providers) send(ctx context.Context, method, url string, headers []header, body *string) (*response, error) {
 	var reader io.Reader
 	if body != nil {
@@ -189,7 +207,7 @@ func (p *Providers) send(ctx context.Context, method, url string, headers []head
 	}
 	req.Header = h
 	client := *p.client()
-	client.CheckRedirect = fetchRedirects(client.CheckRedirect)
+	client.CheckRedirect = redirectPolicy(client.CheckRedirect)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

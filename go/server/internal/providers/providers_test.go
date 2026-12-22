@@ -188,8 +188,7 @@ func TestAnthropicRegistryEntries(t *testing.T) {
 }
 
 // Anthropic's published prices for a million tokens of each kind. A model
-// without a registry price fails the call after the provider has answered,
-// so its cost is never recorded (LLM-1423).
+// without a registry price is refused (CheckPrice).
 func TestAnthropicCost(t *testing.T) {
 	million := 1_000_000.0
 	for model, want := range map[string][4]float64{
@@ -1147,5 +1146,46 @@ func TestRequestBodyKeepsJavaScriptText(t *testing.T) {
 	want := `{"model":"sonar","messages":[{"role":"system","content":"a` + " " + `b <tag> & \"q\""},{"role":"user","content":"x"}],"max_tokens":1.5,"temperature":100}`
 	if got := *c.requests[0].Body; got != want {
 		t.Errorf("body\n got %s\nwant %s", got, want)
+	}
+}
+
+// CheckPrice refuses only a model that no price is known for, on a provider
+// that does not bill in its answer. An unknown provider is left to
+// CreateProvider, which has its own message.
+func TestCheckPrice(t *testing.T) {
+	for _, c := range []struct {
+		provider, model string
+		ok              bool
+	}{
+		{"anthropic", "claude-haiku-4-5", true},
+		{"anthropic", "claude-haiku-4-5-20251001", true},
+		{"Gemini", "gemini-2.5-pro", true},
+		{"anthropic", "not-a-model", false},
+		{"openai", "gpt-99", false},
+		{"google", "", false},
+		{"xai", "grok-4.20-0309-reasoning", true},
+		{"openrouter", "deepseek/deepseek-v4-flash", true},
+		{"open-router", "anything", true},
+		{"unknown-provider", "x", true},
+		{"constructor", "x", true},
+	} {
+		if err := CheckPrice(c.provider, c.model); (err == nil) != c.ok {
+			t.Errorf("%s/%s: %v, want ok %v", c.provider, c.model, err, c.ok)
+		}
+	}
+	for _, a := range adapters {
+		for _, m := range a.models {
+			if err := CheckPrice(a.name, m.ID); err != nil {
+				t.Errorf("a registry model is refused: %v", err)
+			}
+		}
+	}
+}
+
+// A model set by its API id is priced as the registry entry with that id.
+func TestCostOfAModelSetByAPIID(t *testing.T) {
+	usage := Usage{InputTokens: 1_000_000.0}
+	if got, err := CalculateCost("anthropic", "claude-haiku-4-5-20251001", usage); err != nil || got != 1 {
+		t.Errorf("got %v %v, want 1", got, err)
 	}
 }

@@ -3,52 +3,121 @@ package providers
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
-// A redirect to another origin (here another port on the same host, which
-// Go's default policy treats as the same site) loses Authorization, as in
-// fetch; a same-origin redirect keeps it.
-func TestRedirectDropsAuthorizationAcrossOrigins(t *testing.T) {
-	var got []string
+// A model call is a POST that carries the provider's key and the agent's own
+// headers, and no provider redirects one. Every adapter's call stops at the
+// redirect, whatever its status, so nothing reaches the second host. The
+// custom headers are in Anthropic's configuration only.
+func TestModelCallsDoNotFollowRedirects(t *testing.T) {
+	// The servers' handlers run on their own goroutines.
+	var mu sync.Mutex
+	var landed []string
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = append(got, r.URL.Path+" auth="+r.Header.Get("Authorization")+" key="+r.Header.Get("X-Api-Key"))
+		mu.Lock()
+		defer mu.Unlock()
+		landed = append(landed, fmt.Sprintf("%s %s %v", r.Method, r.URL.Path, r.Header))
 		w.Write([]byte("{}"))
 	}))
 	defer target.Close()
+	status, first := 0, 0
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = append(got, r.URL.Path+" auth="+r.Header.Get("Authorization"))
+		mu.Lock()
+		defer mu.Unlock()
+		first++
+		http.Redirect(w, r, target.URL+"/landed", status)
+	}))
+	defer source.Close()
+
+	for _, c := range []struct{ base, provider, model string }{
+		{"ANTHROPIC_API_BASE", "anthropic", "claude-haiku-4-5"},
+		{"GOOGLE_API_BASE", "google", "gemini-2.5-pro"},
+		{"OPENAI_API_BASE", "openai", "gpt-5.5"},
+		{"OPENAI_API_BASE", "openai", "gpt-4.1"},
+		{"OPENROUTER_API_BASE", "openrouter", "deepseek/deepseek-v4-flash"},
+		{"PERPLEXITY_API_BASE", "perplexity", "sonar"},
+		{"XAI_API_BASE", "xai", "grok-4.20-reasoning"},
+	} {
+		t.Setenv(c.base, source.URL)
+		for _, code := range []int{301, 302, 303, 307, 308} {
+			mu.Lock()
+			status, landed, first = code, nil, 0
+			mu.Unlock()
+			p := &Providers{Config: mapConfig{"virtual_agent_request_timeout": "30"}}
+			call, err := p.CreateProvider(c.provider, c.model, "secret", value(t, `{"headers":{"x-custom":"secret"}}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = call(context.Background(), TextPrompt("s"), "hi", &RawOpts{})
+			var api *APIError
+			if !errors.As(err, &api) || api.Status != code {
+				t.Errorf("%s %d: error %v, want an APIError with the redirect's status", c.model, code, err)
+			}
+			mu.Lock()
+			if first != 1 || len(landed) != 0 {
+				t.Errorf("%s %d: %d first requests, second host got %q", c.model, code, first, landed)
+			}
+			mu.Unlock()
+		}
+	}
+}
+
+// The GETs (OpenRouter's public model and endpoint lists) follow redirects.
+// Once a chain has left its first origin (here another port on the same host,
+// which Go's default policy treats as the same site) only Accept is sent, also
+// when the chain comes back (A → B → A). A same-origin redirect keeps every
+// header.
+func TestRedirectAcrossOriginsKeepsOnlyAccept(t *testing.T) {
+	sent := []header{{"Accept", "application/json"}, {"Authorization", "k1"}, {"x-api-key", "k2"}, {"x-goog-api-key", "k3"}, {"x-custom", "k4"}}
+	var mu sync.Mutex
+	var got []string
+	record := func(host string, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		line := host + r.URL.Path
+		for _, name := range []string{"Accept", "Authorization", "X-Api-Key", "X-Goog-Api-Key", "X-Custom"} {
+			line += " " + r.Header.Get(name)
+		}
+		got = append(got, strings.TrimSpace(line))
+	}
+	var a *httptest.Server
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record("B", r)
+		http.Redirect(w, r, a.URL+"/back", http.StatusTemporaryRedirect)
+	}))
+	defer b.Close()
+	a = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record("A", r)
 		switch r.URL.Path {
-		case "/cross":
-			http.Redirect(w, r, target.URL+"/landed", http.StatusTemporaryRedirect)
+		case "/start":
+			http.Redirect(w, r, "/same", http.StatusTemporaryRedirect)
 		case "/same":
-			http.Redirect(w, r, "/landed", http.StatusTemporaryRedirect)
+			http.Redirect(w, r, b.URL+"/hop", http.StatusTemporaryRedirect)
 		default:
 			w.Write([]byte("{}"))
 		}
 	}))
-	defer source.Close()
+	defer a.Close()
 
-	p := &Providers{}
-	body := "{}"
-	headers := []header{{"Authorization", "Bearer secret"}, {"x-api-key", "k"}}
-	if _, err := p.send(context.Background(), http.MethodPost, source.URL+"/cross", headers, &body); err != nil {
+	if _, err := (&Providers{}).send(context.Background(), http.MethodGet, a.URL+"/start", sent, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.send(context.Background(), http.MethodPost, source.URL+"/same", headers, &body); err != nil {
-		t.Fatal(err)
-	}
+	mu.Lock()
+	defer mu.Unlock()
 	want := []string{
-		"/cross auth=Bearer secret",
-		"/landed auth= key=k",
-		"/same auth=Bearer secret",
-		"/landed auth=Bearer secret",
+		"A/start application/json k1 k2 k3 k4",
+		"A/same application/json k1 k2 k3 k4",
+		"B/hop application/json",
+		"A/back application/json",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("requests\n got %q\nwant %q", got, want)
@@ -56,35 +125,6 @@ func TestRedirectDropsAuthorizationAcrossOrigins(t *testing.T) {
 	// The shared client keeps its own policy.
 	if http.DefaultClient.CheckRedirect != nil {
 		t.Error("send changed the default client")
-	}
-}
-
-// Once a chain leaves the origin, Authorization stays gone even when it
-// comes back (A → B → A).
-func TestRedirectBackToOriginKeepsAuthorizationDropped(t *testing.T) {
-	var got []string
-	var a *httptest.Server
-	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = append(got, "B auth="+r.Header.Get("Authorization"))
-		http.Redirect(w, r, a.URL+"/back", http.StatusTemporaryRedirect)
-	}))
-	defer b.Close()
-	a = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = append(got, "A"+r.URL.Path+" auth="+r.Header.Get("Authorization"))
-		if r.URL.Path == "/start" {
-			http.Redirect(w, r, b.URL+"/hop", http.StatusTemporaryRedirect)
-			return
-		}
-		w.Write([]byte("{}"))
-	}))
-	defer a.Close()
-	body := "{}"
-	if _, err := (&Providers{}).send(context.Background(), http.MethodPost, a.URL+"/start", []header{{"Authorization", "Bearer secret"}}, &body); err != nil {
-		t.Fatal(err)
-	}
-	want := "A/start auth=Bearer secret|B auth=|A/back auth="
-	if strings.Join(got, "|") != want {
-		t.Errorf("got %q, want %q", strings.Join(got, "|"), want)
 	}
 }
 

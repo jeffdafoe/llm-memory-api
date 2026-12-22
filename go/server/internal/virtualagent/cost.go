@@ -2,6 +2,7 @@ package virtualagent
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -226,13 +227,42 @@ func (r rawJSON) MarshalJSON() ([]byte, error) {
 	return []byte(r), nil
 }
 
-// recordUsage is recordUsage: one virtual_agent_usage row with the call's
-// cost, returning its id. status is success unless given.
-func (s *Service) recordUsage(ctx context.Context, agentName, provider, model string, usage providers.Usage, usageContext, status, errorMessage string) (int, error) {
+// checkPrice refuses an agent whose model has no known price, with a message
+// for the agent's owner. Each path to a provider asks it before it does
+// anything for the call: an unpriced call would be paid for and then escape
+// the cost limits.
+func checkPrice(agent *Agent) error {
+	if err := providers.CheckPrice(str(agent.Provider), str(agent.Model)); err != nil {
+		return fmt.Errorf("%w; the owner of %s can choose a listed model in the dashboard, under Agents → %s", err, agent.Name, agent.Name)
+	}
+	return nil
+}
+
+// callCost is the cost to record for one call. When it cannot be known it is
+// 0, and the error says why. checkPrice has refused every other such model, so
+// in practice that is an OpenRouter answer without a usable cost for a model
+// its catalog does not price.
+func callCost(provider, model string, usage providers.Usage) (float64, error) {
 	cost, err := providers.CalculateCost(provider, model, usage)
 	if err != nil {
 		return 0, err
 	}
+	// A NaN in the table would make the agent's spend NaN, which is never
+	// over a limit.
+	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 {
+		return 0, fmt.Errorf("the cost came out as %v", cost)
+	}
+	return cost, nil
+}
+
+// recordUsage is recordUsage: one virtual_agent_usage row with the call's
+// cost, returning its id. status is success unless given. A cost that cannot
+// be known never stops the row (the call was made and may have been paid for):
+// it is recorded as 0, with a warning in the log when the call was answered. The
+// warning gives the reason, so a calculation error is not taken for a missing
+// price.
+func (s *Service) recordUsage(ctx context.Context, agentName, provider, model string, usage providers.Usage, usageContext, status, errorMessage string) (int, error) {
+	cost, costErr := callCost(provider, model, usage)
 	actor, err := s.Actors.RequireByName(ctx, agentName)
 	if err != nil {
 		return 0, err
@@ -265,6 +295,12 @@ func (s *Service) recordUsage(ctx context.Context, agentName, provider, model st
 		logger.Field{Key: "status", Value: status},
 	)
 	s.logVA("usage-recorded", fields)
+	if costErr != nil && status == "success" {
+		s.logVA("usage-cost-unknown", logger.Fields{
+			{Key: "agent", Value: agentName}, {Key: "provider", Value: provider}, {Key: "model", Value: model},
+			{Key: "usageId", Value: id}, {Key: "error", Value: costErr.Error()},
+		})
+	}
 	return id, nil
 }
 

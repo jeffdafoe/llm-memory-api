@@ -252,6 +252,7 @@ var openrouterAdapter = &adapter{
 	label:         "OpenRouter",
 	aliases:       []string{"open-router", "open_router"},
 	models:        Models{},
+	billsInAnswer: true,
 	createCall:    openrouterCreateCall,
 	formatPricing: openrouterFormatPricing,
 }
