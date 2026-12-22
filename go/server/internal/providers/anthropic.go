@@ -8,8 +8,8 @@ import (
 
 // Models that reject temperature/top_p/top_k with a 400.
 var anthropicSamplingRejected = map[string]bool{
-	"claude-opus-4-7": true, "claude-opus-4-8": true, "claude-opus-5": true, "claude-opus-5-5": true,
-	"claude-sonnet-5": true, "claude-fable-5-1": true, "claude-haiku-5-5": true,
+	"claude-opus-4-7": true, "claude-opus-4-8": true, "claude-opus-5": true, "claude-opus-5-5": true, "claude-opus-5-6": true,
+	"claude-sonnet-5": true, "claude-sonnet-5-5": true, "claude-sonnet-5-6": true, "claude-fable-5-1": true, "claude-haiku-5-5": true,
 }
 
 // An omitted `thinking` parameter means adaptive thinking on these, so "off"
@@ -19,7 +19,10 @@ var anthropicThinkingOnByDefault = map[string]bool{"claude-opus-5": true, "claud
 
 // These cannot turn thinking off ({type: "disabled"} is a 400); effort is
 // the only control.
-var anthropicThinkingAlwaysOn = map[string]bool{"claude-opus-5-5": true, "claude-fable-5-1": true, "claude-haiku-5-5": true}
+var anthropicThinkingAlwaysOn = map[string]bool{
+	"claude-opus-5-5": true, "claude-opus-5-6": true, "claude-sonnet-5-5": true, "claude-sonnet-5-6": true,
+	"claude-fable-5-1": true, "claude-haiku-5-5": true,
+}
 
 const anthropicCacheDescription = "Caches the static system prompt and, on tool-use calls, the conversation history across calls. 5-minute TTL, 25% write premium, 90% read discount."
 
@@ -57,6 +60,13 @@ var anthropicModels = Models{
 			anthropicThinkingEffort(false, "medium", "Thinking is always on for Fable 5.1 and cannot be turned off. Requires an Anthropic organization with 30-day data retention; long requests can exceed the request timeout at high effort."),
 			anthropicCachePrompts(),
 		}},
+	{ID: "claude-opus-5-6", Label: "Opus 5.6", APIID: "claude-opus-5-6", ConfigVersion: 1,
+		Pricing: anthropicPricing(4, 20, 5, 0.20),
+		Capabilities: Capabilities{
+			anthropicMaxTokens(),
+			anthropicThinkingEffort(false, "medium", "Thinking is always on for Opus 5.6 and cannot be turned off; \"medium\" matches Anthropic's own default for this model. Requires an Anthropic organization with 30-day data retention."),
+			anthropicCachePrompts(),
+		}},
 	{ID: "claude-opus-5-5", Label: "Opus 5.5", APIID: "claude-opus-5-5", ConfigVersion: 1,
 		Pricing: anthropicPricing(4, 20, 5, 0.20),
 		Capabilities: Capabilities{
@@ -69,6 +79,20 @@ var anthropicModels = Models{
 		Capabilities: Capabilities{
 			anthropicMaxTokens(),
 			anthropicThinkingEffort(true, "low", "Opus 5 thinks by default. \"off\" disables it, but Anthropic recommends low effort over off: with thinking off the model sometimes writes a tool call as text instead of calling it."),
+			anthropicCachePrompts(),
+		}},
+	{ID: "claude-sonnet-5-6", Label: "Sonnet 5.6", APIID: "claude-sonnet-5-6", ConfigVersion: 1,
+		Pricing: anthropicPricing(2, 10, 2.50, 0.10),
+		Capabilities: Capabilities{
+			anthropicMaxTokens(),
+			anthropicThinkingEffort(false, "medium", "Thinking is always on for Sonnet 5.6 and cannot be turned off; \"medium\" matches Anthropic's own default for this model."),
+			anthropicCachePrompts(),
+		}},
+	{ID: "claude-sonnet-5-5", Label: "Sonnet 5.5", APIID: "claude-sonnet-5-5", ConfigVersion: 1,
+		Pricing: anthropicPricing(2, 10, 2.50, 0.10),
+		Capabilities: Capabilities{
+			anthropicMaxTokens(),
+			anthropicThinkingEffort(false, "medium", "Sonnet 5.5 thinks by default; effort is the only control. Anthropic's own default is \"high\"."),
 			anthropicCachePrompts(),
 		}},
 	{ID: "claude-sonnet-5", Label: "Sonnet 5", APIID: "claude-sonnet-5", ConfigVersion: 1,
