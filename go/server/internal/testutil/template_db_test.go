@@ -15,7 +15,9 @@ import (
 
 // newSchemaFile is a schema file that no template holds yet.
 func newSchemaFile() string {
-	return fmt.Sprintf("-- test_up.sql\nCREATE TABLE things (n int); -- %d", rand.Uint64())
+	file := fmt.Sprintf("-- test_up.sql\nCREATE TABLE things (n int); -- %d", rand.Uint64())
+	markSchemaFile(file)
+	return file
 }
 
 func queryInt(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) int {
@@ -81,8 +83,8 @@ func TestScratchDBICUKeepsItsCollation(t *testing.T) {
 	}
 }
 
-// A template of another day goes when a new one is made. One that a stopped
-// process left half loaded is not used.
+// A template from before yesterday goes when a new one is made; yesterday's
+// stays. One that a stopped process left half loaded is not used.
 func TestOldTemplatesAreDropped(t *testing.T) {
 	file := newSchemaFile()
 	pool := ScratchDB(t, "SELECT 1")
@@ -93,8 +95,10 @@ func TestOldTemplatesAreDropped(t *testing.T) {
 	}
 	defer admin.Close(ctx)
 	old := templateName(time.Now().AddDate(0, 0, -3), "", []string{file})
+	yesterday := templateName(time.Now().AddDate(0, 0, -1), "", []string{file})
 	halfway := templateName(time.Now(), "", []string{file}) + "_loading"
-	for _, name := range []string{old, halfway} {
+	defer admin.Exec(ctx, "DROP DATABASE IF EXISTS "+yesterday)
+	for _, name := range []string{old, yesterday, halfway} {
 		if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
 			t.Fatal(err)
 		}
@@ -102,6 +106,9 @@ func TestOldTemplatesAreDropped(t *testing.T) {
 	queryInt(t, ScratchDB(t, file), "SELECT count(*) FROM things")
 	if n := queryInt(t, pool, "SELECT count(*) FROM pg_database WHERE datname IN ($1, $2)", old, halfway); n != 0 {
 		t.Errorf("%d of the two are left", n)
+	}
+	if n := queryInt(t, pool, "SELECT count(*) FROM pg_database WHERE datname = $1", yesterday); n != 1 {
+		t.Error("yesterday's template was dropped")
 	}
 }
 

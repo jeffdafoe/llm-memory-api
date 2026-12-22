@@ -5,7 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"regexp"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,28 +21,39 @@ import (
 //
 // A template is shared by all test processes on the server. Its name holds a
 // hash of what was loaded, so a new or changed migration gets a new template,
-// and the day, so a template is never more than a day old. Nothing connects
-// to a template once it has its name: Postgres copies only a database that
-// has no connections.
+// and the day (UTC), so a template is never used for more than a day. What a
+// file sets for the database itself, not for something in it (ALTER DATABASE),
+// would not be in a copy; TestTemplateCanHoldTheSchema refuses it. Nothing
+// connects to a template once it has its name: Postgres copies only a
+// database that has no connections.
 
 const (
 	templatePrefix = "scratch_tpl_"
+	templateDay    = "20060102" // year, month, day, in Go's form of a date layout
 
 	// templateLock is the advisory lock a process holds while it makes a
 	// template, so that two do not make the same one. Any fixed number does.
 	templateLock = 1468
 )
 
-// schemaFile matches the first line of a part that RealSchema read from a
-// file. TextEmbeddings keeps that line.
-var schemaFile = regexp.MustCompile(`^-- \S+\.sql\n`)
+// schemaFiles holds the text of each part that RealSchema read from a file and
+// TextEmbeddings changed: the parts a template may hold. A sync.Map is a map
+// that parallel tests can use at the same time.
+var schemaFiles sync.Map
+
+func markSchemaFile(part string) { schemaFiles.Store(part, true) }
+
+func isSchemaFile(part string) bool {
+	_, marked := schemaFiles.Load(part)
+	return marked
+}
 
 // splitSchema cuts schema into the leading parts that are schema files, which
 // a template holds, and the rest: a test's own parts, which ScratchDB runs in
 // each copy. So a time that a test's own part takes from NOW() is always new.
 func splitSchema(schema []string) (files, own []string) {
 	n := 0
-	for n < len(schema) && schemaFile.MatchString(schema[n]) {
+	for n < len(schema) && isSchemaFile(schema[n]) {
 		n++
 	}
 	return schema[:n], schema[n:]
@@ -54,7 +65,7 @@ func templateName(now time.Time, createOptions string, files []string) string {
 	h := sha256.New()
 	// %q quotes each text, so two different lists never read the same.
 	fmt.Fprintf(h, "%q %q", createOptions, files)
-	return fmt.Sprintf("%s%s_%x", templatePrefix, now.UTC().Format("20060102"), h.Sum(nil)[:8])
+	return fmt.Sprintf("%s%s_%x", templatePrefix, now.UTC().Format(templateDay), h.Sum(nil)[:8])
 }
 
 // createFromTemplate creates the database name as a copy of the template with
@@ -107,7 +118,7 @@ func makeTemplate(ctx context.Context, admin *pgx.Conn, url, template, createOpt
 	if exists {
 		return nil
 	}
-	dropOldTemplates(ctx, admin, template)
+	dropOldTemplates(ctx, admin, time.Now())
 
 	loading := template + "_loading"
 	exec(admin, "DROP DATABASE IF EXISTS "+loading+" WITH (FORCE)")
@@ -136,13 +147,15 @@ func makeTemplate(ctx context.Context, admin *pgx.Conn, url, template, createOpt
 	return err
 }
 
-// dropOldTemplates drops the templates of other days, which nothing else
-// would do on a server that stays up. One that is being copied right now
-// refuses the drop, and goes another day. template is a name of this day.
-func dropOldTemplates(ctx context.Context, admin *pgx.Conn, template string) {
-	today := template[:len(templatePrefix)+len("20060102")]
-	rows, err := admin.Query(ctx,
-		"SELECT datname FROM pg_database WHERE starts_with(datname, $1) AND NOT starts_with(datname, $2)", templatePrefix, today)
+// dropOldTemplates drops the templates from before yesterday, which nothing
+// else would do on a server that stays up. Those of yesterday stay, because
+// just after midnight another process may still copy one.
+func dropOldTemplates(ctx context.Context, admin *pgx.Conn, now time.Time) {
+	yesterday := templatePrefix + now.UTC().AddDate(0, 0, -1).Format(templateDay)
+	// The pattern is the whole form of a name, also of one half loaded, so
+	// that nothing else is ever dropped. COLLATE "C" compares by byte.
+	rows, err := admin.Query(ctx, `SELECT datname::text FROM pg_database
+	    WHERE datname ~ ('^' || $1 || '[0-9]{8}_[0-9a-f]{16}(_loading)?$') AND datname::text < $2 COLLATE "C"`, templatePrefix, yesterday)
 	if err != nil {
 		return
 	}
@@ -151,6 +164,6 @@ func dropOldTemplates(ctx context.Context, admin *pgx.Conn, template string) {
 		return
 	}
 	for _, name := range names {
-		admin.Exec(ctx, "DROP DATABASE IF EXISTS "+name)
+		admin.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize())
 	}
 }

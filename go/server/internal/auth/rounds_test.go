@@ -14,6 +14,9 @@ func TestRealRounds(t *testing.T) {
 	if got, err := Hash(vectorToken, vectorSalt); err != nil || got != vectorHash {
 		t.Errorf("Hash = %s, %v", got, err)
 	}
+	if !Verify(vectorToken, vectorSalt, vectorHash) {
+		t.Error("Verify rejected the Node hash")
+	}
 	if got, err := HashPassword("right", vectorSalt); err != nil || !strings.HasPrefix(got, "210000:") {
 		t.Errorf("HashPassword = %.20s, %v", got, err)
 	}

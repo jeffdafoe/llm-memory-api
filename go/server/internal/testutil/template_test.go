@@ -1,6 +1,7 @@
 package testutil
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -11,6 +12,8 @@ import (
 // each copy, also when a file comes after it.
 func TestSplitSchema(t *testing.T) {
 	a, b, own := "-- schema.sql\nSELECT 1", "-- LLM-1-x_up.sql\nSELECT 2", "INSERT INTO t VALUES (NOW())"
+	markSchemaFile(a)
+	markSchemaFile(b)
 	for _, c := range []struct {
 		schema []string
 		files  int
@@ -20,7 +23,7 @@ func TestSplitSchema(t *testing.T) {
 		{[]string{a, b}, 2},
 		{[]string{a, b, own}, 2},
 		{[]string{a, own, b}, 1},
-		{[]string{"-- a comment about x.sql\n"}, 0},
+		{[]string{"-- looks-like-a-file.sql\nSELECT NOW()"}, 0},
 	} {
 		files, rest := splitSchema(c.schema)
 		if len(files) != c.files || !slices.Equal(append(slices.Clone(files), rest...), c.schema) {
@@ -29,6 +32,18 @@ func TestSplitSchema(t *testing.T) {
 	}
 	if files, own := splitSchema(TextEmbeddings(t, RealSchema(t))); len(files) < 2 || len(own) != 0 {
 		t.Errorf("the real schema: %d files, %d others", len(files), len(own))
+	}
+}
+
+// A copy of a database does not get what was set for the original database
+// itself (ALTER DATABASE, GRANT ... ON DATABASE), so no schema file may do
+// that while tests run on copies.
+func TestTemplateCanHoldTheSchema(t *testing.T) {
+	forDatabase := regexp.MustCompile(`(?i)\b(ALTER|ON)\s+DATABASE\b`)
+	for _, part := range RealSchema(t) {
+		if found := forDatabase.FindString(part); found != "" {
+			t.Errorf("%s has %q: ScratchDB must run it in each copy", firstLine(part), found)
+		}
 	}
 }
 
