@@ -106,4 +106,10 @@ func TestRetentionPurgesNeedTheirKeys(t *testing.T) {
 	if _, _, err := j.PurgeErrorLogs(context.Background()); err == nil {
 		t.Error("error logs: no error without error_log_retention_days")
 	}
+	if _, _, err := j.PurgeChat(context.Background()); err == nil {
+		t.Error("chat: no error without its keys")
+	}
+	if _, _, err := j.PurgeDiscussions(context.Background()); err == nil {
+		t.Error("discussions: no error without discussion_retention_days")
+	}
 }

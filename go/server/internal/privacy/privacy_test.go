@@ -131,6 +131,9 @@ func TestPlaceholderShowsEffectivePeriod(t *testing.T) {
 		{"backup_retention_days", "\t21\n", true, "21"},
 		// The six-digit cap applies only where the reader enforces it.
 		{"access_request_retention_days", "1234567", true, "{{access_request_retention_days}}"},
+		{"chat_retention_days", "1234567", true, "{{chat_retention_days}}"},
+		{"chat_unread_retention_days", "1234567", true, "{{chat_unread_retention_days}}"},
+		{"discussion_retention_days", "1234567", true, "{{discussion_retention_days}}"},
 		{"conversation_retention_days", "1234567", true, "1234567"},
 	}
 	for _, c := range cases {
