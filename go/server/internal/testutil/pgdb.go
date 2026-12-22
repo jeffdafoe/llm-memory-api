@@ -17,9 +17,11 @@ import (
 // server. Its role must be able to create databases: each test gets its own.
 const PGURLVar = "TEST_PG_URL"
 
-// ScratchDB returns a pool on a new, empty database that is dropped when the
-// test ends, after running schema in it: each part in its own Exec, in
-// order, so the statements of two parts never share a transaction. A part
+// ScratchDB returns a pool on a new database that is dropped when the test
+// ends, with schema in it: each part ran in its own Exec, in order, so the
+// statements of two parts never share a transaction. The leading parts that
+// RealSchema read from files ran once, in a template database that this
+// one is a copy of (template.go); the others run here. A part
 // may hold many statements. Postgres runs a multi-statement part as one
 // implicit transaction, unless the part has its own BEGIN/COMMIT; psql -f
 // (CI and the deploy) commits each statement on its own instead. So a
@@ -56,13 +58,17 @@ func scratchDB(t *testing.T, createOptions string, schema []string) *pgxpool.Poo
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Cleanups run last first, so the drop below still has the connection.
+	t.Cleanup(func() { admin.Close(ctx) })
 	// The name keeps parallel tests and packages apart: go test runs
 	// packages as separate processes on the same server. The clock alone
 	// collides on Windows, whose clock ticks far coarser than a
 	// nanosecond, so a random part is added.
 	name := fmt.Sprintf("scratch_%d_%d", time.Now().UnixNano(), rand.Uint32())
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name+createOptions); err != nil {
-		admin.Close(ctx)
+	files, own := splitSchema(schema)
+	if len(files) > 0 {
+		createFromTemplate(t, ctx, admin, url, name, createOptions, files)
+	} else if _, err := admin.Exec(ctx, "CREATE DATABASE "+name+createOptions); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := pgxpool.ParseConfig(url)
@@ -77,13 +83,12 @@ func scratchDB(t *testing.T, createOptions string, schema []string) *pgxpool.Poo
 	t.Cleanup(func() {
 		pool.Close()
 		admin.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)")
-		admin.Close(ctx)
 	})
-	for i, part := range schema {
+	for i, part := range own {
 		// Exec with no arguments uses the simple query protocol, which
 		// takes many statements in one string.
 		if _, err := pool.Exec(ctx, part); err != nil {
-			t.Fatalf("testutil: schema part %d (%s): %v", i+1, firstLine(part), err)
+			t.Fatalf("testutil: schema part %d (%s): %v", len(files)+i+1, firstLine(part), err)
 		}
 	}
 	return pool

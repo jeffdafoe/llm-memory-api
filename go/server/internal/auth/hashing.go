@@ -11,13 +11,9 @@ import (
 	"encoding/hex"
 )
 
-// The PBKDF2 parameters every stored session token and API key hash was made
-// with. Changing them breaks every existing one. Passwords have their own
-// count (passwordIterations).
-const (
-	pbkdf2Iterations = 100000
-	pbkdf2KeyLength  = 64
-)
+// pbkdf2KeyLength is the length in bytes of every stored hash. The round
+// counts are in rounds.go.
+const pbkdf2KeyLength = 64
 
 // Hash derives the stored hash of a session token or an API key. Both are long
 // random values; a password or a passphrase goes through HashPassword.

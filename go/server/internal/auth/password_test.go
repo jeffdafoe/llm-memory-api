@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -73,7 +74,7 @@ func TestVerifyPassword(t *testing.T) {
 	old, _ := Hash("right", salt)
 	current, _ := HashPassword("right", salt)
 	// 128 is the size of actors.token_hash.
-	if !strings.HasPrefix(current, "210000:") || len(current) > 128 {
+	if !strings.HasPrefix(current, newHashPrefix) || len(current) > 128 {
 		t.Fatalf("new hash %.20s", current)
 	}
 	for name, stored := range map[string]string{"old": old, "new": current} {
@@ -81,7 +82,9 @@ func TestVerifyPassword(t *testing.T) {
 			t.Errorf("%s hash", name)
 		}
 	}
-	for _, stored := range []string{"", "210000:", "x:" + old, "100000:" + current[7:], "210000:" + old, current[:len(current)-2]} {
+	oldPrefix := strconv.Itoa(pbkdf2Iterations) + ":"
+	_, digest, _ := strings.Cut(current, ":")
+	for _, stored := range []string{"", newHashPrefix, "x:" + old, oldPrefix + digest, newHashPrefix + old, current[:len(current)-2]} {
 		if VerifyPassword("right", salt, stored) {
 			t.Errorf("%.12q verifies", stored)
 		}
@@ -89,7 +92,7 @@ func TestVerifyPassword(t *testing.T) {
 }
 
 // The time of a refusal does not tell an old hash, a new one and an unknown
-// name apart. An old hash costs 100,000 rounds by itself, less than half.
+// name apart. An old hash costs less than half the rounds by itself.
 func TestRefusalTime(t *testing.T) {
 	salt := GenerateSalt()
 	old, _ := Hash("right", salt)
