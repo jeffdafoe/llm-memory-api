@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/ttlcache"
 )
 
 // The rate limiter (Node's callHistory and countedScenes). Times are
@@ -89,12 +93,7 @@ type rateOverrides struct {
 	maxInFlight *float64
 }
 
-type overrideEntry struct {
-	at        float64
-	overrides *rateOverrides
-}
-
-const overrideCacheTTL = 60 * 1000
+const overrideCacheTTL = time.Minute
 
 // mergeRateLimit is virtual-agent-rate-limit.js: each override that is set
 // replaces its global.
@@ -145,43 +144,144 @@ func isNullish(v any) bool {
 	return v == nil || v == jsutil.Undefined
 }
 
-// rateLimitOverrides reads the agent's overrides from its configuration
-// JSON, cached for 60 seconds. A failure is logged and caches no overrides.
-func (s *Service) rateLimitOverrides(ctx context.Context, agentName string) *rateOverrides {
-	now := s.nowMs()
-	s.overrideMu.Lock()
-	if e, ok := s.overrideCache[agentName]; ok && now-e.at < overrideCacheTTL {
-		s.overrideMu.Unlock()
-		return e.overrides
-	}
-	s.overrideMu.Unlock()
+// overrides is the override cache. The first use gives it the service's
+// clock: a Service is built as a plain struct with no constructor, and
+// sync.Once runs the function exactly once however many goroutines call.
+func (s *Service) overrides() *ttlcache.Cache[string, *rateOverrides] {
+	s.overrideOnce.Do(func() { s.overrideCache.Now = s.now })
+	return &s.overrideCache
+}
 
-	overrides, err := s.readRateLimitOverrides(ctx, agentName)
+// rateLimitOverrides reads one agent's overrides from its configuration
+// JSON, cached for 60 seconds. A failure is logged and caches no overrides.
+//
+// It is for the limiter, whose agent the caller has already loaded. The
+// names of a request body go through rateLimitOverridesFor, which never
+// caches a name it did not find.
+//
+// An expired entry is not used again, but it stays in memory until the next
+// write to the cache. There is at most one for each real agent's name.
+func (s *Service) rateLimitOverrides(ctx context.Context, agentName string) *rateOverrides {
+	cache := s.overrides()
+	if o, ok := cache.Get(agentName); ok {
+		return o
+	}
+	gen := cache.Generation()
+	overrides, found, err := s.readRateLimitOverrides(ctx, agentName)
 	if err != nil {
-		s.logVA("rate-limit-override-read-failed", logger.Fields{{Key: "agent", Value: agentName}, {Key: "error", Value: err.Error()}})
+		s.logOverrideReadFailed(agentName, err)
+		// Another call may have read the overrides while this read was
+		// failing: use those, and do not replace them with none. Overrides
+		// cached between this look and the store below are still replaced,
+		// and the agent then has the default limits for up to 60 seconds.
+		if o, ok := cache.Get(agentName); ok {
+			return o
+		}
 		overrides = nil
 	}
-	s.overrideMu.Lock()
-	if s.overrideCache == nil {
-		s.overrideCache = map[string]overrideEntry{}
+	if found || err != nil {
+		cache.SetIfCurrent(gen, agentName, overrides, s.now().Add(overrideCacheTTL))
 	}
-	s.overrideCache[agentName] = overrideEntry{at: s.nowMs(), overrides: overrides}
-	s.overrideMu.Unlock()
 	return overrides
 }
 
-func (s *Service) readRateLimitOverrides(ctx context.Context, agentName string) (*rateOverrides, error) {
+// rateLimitOverridesFor is rateLimitOverrides for many names, with at most
+// one query. Only agents that have overrides are in the result; reading a
+// missing key of a Go map gives nil, which means no overrides.
+//
+// The names may be anything a caller sent (LLM-1435), so only a name whose
+// agent_configuration row was read is cached: neither an unknown name nor
+// a failed query leaves an entry.
+func (s *Service) rateLimitOverridesFor(ctx context.Context, names []string) map[string]*rateOverrides {
+	out := map[string]*rateOverrides{}
+	cache := s.overrides()
+	var uncached []string
+	for _, name := range names {
+		if o, ok := cache.Get(name); ok {
+			out[name] = o
+		} else if utf8.ValidString(name) && !strings.Contains(name, "\x00") {
+			// Postgres text holds neither invalid UTF-8 nor a zero byte, so
+			// no actor has such a name, and one in the array would fail the
+			// query for every other name.
+			uncached = append(uncached, name)
+		}
+	}
+	if len(uncached) == 0 {
+		return out
+	}
+
+	gen := cache.Generation()
+	found, err := s.readConfigurations(ctx, uncached)
+	if err != nil {
+		s.logVA("rate-limit-override-read-failed", logger.Fields{{Key: "agents", Value: len(uncached)}, {Key: "error", Value: err.Error()}})
+		return out
+	}
+	expires := s.now().Add(overrideCacheTTL)
+	for name, raw := range found {
+		o, err := parseRateOverrides(raw)
+		if err != nil {
+			s.logOverrideReadFailed(name, err)
+			o = nil
+		}
+		cache.SetIfCurrent(gen, name, o, expires)
+		out[name] = o
+	}
+	return out
+}
+
+func (s *Service) logOverrideReadFailed(agentName string, err error) {
+	s.logVA("rate-limit-override-read-failed", logger.Fields{{Key: "agent", Value: agentName}, {Key: "error", Value: err.Error()}})
+}
+
+// readConfigurations reads the configuration text of the named agents, by
+// name. A name with no agent_configuration row is not in the result.
+func (s *Service) readConfigurations(ctx context.Context, names []string) (map[string]*string, error) {
+	rows, err := s.DB.Query(ctx,
+		`SELECT a.name, ac.configuration FROM agent_configuration ac
+             JOIN actors a ON a.id = ac.actor_id
+             WHERE a.name = ANY($1)`, names)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	found := map[string]*string{}
+	for rows.Next() {
+		var name string
+		var raw *string
+		if err := rows.Scan(&name, &raw); err != nil {
+			return nil, err
+		}
+		found[name] = raw
+	}
+	// Next also returns false when the connection fails part way, and only
+	// Err tells that from the end of the rows.
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return found, nil
+}
+
+// readRateLimitOverrides reads one agent's overrides. found is whether the
+// agent has an agent_configuration row.
+func (s *Service) readRateLimitOverrides(ctx context.Context, agentName string) (o *rateOverrides, found bool, err error) {
 	var raw *string
-	err := s.DB.QueryRow(ctx,
+	err = s.DB.QueryRow(ctx,
 		`SELECT ac.configuration FROM agent_configuration ac
              JOIN actors a ON a.id = ac.actor_id
              WHERE a.name = $1`, agentName).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	o, err = parseRateOverrides(raw)
+	return o, true, err
+}
+
+// parseRateOverrides reads the overrides out of an agent's configuration
+// JSON; nil when it sets none.
+func parseRateOverrides(raw *string) (*rateOverrides, error) {
 	if raw == nil || *raw == "" {
 		return nil, nil
 	}
@@ -238,9 +338,34 @@ func (s *Service) readRateLimitOverrides(ctx context.Context, agentName string) 
 }
 
 // EffectiveRateLimit is effectiveRateLimit: the config-table limits with the
-// agent's overrides applied. The /agent/rate-limit route reports these same
-// numbers, so the engine paces against what is enforced.
+// agent's overrides applied.
 func (s *Service) EffectiveRateLimit(ctx context.Context, agentName string) (RateLimit, error) {
+	globals, err := s.globalRateLimit()
+	if err != nil {
+		return RateLimit{}, err
+	}
+	return mergeRateLimit(globals, s.rateLimitOverrides(ctx, agentName)), nil
+}
+
+// EffectiveRateLimits is EffectiveRateLimit for many names at once, with an
+// entry for every name given. The /agent/rate-limit route reports these
+// numbers, the same ones the limiter enforces, so the engine paces against
+// what is enforced. A name with no agent gets the config-table limits.
+func (s *Service) EffectiveRateLimits(ctx context.Context, agentNames []string) (map[string]RateLimit, error) {
+	globals, err := s.globalRateLimit()
+	if err != nil {
+		return nil, err
+	}
+	overrides := s.rateLimitOverridesFor(ctx, agentNames)
+	out := make(map[string]RateLimit, len(agentNames))
+	for _, name := range agentNames {
+		out[name] = mergeRateLimit(globals, overrides[name])
+	}
+	return out, nil
+}
+
+// globalRateLimit is the config-table limits, before any agent's overrides.
+func (s *Service) globalRateLimit() (RateLimit, error) {
 	limit, err := s.configInt("virtual_agent_rate_limit")
 	if err != nil {
 		return RateLimit{}, err
@@ -253,8 +378,7 @@ func (s *Service) EffectiveRateLimit(ctx context.Context, agentName string) (Rat
 	if err != nil {
 		return RateLimit{}, err
 	}
-	globals := RateLimit{Limit: limit, WindowMs: window * 1000, CooldownMs: cooldown * 1000}
-	return mergeRateLimit(globals, s.rateLimitOverrides(ctx, agentName)), nil
+	return RateLimit{Limit: limit, WindowMs: window * 1000, CooldownMs: cooldown * 1000}, nil
 }
 
 // IsRateLimited is isRateLimited: whether a call should be refused. A call

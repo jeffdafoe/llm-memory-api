@@ -16,10 +16,10 @@ import (
 // and /agent/rate-limit call (*virtualagent.Service).
 type VirtualAgents interface {
 	Invoke(ctx context.Context, agentName string, opts virtualagent.InvokeOptions) (*virtualagent.InvokeResult, error)
-	EffectiveRateLimit(ctx context.Context, agentName string) (virtualagent.RateLimit, error)
+	EffectiveRateLimits(ctx context.Context, agentNames []string) (map[string]virtualagent.RateLimit, error)
 }
 
-// Bounds on one /agent/rate-limit batch: each slug is an override lookup.
+// Bounds on one /agent/rate-limit batch, whose slugs all go into one query.
 const (
 	rateLimitBatchMax    = 200
 	rateLimitSlugMaxLen  = 200
@@ -73,17 +73,18 @@ func (rt *Routes) rateLimit(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 
+	effective, err := rt.Agents.EffectiveRateLimits(r.Context(), unique)
+	if err != nil {
+		return err
+	}
 	limits := jsutil.NewObject()
 	for _, slug := range unique {
-		eff, err := rt.Agents.EffectiveRateLimit(r.Context(), slug)
-		if err != nil {
-			return err
-		}
 		// limits["__proto__"] = {...} set the object's prototype in Node,
-		// so JSON.stringify left that slug out. The lookup still ran.
+		// so JSON.stringify left that slug out.
 		if slug == "__proto__" {
 			continue
 		}
+		eff := effective[slug]
 		// NaN (a setting parseInt cannot read) is written as null, as
 		// JSON.stringify writes it.
 		entry := jsutil.NewObject()
