@@ -41,6 +41,10 @@ type limiter struct {
 	// slots (providers.maxCalls), and this keeps one account from taking
 	// them all. Agents that are exempt are not in it.
 	ownerInFlight map[int]int
+	// sharedInFlight is the sum of ownerInFlight: the calls of every account
+	// that is not exempt (LLM-1443). Without a limit on it, a few accounts
+	// that each keep to their own limit could still fill the server's slots.
+	sharedInFlight int
 }
 
 type callHistory struct {
@@ -533,8 +537,24 @@ func (s *Service) ownerMaxInFlight() float64 {
 	return math.Max(1, n)
 }
 
-// noOwner is slotOwner's answer for an agent without an owner limit; actor
-// ids start at 1.
+// defaultSharedMaxInFlight is the shared limit when
+// virtual_agent_shared_max_in_flight is missing or unreadable. It is under
+// providers.maxCalls (32), and the difference stays free for exempt agents.
+const defaultSharedMaxInFlight = 24
+
+// sharedMaxInFlight is how many provider calls all accounts that are not
+// exempt may run at once, together (virtual_agent_shared_max_in_flight). A
+// value under 1 is 1, as for maxInFlight.
+func (s *Service) sharedMaxInFlight() float64 {
+	n, err := s.configInt("virtual_agent_shared_max_in_flight")
+	if err != nil || math.IsNaN(n) {
+		return defaultSharedMaxInFlight
+	}
+	return math.Max(1, n)
+}
+
+// noOwner is slotOwner's answer for an exempt agent, which has neither the
+// owner limit nor the shared limit; actor ids start at 1.
 const noOwner = 0
 
 // slotOwner is the account whose limit an agent's calls count toward: its
@@ -543,8 +563,8 @@ const noOwner = 0
 //
 // An account that signed up is its own creator, so it shares one limit with
 // the agents it made. An agent with no creator is its own owner: only an
-// agent put into the database by hand has none (some of the village's do),
-// and one that lost its creator some other way must not become exempt.
+// agent put into the database by hand has none, and one that lost its creator
+// some other way must not become exempt.
 //
 // It is read for each call, not cached: one lookup by unique name is nothing
 // beside a model call, and a changed grant counts from the next call on.
@@ -573,12 +593,13 @@ func (s *Service) slotOwner(ctx context.Context, agentName string) (int, error) 
 
 // admission is one provider call let through by admit: counted in the
 // rate window and holding one of the agent's in-flight slots, and one of its
-// owner's, until release. Every admission must be released; release is safe
+// owner's and of the shared ones, until release. Every admission must be released; release is safe
 // to call more than once.
 type admission struct {
 	s     *Service
 	agent string
-	// owner is whose limit the call counts toward, or noOwner.
+	// owner is whose limit the call counts toward, or noOwner; with an owner
+	// the call also counts toward the shared limit.
 	owner int
 	// at is the time admit counted the call; counted is false for a call
 	// that rode on a scene already counted (it added nothing to refund).
@@ -592,8 +613,8 @@ type admission struct {
 // admit is the rate check and the count under one lock (LLM-1286). The
 // check used to run before the provider call and the count after it, so
 // calls that started together all passed the check before any of them was
-// counted. It also takes an in-flight slot of the agent and one of its owner
-// (takeSlot). A call of a scene already counted passes the limit and the
+// counted. It also takes an in-flight slot of the agent, one of its owner and
+// one of the shared limit (takeSlot). A call of a scene already counted passes the limit and the
 // cooldown, as IsRateLimited lets it through (the next step of a tick
 // already running), but not the in-flight caps: they bound cost overshoot
 // and slot use, which a tick's calls add to like any other.
@@ -604,11 +625,13 @@ func (s *Service) admit(ctx context.Context, agentName, sceneID string) (*admiss
 // takeSlot takes only an in-flight slot, counting nothing in the rate
 // window: for a call that skips the rate limit but keeps the cost limit
 // (enrichment, the name check), whose cost overshoot the cap must bound
-// too.
+// too, and for the error ping, which skips both.
 func (s *Service) takeSlot(ctx context.Context, agentName string) (*admission, error) {
 	return s.admitCall(ctx, agentName, "", false)
 }
 
+// admitCall makes every check before it counts anything, all under one lock,
+// so a refused call has nothing to give back.
 func (s *Service) admitCall(ctx context.Context, agentName, sceneID string, rateLimited bool) (*admission, error) {
 	var rl RateLimit
 	if rateLimited {
@@ -622,9 +645,9 @@ func (s *Service) admitCall(ctx context.Context, agentName, sceneID string, rate
 	if err != nil {
 		return nil, err
 	}
-	ownerMax := math.Inf(1)
+	ownerMax, sharedMax := math.Inf(1), math.Inf(1)
 	if owner != noOwner {
-		ownerMax = s.ownerMaxInFlight()
+		ownerMax, sharedMax = s.ownerMaxInFlight(), s.sharedMaxInFlight()
 		maxInFlight = math.Min(maxInFlight, ownerMax)
 	}
 
@@ -653,6 +676,13 @@ func (s *Service) admitCall(ctx context.Context, agentName, sceneID string, rate
 		})
 		return nil, &RateLimitedError{Agent: agentName}
 	}
+	if owner != noOwner && float64(l.sharedInFlight) >= sharedMax {
+		s.logVA("shared-in-flight-limited", logger.Fields{
+			{Key: "agent", Value: agentName}, {Key: "ownerId", Value: owner},
+			{Key: "inFlight", Value: l.sharedInFlight}, {Key: "maxInFlight", Value: jsNumber(sharedMax)},
+		})
+		return nil, &RateLimitedError{Agent: agentName}
+	}
 	a := &admission{s: s, agent: agentName, owner: owner, at: now}
 	if rateLimited && !continuing {
 		a.counted = s.recordLocked(agentName, sceneID, now, rl.WindowMs)
@@ -669,6 +699,7 @@ func (s *Service) admitCall(ctx context.Context, agentName, sceneID string, rate
 			l.ownerInFlight = map[int]int{}
 		}
 		l.ownerInFlight[owner]++
+		l.sharedInFlight++
 	}
 	return a, nil
 }
@@ -696,6 +727,7 @@ func (a *admission) releaseLocked() {
 		if l.ownerInFlight[a.owner] <= 0 {
 			delete(l.ownerInFlight, a.owner)
 		}
+		l.sharedInFlight--
 	}
 }
 

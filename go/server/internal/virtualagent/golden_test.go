@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1219,6 +1220,9 @@ func TestPingMatchesNode(t *testing.T) {
 		t.Run(c.Name, func(t *testing.T) {
 			s, r := newService(t, &c)
 			s.pingErroredAgents(context.Background())
+			// The ping's in-flight slot (LLM-1443) reads the agent's limits,
+			// which Node's ping did not.
+			r.queries = slices.DeleteFunc(r.queries, func(q queryRec) bool { return q.Kind == "rate-overrides" })
 			compare(t, &c, r, outcome{})
 		})
 	}
