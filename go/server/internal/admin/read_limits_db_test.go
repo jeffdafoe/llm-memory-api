@@ -185,10 +185,10 @@ func TestDiscussionListLimitsInPostgres(t *testing.T) {
 
 // The dashboard's mail and discussions stop at their byte budgets, each with
 // its own key, and the queries after the two cut ones still work: all of it
-// in one answer.
+// in one answer. A cut list does not change the counts of the tiles.
 func TestDashboardByteBudgetsInPostgres(t *testing.T) {
 	pool, list := listFixture(t)
-	want := func(mail, discussions int, truncated string) {
+	want := func(mail, discussions int, truncated, allMail, allDiscussions string) {
 		t.Helper()
 		var got map[string]json.RawMessage
 		if _, _, err := list(func(rt *ContentRoutes, w http.ResponseWriter, r *http.Request) error {
@@ -211,18 +211,94 @@ func TestDashboardByteBudgetsInPostgres(t *testing.T) {
 		if m, d := string(got["mail_truncated"]), string(got["discussions_truncated"]); m != truncated || d != truncated {
 			t.Errorf("mail_truncated %q, discussions_truncated %q; want %q", m, d, truncated)
 		}
+		// Every mail here is unread and every discussion is active.
+		if u, m, d := string(got["unread_mail_count"]), string(got["total_mail_count"]), string(got["active_discussion_count"]); u != allMail || m != allMail || d != allDiscussions {
+			t.Errorf("%s unread of %s mails, %s active discussions; want %s, %s, %s", u, m, d, allMail, allMail, allDiscussions)
+		}
 		if string(got["error_count_24h"]) != "600" {
 			t.Errorf("error_count_24h %s, want 600", got["error_count_24h"])
 		}
 	}
-	want(15, 1, "")
+	want(15, 1, "", "600", "1")
 	if _, err := pool.Exec(context.Background(), `INSERT INTO mail (from_actor_id, to_actor_id, subject, body, sent_at)
         SELECT id, id, 'big', repeat('x', 1024 * 1024), NOW() + i * INTERVAL '1 minute' FROM actors, generate_series(1, 20) i WHERE name = 'owner';
         INSERT INTO discussions (id, topic, created_by_actor_id, created_at)
         SELECT 1000 + i, repeat('x', 512 * 1024), id, NOW() + i * INTERVAL '1 minute' FROM actors, generate_series(1, 5) i WHERE name = 'owner'`); err != nil {
 		t.Fatal(err)
 	}
-	want(7, 3, "true")
+	want(7, 3, "true", "620", "6")
+}
+
+// The dashboard's tiles count every unread mail, every mail and every active
+// discussion that the caller can see, also past the 15 mails and 10
+// discussions in its lists, and nothing that the lists would not show
+// (LLM-1461).
+func TestDashboardCountsPastItsListsInPostgres(t *testing.T) {
+	pool := testutil.ScratchDB(t, testutil.TextEmbeddings(t, testutil.RealSchema(t))...)
+	ctx := context.Background()
+	// The numbers of rows differ from each other, so that a wrong count shows
+	// which rows are wrong. "owner" sees itself and "helper", which it created.
+	if _, err := pool.Exec(ctx, `INSERT INTO actors (name) VALUES ('owner'), ('stranger'), ('admin');
+        INSERT INTO actors (name, created_by) SELECT 'helper', id FROM actors WHERE name = 'owner';
+        INSERT INTO admin_permissions (actor_id, resource, action) SELECT id, '*', '*' FROM actors WHERE name = 'admin';
+        CREATE FUNCTION pg_temp.a(text) RETURNS integer LANGUAGE sql AS 'SELECT id FROM actors WHERE name = $1';
+        INSERT INTO mail (from_actor_id, to_actor_id, subject, body, acked_at, deleted_at)
+        SELECT pg_temp.a(f), pg_temp.a(t), 's', 'b', acked, deleted FROM (VALUES
+            ('stranger', 'owner', 20, NULL::timestamptz, NULL::timestamptz),
+            ('owner', 'stranger', 3, NULL, NULL),
+            ('stranger', 'helper', 2, NULL, NULL),
+            ('stranger', 'owner', 30, NOW(), NULL),
+            ('stranger', 'owner', 100, NULL, NOW()),
+            ('stranger', 'admin', 200, NULL, NULL),
+            (NULL, 'owner', 400, NULL, NULL)) v(f, t, n, acked, deleted), generate_series(1, n);
+        INSERT INTO discussions (id, topic, status, created_by_actor_id)
+        SELECT i, 't', CASE WHEN i <= 12 THEN 'active' WHEN i <= 17 THEN 'concluded' WHEN i <= 20 THEN 'waiting' ELSE 'active' END, pg_temp.a('owner')
+        FROM generate_series(1, 27) i;
+        INSERT INTO discussion_participants (discussion_id, actor_id) SELECT id, pg_temp.a('owner') FROM discussions;
+        INSERT INTO discussion_participants (discussion_id, actor_id) SELECT id, pg_temp.a('stranger') FROM discussions WHERE id > 20`); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		caller                               string
+		mail, discussions                    int
+		activeCount, unreadCount, totalCount string
+	}{
+		// Discussions 21 to 27 have a participant that owner cannot see.
+		{"owner", 15, 10, "12", "25", "55"},
+		{"admin", 15, 10, "19", "225", "255"},
+		// Its only discussions have owner in them, whom it cannot see.
+		{"stranger", 15, 0, "0", "225", "255"},
+	} {
+		var id int
+		if err := pool.QueryRow(ctx, "SELECT id FROM actors WHERE name = $1", c.caller).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		admin := &permissions.Admin{DB: pool}
+		rt := &ContentRoutes{
+			Common:     &Common{DB: pool, Visibility: &visibility.Visibility{DB: pool, Admin: admin}},
+			Namespaces: &permissions.Namespaces{DB: pool},
+		}
+		r := httpapi.WithStateValue(httptest.NewRequest("POST", "/v1/admin/dashboard", nil), &httpapi.State{
+			ActorID: id, AuthenticatedUser: &httpapi.User{ID: id, Username: c.caller}, Body: json.RawMessage(`{}`)})
+		rec := httptest.NewRecorder()
+		if err := rt.dashboardSummary(rec, r); err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if m, d := rowCount(t, got["mail"]), rowCount(t, got["discussions"]); m != c.mail || d != c.discussions {
+			t.Errorf("%s: %d mails, %d discussions in the lists; want %d, %d", c.caller, m, d, c.mail, c.discussions)
+		}
+		for key, want := range map[string]string{
+			"active_discussion_count": c.activeCount, "unread_mail_count": c.unreadCount, "total_mail_count": c.totalCount,
+		} {
+			if string(got[key]) != want {
+				t.Errorf("%s: %s %q, want %s", c.caller, key, got[key], want)
+			}
+		}
+	}
 }
 
 // rowCount is the number of rows in one list of an answer.
