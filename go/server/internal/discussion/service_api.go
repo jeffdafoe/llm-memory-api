@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -382,23 +383,34 @@ func (s *Service) Status(ctx context.Context, discussionID ID, agent string) (*S
 	return &StatusResult{Discussion: Discussion{DiscussionRow: d, CreatedBy: name}, Participants: participants, Votes: updated}, nil
 }
 
-// OpenVote is an open vote in the service's pending list (no proposer name).
-type OpenVote struct {
-	VoteRow
-	DiscussionTopic string `json:"discussion_topic"`
-	DiscussionMode  string `json:"discussion_mode"`
+// PendingResult is the answer to a pending. Truncated is set when a limit left
+// out rows of any of the three lists; a full answer has no such key.
+type PendingResult struct {
+	Invited   []Discussion  `json:"invited_discussions"`
+	Deferred  []Discussion  `json:"deferred_discussions"`
+	Votes     []PendingVote `json:"open_votes"`
+	Truncated bool          `json:"truncated,omitempty"`
 }
 
-// PendingResult is the answer to a pending.
-type PendingResult struct {
-	Invited  []DiscussionRow `json:"invited_discussions"`
-	Deferred []DiscussionRow `json:"deferred_discussions"`
-	Votes    []OpenVote      `json:"open_votes"`
-}
+// pendingDiscussionsSQL reads the agent's participations of one status in open
+// discussions. Those that an agent of its own account created come first, then
+// the newest: the discuss client looks here for its invitation and by default
+// accepts only its own account's (CheckInviter), so other accounts'
+// invitations, however many, must not push that one out. The comparison is
+// markSameAccount's.
+var pendingDiscussionsSQL = "SELECT " + discussionColumns + `, ac.name AS created_by FROM discussions d
+         JOIN actors ac ON ac.id = d.created_by_actor_id
+         JOIN discussion_participants dp ON d.id = dp.discussion_id
+         JOIN actors me ON me.id = dp.actor_id
+         WHERE dp.actor_id = $1 AND dp.status = $2 AND d.status IN ($3, $4)
+         ORDER BY (COALESCE(ac.created_by, ac.id) = COALESCE(me.created_by, me.id)) DESC, d.created_at DESC, d.id DESC
+         LIMIT ` + strconv.Itoa(maxListRows+1)
 
 // Pending is discussionPending: the agent's invitations and deferrals in
 // waiting or active discussions, and the open votes it has not cast in
 // active discussions it joined (async ones, plus discussionID's when given).
+// Each of the three lists has the limits of queryLimited to itself, so that
+// many invitations cannot hide an open vote.
 func (s *Service) Pending(ctx context.Context, agent string, discussionID ID) (*PendingResult, error) {
 	if agent == "" {
 		return nil, apierr.New(http.StatusBadRequest, "Required field: agent")
@@ -407,33 +419,30 @@ func (s *Service) Pending(ctx context.Context, agent string, discussionID ID) (*
 	if err != nil {
 		return nil, err
 	}
-	byStatus := func(participantStatus string) ([]DiscussionRow, error) {
-		rows, err := s.DB.Query(ctx, "SELECT "+discussionColumns+` FROM discussions d
-         JOIN discussion_participants dp ON d.id = dp.discussion_id
-         WHERE dp.actor_id = $1 AND dp.status = $2 AND d.status IN ($3, $4)`, actor.ID, participantStatus, "waiting", "active")
-		if err != nil {
-			return nil, err
-		}
-		return pgx.CollectRows(rows, func(row pgx.CollectableRow) (DiscussionRow, error) {
-			return scanDiscussionRow(row)
-		})
-	}
-	invited, err := byStatus("invited")
+	invited, invitedCut, err := queryLimited(ctx, s.DB, scanNamedDiscussion, pendingDiscussionsSQL, actor.ID, "invited", "waiting", "active")
 	if err != nil {
 		return nil, err
 	}
-	deferred, err := byStatus("deferred")
+	deferred, deferredCut, err := queryLimited(ctx, s.DB, scanNamedDiscussion, pendingDiscussionsSQL, actor.ID, "deferred", "waiting", "active")
 	if err != nil {
 		return nil, err
 	}
+
+	// Realtime discussions' votes reach their participants in the chat, not
+	// here, unless the caller names that discussion (the transport polling
+	// its own). The named one's votes come first, so that the limits cut the
+	// other discussions' votes and not the ones the transport asks for.
 	params := []any{actor.ID, "joined", "open"}
 	modeFilter := "AND d.mode = 'async'"
+	namedFirst := ""
 	if discussionID.Truthy() {
 		modeFilter = "AND (d.mode = 'async' OR d.id = $4)"
+		namedFirst = "(d.id = $4) DESC, "
 		params = append(params, discussionID.Param())
 	}
-	rows, err := s.DB.Query(ctx, "SELECT "+voteColumns+`, d.topic as discussion_topic, d.mode as discussion_mode
+	votes, votesCut, err := queryLimited(ctx, s.DB, scanPendingVote, "SELECT "+voteColumns+`, pac.name AS proposed_by, d.topic as discussion_topic, d.mode as discussion_mode
          FROM discussion_votes v
+         JOIN actors pac ON pac.id = v.proposed_by_actor_id
          JOIN discussions d ON v.discussion_id = d.id
          JOIN discussion_participants dp ON d.id = dp.discussion_id
          WHERE dp.actor_id = $1
@@ -444,21 +453,23 @@ func (s *Service) Pending(ctx context.Context, agent string, discussionID ID) (*
          AND NOT EXISTS (
              SELECT 1 FROM discussion_ballots b WHERE b.vote_id = v.id AND b.actor_id = $1
          )
-         ORDER BY v.created_at DESC`, params...)
+         ORDER BY `+namedFirst+`v.created_at DESC, v.id DESC
+         LIMIT `+strconv.Itoa(maxListRows+1), params...)
 	if err != nil {
 		return nil, err
 	}
-	votes, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (OpenVote, error) {
-		var o OpenVote
-		v, err := scanVoteRow(row, &o.DiscussionTopic, &o.DiscussionMode)
-		o.VoteRow = v
-		return o, err
+	// The named discussion's votes only had to be first for the cut; the
+	// answer is newest first. A stable sort keeps the order of equal times.
+	slices.SortStableFunc(votes, func(a, b PendingVote) int {
+		return b.CreatedAt.Compare(a.CreatedAt.Time)
 	})
-	if err != nil {
-		return nil, err
-	}
 	s.log("pending", logger.Fields{field("agent", agent), field("invited", len(invited)), field("deferred", len(deferred)), field("open_votes", len(votes))})
-	return &PendingResult{Invited: invited, Deferred: deferred, Votes: votes}, nil
+	return &PendingResult{
+		Invited:   invited,
+		Deferred:  deferred,
+		Votes:     votes,
+		Truncated: invitedCut || deferredCut || votesCut,
+	}, nil
 }
 
 // JoinResult is the answer to a join.

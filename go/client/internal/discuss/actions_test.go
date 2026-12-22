@@ -44,7 +44,7 @@ func TestActionVoteCast(t *testing.T) {
 func TestActionVoteCastOnlyThisDiscussion(t *testing.T) {
 	tr, fake := newTestTransport(t, routes(map[string]string{
 		"/discussion/pending": `{"open_votes":[{"id":40,"discussion_id":99,"type":"general","question":"other"},
-			{"id":41,"discussion_id":7,"type":"general","question":"ours"}]}`,
+			{"id":41,"discussion_id":7,"type":"general","question":"ours"}],"truncated":true}`,
 		"/discussion/vote/cast": `{"vote_status":"open"}`,
 	}))
 	tr.checkPendingVotes()

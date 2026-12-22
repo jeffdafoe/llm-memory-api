@@ -19,7 +19,7 @@ import (
 )
 
 // Routes are the /v1/discussion routes (Node's routes/discussion.js).
-// conclude, cancel and vote/cast call the service; the others carry their
+// conclude, cancel, vote/cast and pending call the service; the others carry their
 // own steps, as in Node: create does not auto-join virtual agents,
 // vote/propose does not notify them, and leave does not re-evaluate open
 // votes.
@@ -601,71 +601,17 @@ func (rt *Routes) pending(w http.ResponseWriter, r *http.Request) error {
 	if agent == "" {
 		return httpapi.BadRequest(w, "Required field: agent")
 	}
-	actor, err := s.Actors.RequireByName(ctx, agent)
+	pending, err := s.Pending(ctx, agent, RawID(f.Raw("discussion_id")))
 	if err != nil {
 		return err
 	}
-	byParticipantStatus := "SELECT " + discussionColumns + `, ac.name AS created_by FROM discussions d
-         JOIN actors ac ON ac.id = d.created_by_actor_id
-         JOIN discussion_participants dp ON d.id = dp.discussion_id
-         WHERE dp.actor_id = $1 AND dp.status = $2 AND d.status IN ($3, $4)`
-	invited, err := queryDiscussions(ctx, s.DB, byParticipantStatus, actor.ID, "invited", "waiting", "active")
-	if err != nil {
+	if err := s.markSameAccount(ctx, pending.Invited, agent); err != nil {
 		return err
 	}
-	deferred, err := queryDiscussions(ctx, s.DB, byParticipantStatus, actor.ID, "deferred", "waiting", "active")
-	if err != nil {
+	if err := s.markSameAccount(ctx, pending.Deferred, agent); err != nil {
 		return err
 	}
-	if err := s.markSameAccount(ctx, invited, agent); err != nil {
-		return err
-	}
-	if err := s.markSameAccount(ctx, deferred, agent); err != nil {
-		return err
-	}
-
-	// Realtime discussions' votes reach their participants in the chat, not
-	// here, unless the caller names that discussion (the transport polling
-	// its own).
-	params := []any{actor.ID, "joined", "open"}
-	modeFilter := "AND d.mode = 'async'"
-	discussionID := RawID(f.Raw("discussion_id"))
-	if discussionID.Truthy() {
-		modeFilter = "AND (d.mode = 'async' OR d.id = $4)"
-		params = append(params, discussionID.Param())
-	}
-	rows, err := s.DB.Query(ctx, "SELECT "+voteColumns+`, pac.name AS proposed_by, d.topic as discussion_topic, d.mode as discussion_mode
-         FROM discussion_votes v
-         JOIN actors pac ON pac.id = v.proposed_by_actor_id
-         JOIN discussions d ON v.discussion_id = d.id
-         JOIN discussion_participants dp ON d.id = dp.discussion_id
-         WHERE dp.actor_id = $1
-         AND dp.status = $2
-         AND v.status = $3
-         AND d.status = 'active'
-         `+modeFilter+`
-         AND NOT EXISTS (
-             SELECT 1 FROM discussion_ballots b WHERE b.vote_id = v.id AND b.actor_id = $1
-         )
-         ORDER BY v.created_at DESC`, params...)
-	if err != nil {
-		return err
-	}
-	openVotes, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (PendingVote, error) {
-		var p PendingVote
-		v, err := scanVoteRow(row, &p.ProposedBy, &p.DiscussionTopic, &p.DiscussionMode)
-		p.VoteRow = v
-		return p, err
-	})
-	if err != nil {
-		return err
-	}
-	s.log("pending", logger.Fields{field("agent", agent), field("invited", len(invited)), field("deferred", len(deferred)), field("open_votes", len(openVotes))})
-	return httpapi.WriteJSON(w, http.StatusOK, struct {
-		Invited  []Discussion  `json:"invited_discussions"`
-		Deferred []Discussion  `json:"deferred_discussions"`
-		Votes    []PendingVote `json:"open_votes"`
-	}{invited, deferred, openVotes})
+	return httpapi.WriteJSON(w, http.StatusOK, pending)
 }
 
 func (rt *Routes) conclude(w http.ResponseWriter, r *http.Request) error {

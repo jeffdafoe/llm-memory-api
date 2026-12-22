@@ -995,7 +995,10 @@ paths:
         post:
             operationId: discussion_pending
             summary: Check for pending discussions
-            description: Check for discussions needing attention — pending invitations and open votes awaiting your ballot.
+            description: |
+                Check for discussions needing attention — pending invitations
+                and open votes awaiting your ballot. At most 500 of each kind;
+                an answer that starts with `INCOMPLETE:` left out older ones.
             tags: [Discussions]
             requestBody:
                 content:

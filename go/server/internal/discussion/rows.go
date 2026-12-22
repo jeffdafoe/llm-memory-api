@@ -114,12 +114,21 @@ type Vote struct {
 	ProposedBy string `json:"proposed_by"`
 }
 
-// PendingVote is an open vote in the pending route's list, with its
+// PendingVote is an open vote in the pending list, with its
 // discussion's topic and mode.
 type PendingVote struct {
 	Vote
 	DiscussionTopic string `json:"discussion_topic"`
 	DiscussionMode  string `json:"discussion_mode"`
+}
+
+// scanPendingVote scans voteColumns, the proposer's name and the discussion's
+// topic and mode.
+func scanPendingVote(row pgx.Row) (PendingVote, error) {
+	var p PendingVote
+	v, err := scanVoteRow(row, &p.ProposedBy, &p.DiscussionTopic, &p.DiscussionMode)
+	p.VoteRow = v
+	return p, err
 }
 
 func scanVoteRow(row pgx.Row, extra ...any) (VoteRow, error) {
