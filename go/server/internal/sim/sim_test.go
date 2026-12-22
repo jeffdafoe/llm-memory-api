@@ -189,7 +189,7 @@ func TestNarrateServiceDone(t *testing.T) {
 		{`"item":"nights_stay","qty":1,"amount":4,"service":"room"`, "(let a room to Bram for 1 night, for 4 coins)"},
 		{`"item":"nights_stay","qty":3,"amount":12,"service":"room"`, "(let a room to Bram for 3 nights, for 12 coins)"},
 		{`"item":"nights_stay","amount":1,"service":"room"`, "(let a room to Bram for 1 coin)"},
-		{`"item":"equipment_service","qty":1,"amount":16,"service":"wright_work"`, "(finished the equipment service for Bram, at a price of 16 coins)"},
+		{`"item":"equipment_service","qty":1,"amount":16,"service":"wright_work"`, "(finished the equipment service for Bram, at an agreed price of 16 coins)"},
 		{`"item":"business_repair","qty":1,"amount":0,"service":"wright_work"`, "(finished the business repair for Bram)"},
 		{`"qty":1,"service":"wright_work"`, "(finished the work for Bram)"},
 		{`"item":"haircut","qty":1,"amount":2,"service":"other"`, "(provided haircut to Bram for 2 coins)"},

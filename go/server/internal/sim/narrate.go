@@ -213,7 +213,7 @@ func serviceDone(service, item, recipient, coins string, p any) string {
 		if jsutil.Truthy(prop(p, "item")) {
 			work = strings.ReplaceAll(item, "_", " ")
 		}
-		return "finished the " + work + " for " + recipient + strings.Replace(coins, " for ", ", at a price of ", 1)
+		return "finished the " + work + " for " + recipient + strings.Replace(coins, " for ", ", at an agreed price of ", 1)
 	}
 	// "other", or a service that a newer engine knows and this build does not.
 	return "provided " + item + " to " + recipient + coins
@@ -411,7 +411,7 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 		}
 		// A service is no goods: nothing was handed over (salem LLM-1440). A row without
 		// the key is from an engine before that change, or is goods. The amount is the
-		// price agreed, and the wright does not always get all of it.
+		// price agreed: the owner may not have had all of it when the wright finished.
 		if service, _ := prop(p, "service").(string); service != "" {
 			return "(" + serviceDone(service, goods, recipient, coins, p) + ")", nil
 		}
