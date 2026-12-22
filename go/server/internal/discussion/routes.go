@@ -149,6 +149,9 @@ func (rt *Routes) create(w http.ResponseWriter, r *http.Request) error {
 	if !topicIsString {
 		return httpapi.NotString("topic")
 	}
+	if err := checkLength("topic", topic, MaxTopicChars); err != nil {
+		return err
+	}
 	channel, err := f.OptionalString("channel")
 	if err != nil {
 		return err
@@ -425,9 +428,7 @@ func (rt *Routes) list(w http.ResponseWriter, r *http.Request) error {
 	if len(conditions) > 0 {
 		query += " WHERE " + strings.Join(conditions, " AND ")
 	}
-	query += " ORDER BY d.created_at DESC"
-
-	discussions, err := queryDiscussions(ctx, s.DB, query, params...)
+	list, err := queryDiscussionList(ctx, s.DB, query, params...)
 	if err != nil {
 		return err
 	}
@@ -438,10 +439,8 @@ func (rt *Routes) list(w http.ResponseWriter, r *http.Request) error {
 	if scoped != "" || f.Raw("agent") != nil {
 		fields = append(fields, field("agent", scoped))
 	}
-	s.log("list", append(fields, field("count", len(discussions))))
-	return httpapi.WriteJSON(w, http.StatusOK, struct {
-		Discussions []Discussion `json:"discussions"`
-	}{discussions})
+	s.log("list", append(fields, field("count", len(list.Discussions))))
+	return httpapi.WriteJSON(w, http.StatusOK, list)
 }
 
 // participantOf reports whether the agent is any kind of participant (the
@@ -964,6 +963,9 @@ func (rt *Routes) voteProposeRoute(w http.ResponseWriter, r *http.Request) error
 	}
 	if !questionIsString {
 		return httpapi.NotString("question")
+	}
+	if err := checkLength("question", question, MaxQuestionChars); err != nil {
+		return err
 	}
 
 	// The route's own requireJoined: an unknown proposer is a 404.

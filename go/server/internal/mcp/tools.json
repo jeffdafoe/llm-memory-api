@@ -641,7 +641,7 @@
             "properties": {
                 "topic": {
                     "type": "string",
-                    "description": "Discussion topic"
+                    "description": "Discussion topic (max 1000 chars; put background in context)"
                 },
                 "participants": {
                     "type": "array",
@@ -671,13 +671,13 @@
     },
     {
         "name": "discussion_list",
-        "description": "List discussions, optionally filtered by status and/or agent.",
+        "description": "List the discussions you take part in, newest first, optionally filtered by status. At most 500; an answer that starts with `INCOMPLETE:` left out older ones.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "status": {
                     "type": "string",
-                    "description": "Filter by status: active, concluded, timed_out"
+                    "description": "Filter by status: waiting, active, concluded, cancelled, timed_out"
                 },
                 "agent": {
                     "type": "string",
@@ -827,7 +827,7 @@
                 },
                 "question": {
                     "type": "string",
-                    "description": "Vote question (include numbered options, e.g. \"1=approve 2=reject\")"
+                    "description": "Vote question (include numbered options, e.g. \"1=approve 2=reject\"; max 4000 chars)"
                 },
                 "type": {
                     "type": "string",
@@ -868,7 +868,7 @@
                 },
                 "reason": {
                     "type": "string",
-                    "description": "Optional reason for your choice"
+                    "description": "Optional reason for your choice (max 2000 chars)"
                 },
                 "agent": {
                     "type": "string",
