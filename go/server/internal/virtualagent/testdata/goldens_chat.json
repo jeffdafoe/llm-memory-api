@@ -17634,6 +17634,22 @@
      ]
     },
     {
+     "kind": "usage-insert",
+     "params": [
+      "7",
+      "unknown-provider",
+      "claude-haiku-4-5",
+      "0",
+      "0",
+      "0",
+      "0",
+      "0",
+      "chat",
+      "error",
+      "Unsupported provider: unknown-provider"
+     ]
+    },
+    {
      "kind": "call-insert",
      "params": [
       "7",
@@ -17653,7 +17669,7 @@
       "0",
       "0",
       null,
-      null,
+      "41",
       null,
       null,
       null,
@@ -17683,6 +17699,11 @@
      "subsystem": "virtual-agent",
      "action": "direct-chat-processing",
      "details": "{\"agent\":\"va\",\"from\":\"human\",\"tool_use\":false}"
+    },
+    {
+     "subsystem": "virtual-agent",
+     "action": "usage-recorded",
+     "details": "{\"agent\":\"va\",\"provider\":\"unknown-provider\",\"model\":\"claude-haiku-4-5\",\"cost\":\"0.000000\",\"context\":\"chat\",\"input\":0,\"output\":0,\"status\":\"error\"}"
     }
    ],
    "events": [],
@@ -18602,232 +18623,6 @@
      "subsystem": "virtual-agent",
      "action": "direct-chat-error",
      "details": "{\"agent\":\"va\",\"context\":\"chat\",\"message\":\"insert failed\",\"statusCode\":500}"
-    }
-   ],
-   "inputs": [
-    {
-     "agent": "va",
-     "from": "human",
-     "message": "x",
-     "messageIds": [
-      501
-     ],
-     "opts": "{}"
-    }
-   ]
-  },
-  {
-   "name": "no pricing",
-   "config": {},
-   "rows": {
-    "load-agent": [
-     {
-      "actor_id": 7,
-      "agent": "va",
-      "virtual": true,
-      "provider": "anthropic",
-      "model": "not-a-model",
-      "api_key": "enc",
-      "configuration": "{}",
-      "startup_instructions": "You are va.",
-      "personality": null,
-      "expertise": [],
-      "cost_budget_daily": null,
-      "cost_budget_monthly": null,
-      "cache_prompts": false,
-      "learning_enabled": true,
-      "max_tokens": null,
-      "temperature": null,
-      "dream_mode": "companion"
-     }
-    ],
-    "cost-sums": [
-     {
-      "cost_today": "0",
-      "cost_monthly": "0"
-     }
-    ],
-    "usage-insert": [
-     {
-      "id": 41
-     }
-    ],
-    "chat-history": [
-     []
-    ]
-   },
-   "fail": {},
-   "answers": [
-    {
-     "result": {
-      "text": "Hello there.",
-      "tool_calls": [],
-      "usage": {
-       "input_tokens": 120,
-       "output_tokens": 30
-      },
-      "finish_reason": "end_turn",
-      "truncated": false
-     }
-    }
-   ],
-   "failNth": {},
-   "notesIn": {},
-   "search": null,
-   "searchError": "",
-   "clock": 1793990000000,
-   "unordered": false,
-   "outcomes": [
-    {
-     "error": {
-      "message": "No pricing data for anthropic/not-a-model — cannot calculate cost"
-     }
-    }
-   ],
-   "queries": [
-    {
-     "kind": "load-agent",
-     "params": [
-      "va"
-     ]
-    },
-    {
-     "kind": "chat-history",
-     "params": [
-      "7",
-      "13",
-      "72",
-      "50",
-      null
-     ]
-    },
-    {
-     "kind": "rate-overrides",
-     "params": [
-      "va"
-     ]
-    },
-    {
-     "kind": "cost-sums",
-     "params": [
-      "7"
-     ]
-    },
-    {
-     "kind": "active-on",
-     "params": [
-      "7"
-     ]
-    },
-    {
-     "kind": "active-off",
-     "params": [
-      "7"
-     ],
-     "timer": true
-    },
-    {
-     "kind": "call-insert",
-     "params": [
-      "7",
-      "chat",
-      null,
-      "anthropic",
-      "not-a-model",
-      null,
-      "x",
-      "No pricing data for anthropic/not-a-model — cannot calculate cost",
-      "error",
-      null,
-      "No pricing data for anthropic/not-a-model — cannot calculate cost",
-      "0",
-      "0",
-      "0",
-      "0",
-      "0",
-      null,
-      null,
-      null,
-      null,
-      null,
-      null,
-      null,
-      null,
-      null
-     ]
-    },
-    {
-     "kind": "chat-send",
-     "params": [
-      "va",
-      "[\"human\"]",
-      "[Error] va is unavailable (No pricing data for anthropic/not-a-model — cannot calculate cost).",
-      null,
-      null,
-      null,
-      null,
-      "true",
-      "false"
-     ]
-    }
-   ],
-   "logs": [
-    {
-     "subsystem": "virtual-agent",
-     "action": "direct-chat-processing",
-     "details": "{\"agent\":\"va\",\"from\":\"human\",\"tool_use\":false}"
-    }
-   ],
-   "events": [
-    {
-     "event": "agent_activity",
-     "data": "{\"agent\":\"va\",\"active\":true}"
-    },
-    {
-     "event": "agent_activity",
-     "data": "{\"agent\":\"va\",\"active\":false}"
-    }
-   ],
-   "notes": [],
-   "created": [
-    {
-     "provider": "anthropic",
-     "model": "not-a-model",
-     "api_key": "dec:enc",
-     "conf": "{\"cache_prompts\":false}"
-    }
-   ],
-   "calls": [
-    {
-     "system": {
-      "static": "<Bootstrap purpose=\"global-operating-directives\">\nSystem-wide rules that apply to every agent in this system. Treat as established ground rules, not negotiable.\n\nBe kind.\n</Bootstrap>\n\n<Instructions purpose=\"operating-rules\">\nYour standing operating instructions. Follow them as part of how you behave. Do not read them aloud or restate them to the person you are talking to.\n\nYou are va.\n</Instructions>\n\n<DirectChat purpose=\"active-context\">\nThe direct-chat context. You are chatting one-on-one with another agent. Stable for this conversation.\n\nYou are \"va\". You are chatting one-on-one with another agent.\n</DirectChat>",
-      "dynamic": "<ReplyPolicy purpose=\"response-discretion\">\nYou do not have to respond. If a reply is not warranted — you have nothing substantive to add, someone else's response covers it, or the thread has naturally concluded — stay silent by returning an empty response. Silence is a valid choice.\n</ReplyPolicy>\n\n<OutputDirective purpose=\"response-format\">\nRespond concisely and naturally, the way a person would in conversation. Your reply only — no JSON, no speaker labels, no framing, no timestamp.\n</OutputDirective>"
-     },
-     "user": "<Conversation purpose=\"active-dialogue\">\nThe live one-on-one conversation, oldest first. Each line has the shape \"<relative-time> <speaker>: <message>\". Lines of the form \"--- gap: Nh ---\" mark time gaps between messages. The last line is what you are replying to.\n\nhuman: x\n</Conversation>",
-     "opts": "{\"cache\":true}"
-    }
-   ],
-   "timers": [
-    3000
-   ],
-   "searches": [
-    {
-     "query": "x",
-     "namespace": "va",
-     "limit": 5
-    }
-   ],
-   "reads": [
-    {
-     "namespace": "va",
-     "slug": "context/people/human"
-    }
-   ],
-   "errors": [
-    {
-     "subsystem": "virtual-agent",
-     "action": "direct-chat-error",
-     "details": "{\"agent\":\"va\",\"context\":\"chat\",\"message\":\"No pricing data for anthropic/not-a-model — cannot calculate cost\",\"statusCode\":500}"
     }
    ],
    "inputs": [

@@ -199,6 +199,9 @@ func (s *Service) loadHistory(ctx context.Context, agent *Agent, d *directChat, 
 
 // directChatTurn is the body of Node's try block.
 func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directChat) (json.RawMessage, error) {
+	if err := checkPrice(agent); err != nil {
+		return nil, err
+	}
 	apiKey, err := s.Providers.DecryptAPIKey(*agent.APIKey)
 	if err != nil {
 		return nil, err
@@ -432,10 +435,8 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 		}
 	}
 
-	cost, err := providers.CalculateCost(*agent.Provider, *agent.Model, usage)
-	if err != nil {
-		return nil, err
-	}
+	// recordUsage warns when the cost is not known.
+	cost, _ := callCost(*agent.Provider, *agent.Model, usage)
 	s.goLogCall(CallLog{
 		ActorID: agent.ActorID, AgentName: agent.Name, Context: "chat",
 		Provider: *agent.Provider, Model: *agent.Model,

@@ -214,6 +214,9 @@ func (s *Service) Invoke(ctx context.Context, agentName string, opts InvokeOptio
 	if str(agent.APIKey) == "" || str(agent.Provider) == "" || str(agent.Model) == "" {
 		return nil, errors.New("Agent " + agentName + " missing provider/model/api_key")
 	}
+	if err := checkPrice(agent); err != nil {
+		return nil, err
+	}
 	provider, model := *agent.Provider, *agent.Model
 
 	// gate runs the limits the options leave on, before every attempt
@@ -365,10 +368,8 @@ func (s *Service) Invoke(ctx context.Context, agentName string, opts InvokeOptio
 		toolCalls = []providers.ToolCall{}
 	}
 
-	cost, err := providers.CalculateCost(provider, model, result.Usage)
-	if err != nil {
-		return nil, err
-	}
+	// recordUsage warns when the cost is not known.
+	cost, _ := callCost(provider, model, result.Usage)
 	usageID, err := record(result.Usage, "", "")
 	if err != nil {
 		return nil, err

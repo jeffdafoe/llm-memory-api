@@ -719,6 +719,9 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 		return false, nil
 	}
 	provider, model := *agent.Provider, *agent.Model
+	if err := checkPrice(agent); err != nil {
+		return false, err
+	}
 	apiKey, err := s.Providers.DecryptAPIKey(*agent.APIKey)
 	if err != nil {
 		return false, err
@@ -814,10 +817,8 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 	if err != nil {
 		return false, err
 	}
-	cost, err := providers.CalculateCost(provider, model, usage)
-	if err != nil {
-		return false, err
-	}
+	// recordUsage warns when the cost is not known.
+	cost, _ := callCost(provider, model, usage)
 	s.goLogCall(CallLog{
 		ActorID: agent.ActorID, AgentName: agent.Name, Context: "discussion", ContextID: p.discussionID.String(),
 		Provider: provider, Model: model, SystemPrompt: &systemPrompt, UserMessage: userMessage,
