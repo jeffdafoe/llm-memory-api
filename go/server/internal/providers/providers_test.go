@@ -124,7 +124,7 @@ func TestAnthropicThinkingByGeneration(t *testing.T) {
 			t.Errorf("%s xhigh: %v", model, body)
 		}
 	}
-	for _, model := range []string{"claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5", "claude-sonnet-5-6", "claude-fable-5-1", "claude-haiku-5-5"} {
+	for _, model := range []string{"claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5", "claude-sonnet-5-6", "claude-fable-5-1", "claude-fable-5-2", "claude-haiku-5-5"} {
 		body = anthropicBody(t, model, `{"thinking_effort":"off","temperature":0.4}`)
 		if jsonText(body["thinking"]) != `{"type":"adaptive"}` || jsonText(body["output_config"]) != `{"effort":"low"}` || body["temperature"] != nil {
 			t.Errorf("%s stale off: %v", model, body)
@@ -174,7 +174,7 @@ func TestAnthropicRegistryEntries(t *testing.T) {
 			t.Errorf("%s: default effort not an option", m.ID)
 		}
 	}
-	for _, id := range []string{"claude-opus-4-8", "claude-opus-5", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5", "claude-sonnet-5-5", "claude-sonnet-5-6", "claude-fable-5-1", "claude-opus-4-7", "claude-haiku-5-5"} {
+	for _, id := range []string{"claude-opus-4-8", "claude-opus-5", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5", "claude-sonnet-5-5", "claude-sonnet-5-6", "claude-fable-5-1", "claude-fable-5-2", "claude-opus-4-7", "claude-haiku-5-5"} {
 		if capability(anthropicModels.Get(id).Capabilities, "temperature") != nil {
 			t.Errorf("%s must not offer temperature", id)
 		}
@@ -192,6 +192,7 @@ func TestAnthropicRegistryEntries(t *testing.T) {
 func TestAnthropicCost(t *testing.T) {
 	million := 1_000_000.0
 	for model, want := range map[string][4]float64{
+		"claude-fable-5-2":  {8, 40, 10, 0.20},
 		"claude-opus-5-6":   {4, 20, 5, 0.20},
 		"claude-opus-5-5":   {4, 20, 5, 0.20},
 		"claude-sonnet-5-6": {2, 10, 2.50, 0.10},

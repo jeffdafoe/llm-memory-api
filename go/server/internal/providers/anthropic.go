@@ -9,7 +9,8 @@ import (
 // Models that reject temperature/top_p/top_k with a 400.
 var anthropicSamplingRejected = map[string]bool{
 	"claude-opus-4-7": true, "claude-opus-4-8": true, "claude-opus-5": true, "claude-opus-5-5": true, "claude-opus-5-6": true,
-	"claude-sonnet-5": true, "claude-sonnet-5-5": true, "claude-sonnet-5-6": true, "claude-fable-5-1": true, "claude-haiku-5-5": true,
+	"claude-sonnet-5": true, "claude-sonnet-5-5": true, "claude-sonnet-5-6": true,
+	"claude-fable-5-1": true, "claude-fable-5-2": true, "claude-haiku-5-5": true,
 }
 
 // An omitted `thinking` parameter means adaptive thinking on these, so "off"
@@ -21,7 +22,7 @@ var anthropicThinkingOnByDefault = map[string]bool{"claude-opus-5": true, "claud
 // the only control.
 var anthropicThinkingAlwaysOn = map[string]bool{
 	"claude-opus-5-5": true, "claude-opus-5-6": true, "claude-sonnet-5-5": true, "claude-sonnet-5-6": true,
-	"claude-fable-5-1": true, "claude-haiku-5-5": true,
+	"claude-fable-5-1": true, "claude-fable-5-2": true, "claude-haiku-5-5": true,
 }
 
 const anthropicCacheDescription = "Caches the static system prompt and, on tool-use calls, the conversation history across calls. 5-minute TTL, 25% write premium, 90% read discount."
@@ -53,6 +54,13 @@ func anthropicTemperature(description string) Capability {
 const anthropicThinkingTemperatureNote = "Controls randomness. Lower values are more focused and deterministic, higher values are more creative. Ignored when thinking is enabled."
 
 var anthropicModels = Models{
+	{ID: "claude-fable-5-2", Label: "Fable 5.2", APIID: "claude-fable-5-2", ConfigVersion: 1,
+		Pricing: anthropicPricing(8, 40, 10, 0.20),
+		Capabilities: Capabilities{
+			anthropicMaxTokens(),
+			anthropicThinkingEffort(false, "medium", "Thinking is always on for Fable 5.2 and cannot be turned off; Anthropic's own default is \"high\". Requires an Anthropic organization with 30-day data retention; long requests can exceed the request timeout at high effort."),
+			anthropicCachePrompts(),
+		}},
 	{ID: "claude-fable-5-1", Label: "Fable 5.1", APIID: "claude-fable-5-1", ConfigVersion: 1,
 		Pricing: anthropicPricing(10, 50, 12.50, 0.25),
 		Capabilities: Capabilities{
