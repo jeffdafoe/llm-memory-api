@@ -3,6 +3,8 @@ import { ref, computed } from 'vue';
 
 function useChat({ api, showToast }) {
     const chatMessages = ref([]);
+    // True when the server left out older messages that loadChat asked for.
+    const chatCut = ref(false);
     const selectedMessage = ref(null);
     // Set of scene_ids the admin has expanded. Scenes default to collapsed
     // so the top of the chat list isn't a wall of perception/tool-result
@@ -166,6 +168,7 @@ function useChat({ api, showToast }) {
         try {
             const data = await api('/admin/chat', { limit: 100 });
             chatMessages.value = data.messages;
+            chatCut.value = data.truncated === true;
         } catch (err) {
             console.error('Failed to load chat:', err);
         }
@@ -216,7 +219,7 @@ function useChat({ api, showToast }) {
     }
 
     return {
-        chatMessages, selectedMessage,
+        chatMessages, chatCut, selectedMessage,
         chatGroups, expandedScenes, toggleScene, isSceneExpanded,
         loadChat, deleteChat, closeDialogs, copyRefId,
     };

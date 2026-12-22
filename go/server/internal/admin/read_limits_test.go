@@ -116,6 +116,24 @@ func TestMessageListsLeaveAFullAnswerAsItWas(t *testing.T) {
 	}
 }
 
+// The dashboard asks for 501 messages of a discussion, to learn if there are
+// more than the 500 it gets. A discussion of exactly 500 is not cut; one of
+// 501 gives the newest 500 and says so.
+func TestMessageListsTellMoreThanTheMaximumFromExactlyIt(t *testing.T) {
+	for _, c := range commsRoutes {
+		got, body := askComms(t, c, "501", jsutil.Num(501), make([]string, 500))
+		if len(got.Messages) != 500 || strings.Contains(body, "truncated") {
+			t.Errorf("%s of 500: %d messages, truncated %v", c.name, len(got.Messages), got.Truncated)
+		}
+		// The mock's rows are newest first, as the statement orders them, so
+		// the one left out has to be the last.
+		got, _ = askComms(t, c, "501", jsutil.Num(501), make([]string, 501))
+		if len(got.Messages) != 500 || got.Messages[0].ID != "1" || got.Messages[499].ID != "500" || got.Truncated == nil || !*got.Truncated {
+			t.Errorf("%s of 501: %d messages, truncated %v", c.name, len(got.Messages), got.Truncated)
+		}
+	}
+}
+
 // The text of a list stops at its byte budget, inside the row limit.
 func TestMessageListsStopAtTheByteBudget(t *testing.T) {
 	for _, c := range commsRoutes {

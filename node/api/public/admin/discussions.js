@@ -1,11 +1,16 @@
 // discussions.js — Discussions list, detail, chat transcript, create, send, conclude
 import { ref, nextTick } from 'vue';
+import { fetchDiscussionMessages } from './discussion-messages.js';
 
 function useDiscussions({ api, showToast, onEvent }) {
     const discussions = ref([]);
+    // True when the server left out older discussions.
+    const discussionsCut = ref(false);
     const discussionFilter = ref('');
     const selectedDiscussion = ref(null);
     const discussionChat = ref(null);
+    // True when discussionChat does not start at the discussion's first message.
+    const discussionChatCut = ref(false);
 
     // Create discussion form state
     const discussionCreating = ref(false);
@@ -30,6 +35,7 @@ function useDiscussions({ api, showToast, onEvent }) {
             }
             const data = await api('/admin/discussions', body);
             discussions.value = data.discussions;
+            discussionsCut.value = data.truncated === true;
         } catch (err) {
             console.error('Failed to load discussions:', err);
         }
@@ -43,9 +49,10 @@ function useDiscussions({ api, showToast, onEvent }) {
             if (requestId !== currentDiscussionRequest) return;
             selectedDiscussion.value = data;
             // Auto-load transcript
-            const chatData = await api('/admin/chat', { discussion_id: id, limit: 500 });
+            const chat = await fetchDiscussionMessages(api, id);
             if (requestId !== currentDiscussionRequest) return;
-            discussionChat.value = chatData.messages.reverse();
+            discussionChat.value = chat.messages;
+            discussionChatCut.value = chat.cut;
             // Scroll dialog to bottom so chat input is visible
             await nextTick();
             scrollDiscussionToBottom();
@@ -64,8 +71,9 @@ function useDiscussions({ api, showToast, onEvent }) {
 
     async function loadDiscussionChat(id) {
         try {
-            const data = await api('/admin/chat', { discussion_id: id, limit: 500 });
-            discussionChat.value = data.messages.reverse();
+            const chat = await fetchDiscussionMessages(api, id);
+            discussionChat.value = chat.messages;
+            discussionChatCut.value = chat.cut;
             await nextTick();
             scrollDiscussionToBottom();
         } catch (err) {
@@ -177,7 +185,7 @@ function useDiscussions({ api, showToast, onEvent }) {
     }
 
     return {
-        discussions, discussionFilter, selectedDiscussion, discussionChat,
+        discussions, discussionsCut, discussionFilter, selectedDiscussion, discussionChat, discussionChatCut,
         discussionCreating, discussionTopic, discussionParticipants, discussionMode, discussionContext, discussionCreateSaving,
         discussionMessage, discussionSending,
         loadDiscussions, viewDiscussion, loadDiscussionChat,
