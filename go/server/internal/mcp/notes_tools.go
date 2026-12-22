@@ -693,13 +693,14 @@ func (s *Server) grep(ctx context.Context, args *jsutil.Object, c caller) (strin
 	if err != nil {
 		return "", err
 	}
-	results, err := s.Notes.Grep(ctx, in)
+	answer, err := s.Notes.Grep(ctx, in)
 	if err != nil {
 		return "", err
 	}
-	if err := fence.Check(ctx, notes.GrepReadItems(in, results)...); err != nil {
+	if err := fence.Check(ctx, notes.GrepReadItems(in, answer.Results)...); err != nil {
 		return "", err
 	}
+	results := answer.Results
 	if len(results) == 0 {
 		return `No notes matching "` + pattern + `".`, nil
 	}
@@ -725,8 +726,18 @@ func (s *Server) grep(ctx context.Context, args *jsutil.Object, c caller) (strin
 		}
 		sections[i] = b.String()
 	}
-	return strings.Join(sections, "\n\n---\n\n"), nil
+	// The notice goes first, so that a client that cuts a long answer at its
+	// end does not lose it.
+	notice := ""
+	if answer.Truncated {
+		notice = grepTruncatedNotice + "\n\n"
+	}
+	return notice + strings.Join(sections, "\n\n---\n\n"), nil
 }
+
+// grepTruncatedNotice starts a grep answer that stopped at the byte budget
+// (notes.GrepAnswer.Truncated).
+const grepTruncatedNotice = "INCOMPLETE: the matching notes hold more text than one grep reads. The most recently updated notes come first; older notes, or the last lines of the last note, are left out. To see the rest, use a narrower pattern or one namespace."
 
 func (s *Server) readInstructions(ctx context.Context, args *jsutil.Object, c caller) (string, error) {
 	config, found, err := agent.LoadInstructions(ctx, s.DB, c.actorID)

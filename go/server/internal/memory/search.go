@@ -16,7 +16,7 @@ type SearchInput struct {
 	// Namespace "" or "*" searches every namespace the caller may read.
 	Namespace string
 	// Limit is Number(limit) as the caller sent it; NaN when it was not
-	// sent. It becomes max(1, floor(limit) || 5).
+	// sent. It becomes max(1, floor(limit) || 5), at most SearchMaxLimit.
 	Limit float64
 	// LimitErr is the TypeError Number(limit) threw; Search returns it
 	// before any other work, where searchMemory's Math.floor threw.
@@ -119,6 +119,10 @@ func loadSearchConfig(store *config.Store) (searchConfig, error) {
 	return c, firstErr
 }
 
+// SearchMaxLimit is the most notes one search returns (LLM-1437). Each comes
+// with the text of its best chunk.
+const SearchMaxLimit = 100
+
 // maxResults is max(1, floor(limit) || 5).
 func maxResults(limit float64) float64 {
 	return math.Max(1, jsutil.FloorOr(limit, 5))
@@ -172,7 +176,9 @@ func buildScored(in SearchInput, cfg searchConfig, cleaned, vector string) (stri
 	keyword := vector == ""
 	limit := maxResults(in.Limit)
 	// Fetch a larger candidate pool from pgvector, then let the boosts
-	// reorder it before the final trim.
+	// reorder it before the final trim. The pool is sized from the limit asked
+	// for, not from SearchMaxLimit: many chunks of the pool may belong to one
+	// note, so a smaller pool could find fewer notes.
 	poolSize := math.Min(math.Max(limit, jsutil.Round(limit*cfg.poolMultiplier)), 500)
 
 	var params []any
@@ -352,7 +358,7 @@ func buildScored(in SearchInput, cfg searchConfig, cleaned, vector string) (stri
             LIMIT ` + poolIdx
 	}
 
-	finalIdx := add(jsutil.Num(limit))
+	finalIdx := add(jsutil.Num(math.Min(limit, SearchMaxLimit)))
 
 	// Relevance floor on the composite score: below it a hit is dropped
 	// instead of filling the top k. Off at 0.

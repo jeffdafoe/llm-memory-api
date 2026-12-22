@@ -104,14 +104,40 @@ func (r *Row) Delete(name string) {
 // format, which is what node-postgres reads, so each value is parsed from
 // the same text pg-types parsed.
 func Query(ctx context.Context, conn db.DB, sql string, args ...any) ([]Row, error) {
+	out, _, err := QueryLimited(ctx, conn, Limits{}, sql, args...)
+	return out, err
+}
+
+// Limits bounds what QueryLimited keeps. 0 is no limit.
+type Limits struct {
+	Rows int
+	// Bytes bounds the rows' values as JSON, which is nearly all they take in
+	// memory and in the answer (the keys are not counted). The first row is kept whatever its size, so
+	// a large row cannot make an answer empty.
+	Bytes int
+}
+
+// QueryLimited is Query that stops at limits. cut is true when it left out a
+// row that sql returned.
+//
+// The rows arrive from Postgres one at a time, and a row is dropped before
+// the next is read, so the rows past a limit are never in memory together.
+// Close reads what is left of them off the connection, so sql
+// should have a LIMIT of its own (Limits.Rows + 1 is enough to set cut).
+func QueryLimited(ctx context.Context, conn db.DB, limits Limits, sql string, args ...any) (out []Row, cut bool, err error) {
 	rows, err := conn.Query(ctx, sql, append([]any{pgx.QueryResultFormats{pgx.TextFormatCode}}, args...)...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	fields := rows.FieldDescriptions()
-	out := []Row{}
+	out = []Row{}
+	size := 0
 	for rows.Next() {
+		if limits.Rows > 0 && len(out) == limits.Rows {
+			cut = true
+			break
+		}
 		raw := rows.RawValues()
 		row := make(Row, 0, len(fields))
 		for i, fd := range fields {
@@ -121,17 +147,25 @@ func Query(ctx context.Context, conn db.DB, sql string, args ...any) ([]Row, err
 			} else {
 				v, err = Parse(fd.DataTypeOID, string(raw[i]))
 				if err != nil {
-					return nil, fmt.Errorf("column %s: %w", fd.Name, err)
+					return nil, false, fmt.Errorf("column %s: %w", fd.Name, err)
 				}
 			}
 			row.Set(fd.Name, v)
+			size += len(v)
+		}
+		if limits.Bytes > 0 && len(out) > 0 && size > limits.Bytes {
+			cut = true
+			break
 		}
 		out = append(out, row)
 	}
+	// Closed before Err, because after a cut it is Close that reads the rest
+	// of the result, and an error can still arrive in it.
+	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return out, nil
+	return out, cut, nil
 }
 
 // QueryOne is Query for a statement that returns at most one row; ok is

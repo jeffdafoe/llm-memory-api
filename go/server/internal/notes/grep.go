@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsregex"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
@@ -100,6 +101,42 @@ func grepLimit(raw json.RawMessage) (jsutil.Number, error) {
 	return jsutil.Num(n), nil
 }
 
+// grepByteBudget bounds what one grep holds (LLM-1437): the text of the notes
+// it reads, and again the lines it returns. grepMaxLimit notes of the largest
+// size (note_maximum_size, 500 KB) are 50 MB. 8 MiB holds the default 20
+// notes at 400 KB each, so an ordinary grep does not meet it.
+const grepByteBudget = 8 * 1024 * 1024
+
+// grepLineCost is what a returned line costs on top of its text: its
+// GrepLine in memory and its keys in the JSON. Without it, a note of very
+// short lines would give an answer many times its own size.
+const grepLineCost = 64
+
+// lineCost is what a returned line takes in the answer: its text as JSON
+// writes it, where a control character is six bytes, plus grepLineCost.
+func lineCost(line string) int {
+	n := grepLineCost
+	for _, r := range line {
+		switch {
+		case r < 0x20, r == 0x2028, r == 0x2029:
+			n += len(`\u0001`)
+		case r == '"', r == '\\':
+			n += 2
+		default:
+			n += utf8.RuneLen(r)
+		}
+	}
+	return n
+}
+
+// GrepAnswer is what a grep found. Truncated is set when grepByteBudget left
+// out notes (the ones updated longest ago) or lines of the last note; a full
+// answer has no such key in its JSON.
+type GrepAnswer struct {
+	Results   []GrepResult `json:"results"`
+	Truncated bool         `json:"truncated,omitempty"`
+}
+
 // likeEscaper escapes LIKE's wildcards and its escape character (a
 // backslash, Postgres's default), so a substring pattern matches literally
 // (LLM-1284). Before, "_" matched any character and "%" any run, so a
@@ -111,40 +148,41 @@ var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 // themselves; or ~* for a regex), then each note's lines are matched with JavaScript's
 // rules (a lowercase substring test, or the regex with the i flag) and
 // returned with their context. A regex is refused when it is over 200
-// characters, invalid in JavaScript, or flagged by the safe-regex check.
-func (s *Service) Grep(ctx context.Context, in GrepInput) ([]GrepResult, error) {
+// characters, invalid in JavaScript, or flagged by the safe-regex check. It
+// stops at grepByteBudget and says so (GrepAnswer.Truncated).
+func (s *Service) Grep(ctx context.Context, in GrepInput) (GrepAnswer, error) {
 	if in.Pattern == "" {
-		return nil, badRequest("Required field: pattern")
+		return GrepAnswer{}, badRequest("Required field: pattern")
 	}
 	before, err := contextLines(in.ContextBefore, in.Context, "context_before")
 	if err != nil {
-		return nil, err
+		return GrepAnswer{}, err
 	}
 	after, err := contextLines(in.ContextAfter, in.Context, "context_after")
 	if err != nil {
-		return nil, err
+		return GrepAnswer{}, err
 	}
 	limit, err := grepLimit(in.Limit)
 	if err != nil {
-		return nil, err
+		return GrepAnswer{}, err
 	}
 
 	var match func(string) (bool, error)
 	sqlPattern, op := "%"+likeEscaper.Replace(in.Pattern)+"%", "ILIKE"
 	if in.Regex {
 		if jsutil.UTF16Len(in.Pattern) > grepRegexMaxLength {
-			return nil, badRequest(fmt.Sprintf("regex pattern exceeds %d characters", grepRegexMaxLength))
+			return GrepAnswer{}, badRequest(fmt.Sprintf("regex pattern exceeds %d characters", grepRegexMaxLength))
 		}
 		parsed, err := jsregex.Parse(in.Pattern)
 		if err != nil {
-			return nil, badRequest("Invalid regex pattern: " + err.Error())
+			return GrepAnswer{}, badRequest("Invalid regex pattern: " + err.Error())
 		}
 		if !parsed.Safe() {
-			return nil, badRequest("regex pattern rejected by safety check (possible catastrophic backtracking). Simplify the pattern or use substring mode.")
+			return GrepAnswer{}, badRequest("regex pattern rejected by safety check (possible catastrophic backtracking). Simplify the pattern or use substring mode.")
 		}
 		re, err := jsregex.CompileIgnoreCase(in.Pattern)
 		if err != nil {
-			return nil, err
+			return GrepAnswer{}, err
 		}
 		budget := jsregex.NewBudget(ctx, grepMatchSteps)
 		match = func(line string) (bool, error) { return re.MatchString(line, budget) }
@@ -190,29 +228,39 @@ func (s *Service) Grep(ctx context.Context, in GrepInput) ([]GrepResult, error) 
 
 	rows, err := s.DB.Query(ctx, sql, params...)
 	if err != nil {
-		return nil, err
+		return GrepAnswer{}, err
 	}
 	type doc struct {
 		namespace, slug, content string
 		title                    *string
 	}
 	var docs []doc
+	answer := GrepAnswer{Results: []GrepResult{}}
+	loaded := 0
 	for rows.Next() {
 		var d doc
 		var id int
 		var updated any
 		if err := rows.Scan(&id, &d.namespace, &d.slug, &d.title, &d.content, &updated); err != nil {
 			rows.Close()
-			return nil, err
+			return GrepAnswer{}, err
+		}
+		// The first note is read whatever its size, so a large note cannot
+		// make the answer empty. Close reads the rows left over without
+		// keeping them.
+		loaded += len(d.content)
+		if len(docs) > 0 && loaded > grepByteBudget {
+			answer.Truncated = true
+			break
 		}
 		docs = append(docs, d)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return GrepAnswer{}, err
 	}
 
-	results := []GrepResult{}
+	written := 0
 	for _, d := range docs {
 		lines := strings.Split(d.content, "\n")
 		matched := make([]bool, len(lines))
@@ -220,7 +268,7 @@ func (s *Service) Grep(ctx context.Context, in GrepInput) ([]GrepResult, error) 
 		for i, line := range lines {
 			ok, err := match(line)
 			if err != nil {
-				return nil, err
+				return GrepAnswer{}, err
 			}
 			if ok {
 				matched[i] = true
@@ -239,16 +287,29 @@ func (s *Service) Grep(ctx context.Context, in GrepInput) ([]GrepResult, error) 
 		}
 		out := GrepResult{Namespace: d.namespace, Slug: d.slug, Title: d.title, MatchCount: count, Matches: []GrepLine{}}
 		prev := -1
+		full := false
 		for i := range lines {
 			if !shown[i] {
 				continue
 			}
+			// The answer's first line is kept whatever its size. A later note
+			// may be listed with its match count and no lines.
+			first := written == 0
+			written += lineCost(lines[i])
+			if !first && written > grepByteBudget {
+				full = true
+				break
+			}
 			out.Matches = append(out.Matches, GrepLine{LineNumber: i + 1, Line: lines[i], IsMatch: matched[i], NewBlock: prev != -1 && i > prev+1})
 			prev = i
 		}
-		results = append(results, out)
+		answer.Results = append(answer.Results, out)
+		if full {
+			answer.Truncated = true
+			break
+		}
 	}
-	return results, nil
+	return answer, nil
 }
 
 func nonNil(s []string) []string {
