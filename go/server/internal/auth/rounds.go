@@ -1,9 +1,9 @@
-//go:build !race
+//go:build !fewrounds
 
 package auth
 
-// The PBKDF2 round counts of the real server. rounds_race.go has the ones of
-// a race-detector build; Go compiles exactly one of the two files.
+// The PBKDF2 round counts of the real server. rounds_few.go has the ones of
+// a test run with -tags fewrounds; Go compiles exactly one of the two files.
 const (
 	// pbkdf2Iterations is the count every stored session token and API key
 	// hash was made with. Changing it breaks every existing one.

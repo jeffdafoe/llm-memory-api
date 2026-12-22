@@ -34,7 +34,16 @@ const (
 	// templateLock is the advisory lock a process holds while it makes a
 	// template, so that two do not make the same one. Any fixed number does.
 	templateLock = 1468
+
+	// templateTimeout is the longest that making a template may take, with
+	// the wait for another process that makes one. It is a few seconds of
+	// work on a slow PC.
+	templateTimeout = 2 * time.Minute
 )
+
+// templateClock gives the day for a template's name. A variable so that a
+// test can hold it still.
+var templateClock = time.Now
 
 // schemaFiles holds the text of each part that RealSchema read from a file and
 // TextEmbeddings changed: the parts a template may hold. A sync.Map is a map
@@ -76,7 +85,7 @@ func createFromTemplate(t *testing.T, ctx context.Context, admin *pgx.Conn, url,
 	// More than one try, because at midnight another process can drop the
 	// template between makeTemplate and the copy.
 	for try := 0; ; try++ {
-		template := templateName(time.Now(), createOptions, files)
+		template := templateName(templateClock(), createOptions, files)
 		_, err := admin.Exec(ctx, "CREATE DATABASE "+name+" TEMPLATE "+template)
 		if err == nil {
 			return
@@ -86,8 +95,13 @@ func createFromTemplate(t *testing.T, ctx context.Context, admin *pgx.Conn, url,
 		if try == 3 || !errors.As(err, &pgErr) || pgErr.Code != "3D000" {
 			t.Fatalf("testutil: copy the template database: %v", err)
 		}
-		if err := makeTemplate(ctx, admin, url, template, createOptions, files); err != nil {
-			t.Fatalf("testutil: make the template database: %v", err)
+		// When the time is up, pgx closes the connection, which also gives
+		// up the wait for the lock.
+		makeCtx, cancel := context.WithTimeout(ctx, templateTimeout)
+		err = makeTemplate(makeCtx, admin, url, template, createOptions, files)
+		cancel()
+		if err != nil {
+			t.Fatalf("testutil: make the template database %s: %v", template, err)
 		}
 	}
 }
@@ -105,7 +119,7 @@ func makeTemplate(ctx context.Context, admin *pgx.Conn, url, template, createOpt
 	}
 	exec(admin, fmt.Sprintf("SELECT pg_advisory_lock(%d)", templateLock))
 	if err != nil {
-		return err
+		return fmt.Errorf("wait for the lock: %w", err)
 	}
 	// The lock belongs to the connection, and every other process waits for
 	// it, so it is given back on every way out.
@@ -118,7 +132,7 @@ func makeTemplate(ctx context.Context, admin *pgx.Conn, url, template, createOpt
 	if exists {
 		return nil
 	}
-	dropOldTemplates(ctx, admin, time.Now())
+	dropOldTemplates(ctx, admin, templateClock())
 
 	loading := template + "_loading"
 	exec(admin, "DROP DATABASE IF EXISTS "+loading+" WITH (FORCE)")

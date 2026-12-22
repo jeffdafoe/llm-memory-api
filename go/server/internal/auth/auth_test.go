@@ -31,11 +31,11 @@ const (
 )
 
 // vectorStored is the hash a sessions row holds for vectorToken: vectorHash,
-// except in a race build, which hashes with fewer rounds (rounds_race.go).
+// except with -tags fewrounds, which hashes with fewer rounds (rounds_few.go).
 var vectorStored, _ = Hash(vectorToken, vectorSalt)
 
 func TestHashMatchesNode(t *testing.T) {
-	// The count is written out, so this holds in a race build too.
+	// The count is written out, so this holds with fewrounds too.
 	// TestRealRounds checks that Hash uses it.
 	got, err := derive(vectorToken, vectorSalt, 100000)
 	if err != nil || hex.EncodeToString(got) != vectorHash {

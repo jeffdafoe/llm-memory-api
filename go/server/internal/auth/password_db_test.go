@@ -14,8 +14,8 @@ import (
 
 const dbPassword = "chosen long ago"
 
-// newHashPrefix starts every password hash made now: the round count, which a
-// race build lowers (rounds_race.go).
+// newHashPrefix starts every password hash made now: the round count, which
+// -tags fewrounds lowers (rounds_few.go).
 var newHashPrefix = strconv.Itoa(passwordIterations) + ":"
 
 // oldAccount is an account from before passwords had their own setting.

@@ -20,6 +20,14 @@ func newSchemaFile() string {
 	return file
 }
 
+// holdTheDay keeps the templates' clock still, so that midnight cannot come
+// between two steps of a test.
+func holdTheDay(t *testing.T) {
+	now := time.Now().UTC()
+	templateClock = func() time.Time { return now }
+	t.Cleanup(func() { templateClock = time.Now })
+}
+
 func queryInt(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) int {
 	t.Helper()
 	var n int
@@ -47,6 +55,7 @@ func TestScratchDBsFromOneTemplateAreApart(t *testing.T) {
 // Tests that need the same new template at the same time all get a copy, and
 // the template is made once.
 func TestScratchDBTemplateIsMadeOnce(t *testing.T) {
+	holdTheDay(t)
 	file := newSchemaFile()
 	t.Run("at once", func(t *testing.T) {
 		for i := 0; i < 6; i++ {
@@ -59,7 +68,7 @@ func TestScratchDBTemplateIsMadeOnce(t *testing.T) {
 		}
 	})
 	pool := ScratchDB(t, file)
-	name := templateName(time.Now(), "", []string{file})
+	name := templateName(templateClock(), "", []string{file})
 	if n := queryInt(t, pool, "SELECT count(*) FROM pg_database WHERE starts_with(datname, $1)", name); n != 1 {
 		t.Fatalf("%d databases named %s", n, name)
 	}
@@ -86,6 +95,7 @@ func TestScratchDBICUKeepsItsCollation(t *testing.T) {
 // A template from before yesterday goes when a new one is made; yesterday's
 // stays. One that a stopped process left half loaded is not used.
 func TestOldTemplatesAreDropped(t *testing.T) {
+	holdTheDay(t)
 	file := newSchemaFile()
 	pool := ScratchDB(t, "SELECT 1")
 	ctx := context.Background()
@@ -94,9 +104,9 @@ func TestOldTemplatesAreDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer admin.Close(ctx)
-	old := templateName(time.Now().AddDate(0, 0, -3), "", []string{file})
-	yesterday := templateName(time.Now().AddDate(0, 0, -1), "", []string{file})
-	halfway := templateName(time.Now(), "", []string{file}) + "_loading"
+	old := templateName(templateClock().AddDate(0, 0, -3), "", []string{file})
+	yesterday := templateName(templateClock().AddDate(0, 0, -1), "", []string{file})
+	halfway := templateName(templateClock(), "", []string{file}) + "_loading"
 	defer admin.Exec(ctx, "DROP DATABASE IF EXISTS "+yesterday)
 	for _, name := range []string{old, yesterday, halfway} {
 		if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
@@ -125,7 +135,7 @@ func TestFailedTemplateLoad(t *testing.T) {
 	}
 	defer admin.Close(ctx)
 	bad := []string{fmt.Sprintf("-- bad_up.sql\nSELECT nothing_%d()", rand.Uint64())}
-	name := templateName(time.Now(), "", bad)
+	name := templateName(templateClock(), "", bad)
 	if err := makeTemplate(ctx, admin, os.Getenv(PGURLVar), name, "", bad); err == nil || !strings.Contains(err.Error(), "bad_up.sql") {
 		t.Errorf("error %v", err)
 	}
@@ -139,5 +149,38 @@ func TestFailedTemplateLoad(t *testing.T) {
 	}
 	if exists || locked {
 		t.Errorf("left behind: template %v, lock %v", exists, locked)
+	}
+}
+
+// A process that cannot get the lock gives up when its time is up.
+func TestTemplateLockWaitEnds(t *testing.T) {
+	pool := ScratchDB(t, "SELECT 1")
+	ctx := context.Background()
+	var conns [2]*pgx.Conn
+	for i := range conns {
+		conn, err := pgx.Connect(ctx, os.Getenv(PGURLVar))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close(ctx)
+		conns[i] = conn
+	}
+	if _, err := conns[0].Exec(ctx, "SELECT pg_advisory_lock($1)", templateLock); err != nil {
+		t.Fatal(err)
+	}
+	file := []string{newSchemaFile()}
+	name := templateName(time.Now(), "", file)
+	short, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := makeTemplate(short, conns[1], os.Getenv(PGURLVar), name, "", file)
+	if err == nil || !strings.Contains(err.Error(), "wait for the lock") {
+		t.Errorf("error %v", err)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("gave up only after %v", took)
+	}
+	if n := queryInt(t, pool, "SELECT count(*) FROM pg_database WHERE datname = $1", name); n != 0 {
+		t.Error("the template was made without the lock")
 	}
 }
