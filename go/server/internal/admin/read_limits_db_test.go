@@ -121,8 +121,8 @@ func TestAdminListLimitsInPostgres(t *testing.T) {
 	}
 }
 
-// A mail list stops at its byte budget, newest first, and leaves the
-// connection usable for the next statement.
+// A mail list stops at its byte budget, newest first, and the lists after it
+// still work.
 func TestMailListByteBudgetInPostgres(t *testing.T) {
 	pool, list := listFixture(t)
 	if _, err := pool.Exec(context.Background(), `INSERT INTO mail (from_actor_id, to_actor_id, subject, body, sent_at)

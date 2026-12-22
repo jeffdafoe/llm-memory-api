@@ -9,7 +9,7 @@ import (
 )
 
 // A grep over more note text than its budget reads the newest notes, says
-// that it stopped, and leaves the connection usable (LLM-1437).
+// that it stopped, and the greps after it still work (LLM-1437).
 // testutil.ScratchDB says when this runs.
 func TestGrepByteBudgetInPostgres(t *testing.T) {
 	pool := testutil.ScratchDB(t, testutil.TextEmbeddings(t, testutil.RealSchema(t))...)

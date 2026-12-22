@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsregex"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
@@ -110,6 +111,23 @@ const grepByteBudget = 8 * 1024 * 1024
 // GrepLine in memory and its keys in the JSON. Without it, a note of very
 // short lines would give an answer many times its own size.
 const grepLineCost = 64
+
+// lineCost is what a returned line takes in the answer: its text as JSON
+// writes it, where a control character is six bytes, plus grepLineCost.
+func lineCost(line string) int {
+	n := grepLineCost
+	for _, r := range line {
+		switch {
+		case r < 0x20, r == 0x2028, r == 0x2029:
+			n += len(`\u0001`)
+		case r == '"', r == '\\':
+			n += 2
+		default:
+			n += utf8.RuneLen(r)
+		}
+	}
+	return n
+}
 
 // GrepAnswer is what a grep found. Truncated is set when grepByteBudget left
 // out notes (the ones updated longest ago) or lines of the last note; a full
@@ -274,8 +292,11 @@ func (s *Service) Grep(ctx context.Context, in GrepInput) (GrepAnswer, error) {
 			if !shown[i] {
 				continue
 			}
-			written += len(lines[i]) + grepLineCost
-			if len(out.Matches) > 0 && written > grepByteBudget {
+			// The answer's first line is kept whatever its size. A later note
+			// may be listed with its match count and no lines.
+			first := written == 0
+			written += lineCost(lines[i])
+			if !first && written > grepByteBudget {
 				full = true
 				break
 			}

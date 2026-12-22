@@ -83,6 +83,34 @@ func TestGrepStopsWritingAtTheByteBudget(t *testing.T) {
 	}
 }
 
+// The budget counts a line as JSON writes it: a control character, which a
+// REST save keeps, is one byte in the note and six in the answer.
+func TestGrepCountsTheEscapedLines(t *testing.T) {
+	note := "a" + strings.Repeat("\x01", 500_000)
+	got, body := grepNotes(t, note, note, note)
+	if len(body) > testGrepBudget || got.Truncated == nil || !*got.Truncated {
+		t.Errorf("%d bytes, truncated %v", len(body), got.Truncated)
+	}
+	// The note whose line did not fit is still named, with its count.
+	if n := len(got.Results); n != 3 || got.Results[2].MatchCount != 1 || len(got.Results[2].Matches) != 0 {
+		t.Errorf("%d notes", n)
+	}
+}
+
+// Notes that fill the read budget exactly go over the budget for the answer
+// by the cost of their lines; the last line is then left out and marked.
+func TestGrepStopsAtTheBudgetBetweenNotes(t *testing.T) {
+	contents := make([]string, 17)
+	for i := range contents {
+		contents[i] = "a" + strings.Repeat("x", 511_999)
+	}
+	contents[16] = "a" + strings.Repeat("x", testGrepBudget-16*512_000-1)
+	got, _ := grepNotes(t, contents...)
+	if len(got.Results) != 17 || len(got.Results[16].Matches) != 0 || got.Truncated == nil || !*got.Truncated {
+		t.Errorf("%d notes, truncated %v", len(got.Results), got.Truncated)
+	}
+}
+
 // One note larger than the budget is still searched: a grep always reads
 // one, so it cannot come back empty because of a note's size.
 func TestGrepAlwaysReadsOneNote(t *testing.T) {

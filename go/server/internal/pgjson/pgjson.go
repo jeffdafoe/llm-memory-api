@@ -111,8 +111,8 @@ func Query(ctx context.Context, conn db.DB, sql string, args ...any) ([]Row, err
 // Limits bounds what QueryLimited keeps. 0 is no limit.
 type Limits struct {
 	Rows int
-	// Bytes bounds the rows' values as JSON, which is what they take in
-	// memory and in the answer. The first row is kept whatever its size, so
+	// Bytes bounds the rows' values as JSON, which is nearly all they take in
+	// memory and in the answer (the keys are not counted). The first row is kept whatever its size, so
 	// a large row cannot make an answer empty.
 	Bytes int
 }
@@ -122,7 +122,7 @@ type Limits struct {
 //
 // The rows arrive from Postgres one at a time, and a row is dropped before
 // the next is read, so the rows past a limit are never in memory together.
-// The deferred Close reads what is left of them off the connection, so sql
+// Close reads what is left of them off the connection, so sql
 // should have a LIMIT of its own (Limits.Rows + 1 is enough to set cut).
 func QueryLimited(ctx context.Context, conn db.DB, limits Limits, sql string, args ...any) (out []Row, cut bool, err error) {
 	rows, err := conn.Query(ctx, sql, append([]any{pgx.QueryResultFormats{pgx.TextFormatCode}}, args...)...)
@@ -159,6 +159,9 @@ func QueryLimited(ctx context.Context, conn db.DB, limits Limits, sql string, ar
 		}
 		out = append(out, row)
 	}
+	// Closed before Err, because after a cut it is Close that reads the rest
+	// of the result, and an error can still arrive in it.
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, false, err
 	}
