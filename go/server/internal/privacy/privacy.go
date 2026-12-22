@@ -68,8 +68,8 @@ var scriptKeys = map[string]bool{
 }
 
 // cappedKeys are the keys whose readers take at most six digits: the two
-// script keys (read_days) and the cleanup job's LLM-1024 and LLM-1306 keys
-// (cleanup.retentionDays). The older keys are read with Node's parseInt and
+// script keys (read_days) and the cleanup job's LLM-1024, LLM-1306 and
+// LLM-1464 keys (cleanup.retentionDays). The older keys are read with Node's parseInt and
 // have no cap.
 var cappedKeys = map[string]bool{
 	"request_log_retention_days":            true,
@@ -79,6 +79,9 @@ var cappedKeys = map[string]bool{
 	"error_log_retention_days":              true,
 	"mail_retention_days":                   true,
 	"mail_unread_retention_days":            true,
+	"chat_retention_days":                   true,
+	"chat_unread_retention_days":            true,
+	"discussion_retention_days":             true,
 }
 
 var (
