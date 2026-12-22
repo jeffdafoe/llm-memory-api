@@ -54,12 +54,14 @@ func slotOwnerRows(agents map[string]slotAgent) map[string]json.RawMessage {
 	return rows
 }
 
-// setMaxInFlight gives an agent its own max_in_flight.
-func setMaxInFlight(s *Service, agent string, n float64) {
-	if s.overrideCache == nil {
-		s.overrideCache = map[string]overrideEntry{}
+// setMaxInFlight gives an agent its own max_in_flight, in its configuration.
+// Call it before the agent's first call: the service caches what it read.
+func setMaxInFlight(s *Service, agent string, n int) {
+	rows := s.DB.(fakeDB).r.sc.RowsBy
+	if rows["rate-overrides"] == nil {
+		rows["rate-overrides"] = map[string]json.RawMessage{}
 	}
-	s.overrideCache[agent] = overrideEntry{at: s.nowMs(), overrides: &rateOverrides{maxInFlight: &n}}
+	rows["rate-overrides"][agent] = json.RawMessage(fmt.Sprintf(`[{"configuration":"{\"max_in_flight\":%d}"}]`, n))
 }
 
 // admitAll starts up to n calls of an agent and returns those let through.
@@ -247,7 +249,7 @@ func TestOwnerLimitBoundsMaxInFlight(t *testing.T) {
 		{"set", "8", 8}, {"lower", "3", 3}, {"zero", "0", 1}, {"garbage", "x", defaultOwnerMaxInFlight},
 	} {
 		s := ownerService(t, map[string]slotAgent{"va": {id: 7, creator: 40}}, map[string]string{"virtual_agent_owner_max_in_flight": c.setting})
-		setMaxInFlight(s, "va", 1e6)
+		setMaxInFlight(s, "va", 1000000)
 		held := admitAll(t, s, "va", 40)
 		if len(held) != c.want {
 			t.Errorf("%s: %d calls at once, want %d", c.name, len(held), c.want)
