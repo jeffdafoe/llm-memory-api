@@ -185,10 +185,10 @@ func TestDiscussionListLimitsInPostgres(t *testing.T) {
 
 // The dashboard's mail and discussions stop at their byte budgets, each with
 // its own key, and the queries after the two cut ones still work: all of it
-// in one answer.
+// in one answer. A cut list does not change the counts of the tiles.
 func TestDashboardByteBudgetsInPostgres(t *testing.T) {
 	pool, list := listFixture(t)
-	want := func(mail, discussions int, truncated string) {
+	want := func(mail, discussions int, truncated, allMail, allDiscussions string) {
 		t.Helper()
 		var got map[string]json.RawMessage
 		if _, _, err := list(func(rt *ContentRoutes, w http.ResponseWriter, r *http.Request) error {
@@ -211,18 +211,22 @@ func TestDashboardByteBudgetsInPostgres(t *testing.T) {
 		if m, d := string(got["mail_truncated"]), string(got["discussions_truncated"]); m != truncated || d != truncated {
 			t.Errorf("mail_truncated %q, discussions_truncated %q; want %q", m, d, truncated)
 		}
+		// Every mail here is unread and every discussion is active.
+		if u, m, d := string(got["unread_mail_count"]), string(got["total_mail_count"]), string(got["active_discussion_count"]); u != allMail || m != allMail || d != allDiscussions {
+			t.Errorf("%s unread of %s mails, %s active discussions; want %s, %s, %s", u, m, d, allMail, allMail, allDiscussions)
+		}
 		if string(got["error_count_24h"]) != "600" {
 			t.Errorf("error_count_24h %s, want 600", got["error_count_24h"])
 		}
 	}
-	want(15, 1, "")
+	want(15, 1, "", "600", "1")
 	if _, err := pool.Exec(context.Background(), `INSERT INTO mail (from_actor_id, to_actor_id, subject, body, sent_at)
         SELECT id, id, 'big', repeat('x', 1024 * 1024), NOW() + i * INTERVAL '1 minute' FROM actors, generate_series(1, 20) i WHERE name = 'owner';
         INSERT INTO discussions (id, topic, created_by_actor_id, created_at)
         SELECT 1000 + i, repeat('x', 512 * 1024), id, NOW() + i * INTERVAL '1 minute' FROM actors, generate_series(1, 5) i WHERE name = 'owner'`); err != nil {
 		t.Fatal(err)
 	}
-	want(7, 3, "true")
+	want(7, 3, "true", "620", "6")
 }
 
 // The dashboard's tiles count every unread mail, every mail and every active
