@@ -204,6 +204,17 @@ func TestNarrateServiceDone(t *testing.T) {
 	}
 }
 
+// The payload is the text that the engine's own test wants for this row
+// (TestWrightJobDone_Records in salem engine/sim/wright_records_test.go), so change both.
+// The owner had 9 of the 16 coins: the row has the price agreed.
+func TestNarrateServiceDone_EngineRow(t *testing.T) {
+	const payload = `{"amount":16,"item":"business_repair","qty":1,"recipient":"Ezekiel Crane","recipient_actor_id":"ezekiel","service":"wright_work"}`
+	want := "(finished the business repair for Ezekiel Crane, at an agreed price of 16 coins)"
+	if got := narrate(t, `{"kind":"delivered","payload":`+payload+`}`); got != want {
+		t.Errorf("got %q\nwant %q", got, want)
+	}
+}
+
 func TestUnmappedKindLoggedOnce(t *testing.T) {
 	var logged []string
 	u := &UnmappedKinds{Log: func(kind string) { logged = append(logged, kind) }}
