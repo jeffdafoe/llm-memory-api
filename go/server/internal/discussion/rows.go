@@ -82,10 +82,16 @@ func queryDiscussions(ctx context.Context, conn db.DB, sql string, args ...any) 
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Discussion, error) {
-		var name string
-		d, err := scanDiscussionRow(row, &name)
-		return Discussion{DiscussionRow: d, CreatedBy: &name}, err
+		return scanNamedDiscussion(row)
 	})
+}
+
+// scanNamedDiscussion scans discussionColumns and the creator name, which is
+// NULL when the statement keeps a discussion whose creator is gone.
+func scanNamedDiscussion(row pgx.Row) (Discussion, error) {
+	var name *string
+	d, err := scanDiscussionRow(row, &name)
+	return Discussion{DiscussionRow: d, CreatedBy: name}, err
 }
 
 // VoteRow is a discussion_votes row (`v.*`).

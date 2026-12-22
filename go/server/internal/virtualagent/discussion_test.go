@@ -344,6 +344,39 @@ func TestRefusedBallotWritesNothing(t *testing.T) {
 	}
 }
 
+// A reason of any length still gives a ballot, so the vote does not wait for
+// it: the ballot holds the first part and the discussion gets all of it.
+func TestLongBallotReasonIsCut(t *testing.T) {
+	for _, length := range []int{discussion.MaxReasonChars, discussion.MaxReasonChars + 1, 50000} {
+		var sc *discussionScenario
+		for _, c := range loadDiscussionGoldens(t).Scenarios {
+			if c.Name == "vote valid" {
+				sc = &c
+				break
+			}
+		}
+		if sc == nil {
+			t.Fatal("scenario missing")
+		}
+		reason := strings.Repeat("x", length)
+		sc.Answers[0].Result = json.RawMessage(strings.Replace(string(sc.Answers[0].Result), "Pies sell.", reason, 1))
+		s, r := newDiscussionService(t, sc)
+		if err := s.HandleVirtualAgent(context.Background(), json.RawMessage(sc.Payloads[0]), system.Meta{}); err != nil {
+			t.Fatal(err)
+		}
+		ballots, evaluated, posted := queriesOf(r, "ballot-insert"), queriesOf(r, "evaluate-vote"), queriesOf(r, "chat-send")
+		if len(ballots) == 0 || len(evaluated) != len(ballots) || len(posted) != len(ballots) {
+			t.Fatalf("%d characters: %d ballots, %d evaluations, %d posts", length, len(ballots), len(evaluated), len(posted))
+		}
+		if got := *ballots[0].Params[3]; got != discussion.CutReason(reason) {
+			t.Errorf("%d characters: the ballot holds %d", length, len(got))
+		}
+		if got := *posted[0].Params[3]; got != reason {
+			t.Errorf("%d characters: the discussion got %d", length, len(got))
+		}
+	}
+}
+
 // leavesDuringCall has one agent leave while its reply is generated.
 type leavesDuringCall struct {
 	Discussions
