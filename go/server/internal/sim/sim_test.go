@@ -66,6 +66,7 @@ func TestNarrateEvent(t *testing.T) {
 		{`{"kind":"labored","payload":{"employer":"Hannah","amount":5,"reward_items":"porridge"}}`, "(earned 5 coins working for Hannah)"},
 		{`{"kind":"labored","payload":{"employer":"Hannah","amount":5,"reward_items":[{"item":"","qty":1},{"item":"porridge","qty":0},{"item":"porridge","qty":"x"}]}}`, "(earned 5 coins working for Hannah)"},
 		{`{"kind":"labored","payload":{"employer":"Hannah","amount":0,"reward_items":[{"item":"","qty":1},{"item":"porridge","qty":1}]}}`, "(earned porridge working for Hannah)"},
+		{`{"kind":"labored","payload":{"employer":"Hannah","amount":0,"reward_items":[{"item":{"toString":1},"qty":1},{"item":"porridge","qty":1}]}}`, "(earned porridge working for Hannah)"},
 		{`{"kind":"offered","payload":{}}`, ""},
 		{`{"kind":"declined","payload":{}}`, ""},
 		{`{"kind":"countered","payload":{}}`, ""},
@@ -111,6 +112,70 @@ func TestNarrateEvent(t *testing.T) {
 		if got := narrate(t, c.event); got != c.want {
 			t.Errorf("%s:\n got %q\nwant %q", c.event, got, c.want)
 		}
+	}
+}
+
+// The payloads are the ones the salem engine writes: a pay-ledger settlement
+// (handlePayResolvedActionLog in cascade/action_log.go; "for" is always there and
+// empty for a gift), a bare payment (handlePaidActionLog, which leaves out an
+// empty "for"), the town rate, and a payment the court ordered.
+func TestNarratePaidShapes(t *testing.T) {
+	cases := []struct{ name, event, want string }{
+		{"coins only",
+			`{"kind":"paid","payload":{"recipient":"John Ellis","recipient_actor_id":"a1","amount":4,"for":"2x stew","ledger_id":812,"consume_now":true}}`,
+			"(paid John Ellis 4 coins for 2x stew)"},
+		{"coins with goods",
+			`{"kind":"paid","payload":{"recipient":"John Ellis","recipient_actor_id":"a1","amount":3,"for":"stew","pay_items":[{"item":"iron","qty":1}],"ledger_id":813,"consume_now":true}}`,
+			"(paid John Ellis iron and 3 coins for stew)"},
+		{"goods only",
+			`{"kind":"paid","payload":{"recipient":"Josiah Thorne","recipient_actor_id":"a2","amount":0,"for":"3x firewood","pay_items":[{"item":"iron","qty":1}],"ledger_id":814,"consume_now":false}}`,
+			"(paid Josiah Thorne iron for 3x firewood)"},
+		{"several goods for several goods",
+			`{"kind":"paid","payload":{"recipient":"Ezekiel Crane","recipient_actor_id":"a3","amount":0,"for":"3x firewood, water","pay_items":[{"item":"iron","qty":1},{"item":"tallow_candle","qty":2}],"ledger_id":815,"consume_now":false}}`,
+			"(paid Ezekiel Crane iron and 2x tallow_candle for 3x firewood, water)"},
+		{"gift",
+			`{"kind":"paid","payload":{"recipient":"Constance Scott","recipient_actor_id":"a4","amount":0,"for":"","pay_items":[{"item":"cheese","qty":1},{"item":"water","qty":1}],"ledger_id":816,"consume_now":false}}`,
+			"(gave Constance Scott cheese and water as a gift)"},
+		// The ledger_id is part of the mark of a gift: without it nothing says that
+		// the goods were given for nothing.
+		{"goods with no for and no ledger_id",
+			`{"kind":"paid","payload":{"recipient":"Constance Scott","amount":0,"pay_items":[{"item":"cheese","qty":1}]}}`,
+			"(paid Constance Scott cheese)"},
+		{"bare payment",
+			`{"kind":"paid","payload":{"recipient":"Hannah Boggs","recipient_actor_id":"a5","amount":2}}`,
+			"(paid Hannah Boggs 2 coins)"},
+		{"bare payment with a reason",
+			`{"kind":"paid","payload":{"recipient":"Hannah Boggs","recipient_actor_id":"a5","amount":2,"for":"thy kindness"}}`,
+			"(paid Hannah Boggs 2 coins for thy kindness)"},
+		{"town rate",
+			`{"kind":"paid","payload":{"recipient":"Constable Gideon Marsh","recipient_actor_id":"a6","amount":1,"for":"Day's rate on the James Farm","rate_settled":1}}`,
+			"(paid Constable Gideon Marsh 1 coin — the town rate, a due settled, with no goods owed in return)"},
+		{"court payment",
+			`{"kind":"paid","payload":{"recipient":"Hannah Boggs","recipient_actor_id":"a5","amount":12,"for":"by order of the magistrates","court_case_id":"case-1"}}`,
+			"(paid Hannah Boggs 12 coins, by order of the court)"},
+		// Goods that cannot be read are left out, and never an error.
+		{"pay_items is not a list",
+			`{"kind":"paid","payload":{"recipient":"John Ellis","amount":3,"for":"stew","pay_items":"iron","ledger_id":817}}`,
+			"(paid John Ellis 3 coins for stew)"},
+		{"pay_items is null, no goods and no for",
+			`{"kind":"paid","payload":{"recipient":"John Ellis","amount":0,"for":"","pay_items":null,"ledger_id":818}}`,
+			"(paid John Ellis 0 coins)"},
+		{"only goods of the wrong type",
+			`{"kind":"paid","payload":{"recipient":"John Ellis","amount":0,"for":"","pay_items":[{"item":"iron","qty":true},{"item":"iron","qty":"2"},{"item":42,"qty":1},{"item":{},"qty":1},{"item":"[]","qty":1}],"ledger_id":820}}`,
+			"(paid John Ellis 0 coins)"},
+		// An object with a key named toString is one that jsutil refuses to turn
+		// into text or a number.
+		{"one good line among bad ones",
+			`{"kind":"paid","payload":{"recipient":"John Ellis","amount":0,"for":"stew","pay_items":[null,7,"iron",{},{"item":"","qty":1},{"item":"salt","qty":0},{"item":"salt","qty":"x"},{"item":"salt","qty":1.5},{"item":{"toString":1},"qty":1},{"item":"salt","qty":{"toString":1,"valueOf":1}},{"item":"iron","qty":2}],"ledger_id":819}}`,
+			"(paid John Ellis 2x iron for stew)"},
+	}
+	for _, c := range cases {
+		// t.Run makes each row a test with its own name in the output.
+		t.Run(c.name, func(t *testing.T) {
+			if got := narrate(t, c.event); got != c.want {
+				t.Errorf("\n got %q\nwant %q", got, c.want)
+			}
+		})
 	}
 }
 
