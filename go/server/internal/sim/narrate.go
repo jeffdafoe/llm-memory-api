@@ -190,6 +190,35 @@ func formatLaborReward(p any) (string, error) {
 	return formatTender(goodsParts(prop(p, "reward_items")), prop(p, "amount"))
 }
 
+// serviceDone is what the seller of a service did, from the service key of a delivered row
+// (sim.ServiceKind in the engine). coins is "" or " for 4 coins".
+func serviceDone(service, item, recipient, coins string, p any) string {
+	switch service {
+	case "mending":
+		return "mended " + recipient + "'s clothes" + coins
+	case "room":
+		line := "let a room to " + recipient
+		if nights, ok := jsutil.AsFloat(prop(p, "qty")); ok && nights >= 1 && !math.IsInf(nights, 0) {
+			line += " for " + jsutil.NumberString(math.Floor(nights)) + " night"
+			if math.Floor(nights) > 1 {
+				line += "s"
+			}
+			if coins != "" {
+				line += ","
+			}
+		}
+		return line + coins
+	case "wright_work":
+		work := "work"
+		if jsutil.Truthy(prop(p, "item")) {
+			work = strings.ReplaceAll(item, "_", " ")
+		}
+		return "finished the " + work + " for " + recipient + strings.Replace(coins, " for ", ", at an agreed price of ", 1)
+	}
+	// "other", or a service that a newer engine knows and this build does not.
+	return "provided " + item + " to " + recipient + coins
+}
+
 // joinAnd is "a", "a and b", "a, b and c".
 func joinAnd(parts []string) string {
 	if len(parts) == 1 {
@@ -379,6 +408,12 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 				return "", err
 			}
 			coins = " for " + c
+		}
+		// A service is no goods: nothing was handed over (salem LLM-1440). A row without
+		// the key is from an engine before that change, or is goods. The amount is the
+		// price agreed: the owner may not have had all of it when the wright finished.
+		if service, _ := prop(p, "service").(string); service != "" {
+			return "(" + serviceDone(service, goods, recipient, coins, p) + ")", nil
 		}
 		return "(delivered " + goods + " to " + recipient + coins + ")", nil
 	case "consumed":
