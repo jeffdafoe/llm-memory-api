@@ -18,13 +18,14 @@
         </div>
         <div class="stat-item">
             <div class="stat-label">Discussions</div>
-            <div class="stat-value" :class="dashboard.discussions.filter(d => d.status === 'active').length > 0 ? 'accent' : 'muted'">{{ dashboard.discussions.filter(d => d.status === 'active').length }}</div>
+            <div class="stat-value" :class="dashboard.discussions.filter(d => d.status === 'active').length > 0 ? 'accent' : 'muted'">{{ activeDiscussionCount }}</div>
             <div class="stat-meta">active</div>
         </div>
         <div class="stat-item">
             <div class="stat-label">Unread Mail</div>
-            <div class="stat-value" :class="dashboard.mail.filter(m => !m.acked_at).length > 0 ? 'accent' : 'muted'">{{ dashboard.mail.filter(m => !m.acked_at).length }}</div>
-            <div class="stat-meta">of {{ dashboard.mail.length }} total</div>
+            <div class="stat-value" :class="dashboard.mail.filter(m => !m.acked_at).length > 0 ? 'accent' : 'muted'">{{ unreadMailCount }}</div>
+            <div v-if="dashboard.mail_truncated" class="stat-meta">of the first {{ dashboard.mail.length }}</div>
+            <div v-else class="stat-meta">of {{ dashboard.mail.length }} total</div>
         </div>
         <div class="stat-item">
             <div class="stat-label">Memories</div>
@@ -57,6 +58,7 @@
                 </div>
             </div>
             <div class="live-discussion-transcript live-chat-transcript">
+                <div v-if="live.chatCut" class="cut-note">Only the newest messages are shown ({{ live.chat.length }}).</div>
                 <div v-if="live.chat.length === 0" class="muted">No messages yet.</div>
                 <template v-for="msg in live.chat" :key="msg.id">
                     <div v-if="msg.from_agent === 'system'" class="chat-event">
@@ -196,6 +198,8 @@
                     </tr>
                 </tbody>
             </table>
+            <!-- Only 3 rows show here, so a cut matters when fewer than 3 came. -->
+            <div v-if="dashboard.mail_truncated && dashboard.mail.length < 3" class="cut-note">This list is cut. Some mail is not shown.</div>
         </div>
     </div>
 
@@ -236,6 +240,8 @@
                     </tr>
                 </tbody>
             </table>
+            <!-- Only 3 rows show here, so a cut matters when fewer than 3 came. -->
+            <div v-if="dashboard.discussions_truncated && dashboard.discussions.length < 3" class="cut-note">This list is cut. Some discussions are not shown.</div>
         </div>
     </div>
 

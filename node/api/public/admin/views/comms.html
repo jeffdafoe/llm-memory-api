@@ -62,6 +62,7 @@
                     </tr>
                 </tbody>
             </table>
+            <div v-if="mailCut" class="cut-note">This list is cut. Older mail is not shown.</div>
         </div>
     </div>
 
@@ -169,6 +170,7 @@
                     </template>
                 </tbody>
             </table>
+            <div v-if="chatCut" class="cut-note">This list is cut. Older messages are not shown.</div>
         </div>
     </div>
 
@@ -237,6 +239,7 @@
                     </tr>
                 </tbody>
             </table>
+            <div v-if="discussionsCut" class="cut-note">This list is cut. Older discussions are not shown.</div>
         </div>
     </div>
     </div>

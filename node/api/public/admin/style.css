@@ -708,6 +708,14 @@ tbody tr:last-child td { border-bottom: none; }
 
 .table-wrap table { margin-bottom: 0; }
 
+/* The line that says that the server left out rows (LLM-1441) */
+.cut-note {
+    padding: 8px 12px;
+    font-size: 12px;
+    text-align: center;
+    color: var(--text-secondary);
+}
+
 .fixed-table { table-layout: fixed; width: 100%; }
 .message-cell { max-width: 1px; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .time-cell { text-align: right; white-space: nowrap; }
