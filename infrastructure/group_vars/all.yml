@@ -18,10 +18,10 @@ memory_api_release: ""
 # file before anything is installed (roles/memory-api-go/files/verify-build.sh).
 # The checksums are from the release's cosign_checksums.txt; raise all three
 # lines together.
-cosign_version: v3.1.6
+cosign_version: v3.1.7
 cosign_sha256:
-  amd64: 318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
-  arm64: bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334
+  amd64: 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
+  arm64: c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977
 cosign_bin: /usr/local/bin/cosign
 
 # Weekly staleness check (pending apt upgrades, end-of-life warnings) mails
