@@ -124,18 +124,28 @@ jobs:
           go build -trimpath -ldflags "-X main.version=$GITHUB_SHA" -o "$RUNNER_TEMP/memory-api" ./cmd/memory-api
           test "$("$RUNNER_TEMP/memory-api" --version)" = "$GITHUB_SHA"
 
+      # The tests make and drop some 800 databases, and Postgres waits for the
+      # disk each time. fsync = off stops the waiting; it risks the data only
+      # when the machine crashes, and this server lives as long as the job.
+      - name: Stop Postgres waiting for the disk
+        run: |
+          docker exec -i ${{ job.services.postgres.id }} psql -U postgres -v ON_ERROR_STOP=1 \
+            -c "ALTER SYSTEM SET fsync = off" -c "SELECT pg_reload_conf()"
+
       # Go stops a package's tests after 10 minutes unless -timeout says
-      # otherwise. The admin package has taken 366 to 601 seconds here, by the
-      # speed of the runner, so the default failed PRs that broke nothing
-      # (LLM-1468). The job itself has no limit below GitHub's 6 hours.
+      # otherwise, and a slow runner has needed more than twice the time of a
+      # fast one (LLM-1468). The job itself has no limit below GitHub's 6
+      # hours.
       - name: Test
         run: go test -race -timeout 20m ./...
 
-      # A race build hashes passwords and tokens with few rounds, or the
-      # hashing would be most of the test time (internal/auth/rounds_race.go).
-      # This runs the auth package on the rounds the released binary has.
-      - name: Test the auth package with the real hash rounds
-        run: go test ./internal/auth
+      # What a race build changes or leaves out, because the race detector
+      # makes it many times slower: it hashes passwords and tokens with few
+      # rounds (internal/auth/rounds_race.go), and it does not decode the big
+      # images (internal/mail/attachments_decode_test.go). Here these two
+      # packages run as the released binary has them.
+      - name: Test without the race detector
+        run: go test ./internal/auth ./internal/mail
 
       # See the go-client job: a reachable vulnerability in the toolchain or a
       # module fails the build.
