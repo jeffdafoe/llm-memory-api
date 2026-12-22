@@ -46,8 +46,10 @@ func visibleIDs(v visibility.Visible) ([]int, bool, error) {
 // may have stored far more of them than the server has memory. The dashboard
 // (logs.go) holds its mail and its discussions to the same byte budgets.
 const (
-	// maxListRows is the most rows an admin list returns: the most the
-	// dashboard asks for.
+	// maxListRows is the most rows an admin list returns. For a discussion's
+	// messages the dashboard asks for one more, so that `truncated` tells it
+	// that there are more (MESSAGE_LIMIT in
+	// node/api/public/admin/discussion-messages.js); keep the two in step.
 	maxListRows = 500
 	// chatListByteBudget is chat receive's (chat.receiveByteBudget).
 	chatListByteBudget = 2 * 1024 * 1024

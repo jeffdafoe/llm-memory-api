@@ -3,6 +3,8 @@ import { ref } from 'vue';
 
 function useMail({ api, showToast, dashboard }) {
     const mailMessages = ref([]);
+    // True when the server left out older mail that loadMail asked for.
+    const mailCut = ref(false);
     const selectedMail = ref(null);
     const mailComposing = ref(false);
     const mailTo = ref('');
@@ -14,6 +16,7 @@ function useMail({ api, showToast, dashboard }) {
         try {
             const data = await api('/admin/mail', { limit: 100 });
             mailMessages.value = data.messages;
+            mailCut.value = data.truncated === true;
         } catch (err) {
             console.error('Failed to load mail:', err);
         }
@@ -74,7 +77,7 @@ function useMail({ api, showToast, dashboard }) {
     }
 
     return {
-        mailMessages, selectedMail,
+        mailMessages, mailCut, selectedMail,
         mailComposing, mailTo, mailSubject, mailBody, mailSending,
         loadMail, viewMail, startComposeMail, cancelComposeMail, sendMail, deleteMail,
         closeDialogs
