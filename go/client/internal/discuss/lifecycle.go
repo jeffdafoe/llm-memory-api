@@ -40,6 +40,8 @@ type pendingResponse struct {
 		Threshold    string `json:"threshold"`
 		Question     string `json:"question"`
 	} `json:"open_votes"`
+	// Set when the server left out rows over its limits (LLM-1466)
+	Truncated bool `json:"truncated"`
 }
 
 type statusResponse struct {
@@ -256,6 +258,13 @@ func AutoDiscoverDiscussion(client *APIClient, cfg *Config, logger *Logger) (int
 		}
 
 		if attempt == maxAttempts {
+			// Of the invitations, the server keeps our own account's before
+			// all others, so the one missing here is most likely from a
+			// discuss_allow agent
+			if pending.Truncated {
+				return 0, fmt.Errorf("no invitation to join after %ds, but the server's list is "+
+					"incomplete, so one may be missing: specify a discussion ID", cfg.JoinTimeout)
+			}
 			if len(skipped) > 0 {
 				return 0, fmt.Errorf("no pending invitations from your account's agents after %ds "+
 					"(%d from other accounts skipped; see the transport log)", cfg.JoinTimeout, len(skipped))

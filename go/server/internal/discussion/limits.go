@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/db"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsonutil"
@@ -67,43 +69,54 @@ type DiscussionList struct {
 }
 
 // queryDiscussionList runs a list's statement (discussionColumns and the
-// creator name) with listLimitSQL added, and keeps the rows that fit the
-// limits. The size counted is the row's JSON. The first row is kept whatever
+// creator name) with listLimitSQL added, within the limits of queryLimited.
+func queryDiscussionList(ctx context.Context, conn db.DB, sql string, args ...any) (DiscussionList, error) {
+	kept, cut, err := queryLimited(ctx, conn, scanNamedDiscussion, sql+listLimitSQL, args...)
+	return DiscussionList{Discussions: kept, Truncated: cut}, err
+}
+
+// queryLimited runs a statement that ends in LIMIT maxListRows+1 and keeps the
+// first rows that fit maxListRows and listByteBudget; cut is true when it left
+// out any. The size counted is the row's JSON. The first row is kept whatever
 // its size (one stored before MaxTopicChars may be large), so that it cannot
-// hide every discussion behind it.
+// hide every row behind it.
 //
 // The rows arrive from Postgres one at a time, and a row is dropped before
 // the next is read, so those over the budget are never in memory together.
-func queryDiscussionList(ctx context.Context, conn db.DB, sql string, args ...any) (DiscussionList, error) {
-	list := DiscussionList{Discussions: []Discussion{}}
-	rows, err := conn.Query(ctx, sql+listLimitSQL, args...)
+//
+// T is a type parameter: the caller's scan function, which reads one row,
+// decides what kind of row the answer holds.
+func queryLimited[T any](ctx context.Context, conn db.DB, scan func(pgx.Row) (T, error), sql string, args ...any) (kept []T, cut bool, err error) {
+	// Not nil, so that no rows are [] in JSON and not null.
+	kept = []T{}
+	rows, err := conn.Query(ctx, sql, args...)
 	if err != nil {
-		return list, err
+		return kept, false, err
 	}
 	defer rows.Close()
 	size := 0
 	for rows.Next() {
-		if len(list.Discussions) == maxListRows {
-			list.Truncated = true
+		if len(kept) == maxListRows {
+			cut = true
 			break
 		}
-		d, err := scanNamedDiscussion(rows)
+		row, err := scan(rows)
 		if err != nil {
-			return list, err
+			return kept, cut, err
 		}
-		text, err := jsonutil.Marshal(d)
+		text, err := jsonutil.Marshal(row)
 		if err != nil {
-			return list, err
+			return kept, cut, err
 		}
 		size += len(text)
-		if len(list.Discussions) > 0 && size > listByteBudget {
-			list.Truncated = true
+		if len(kept) > 0 && size > listByteBudget {
+			cut = true
 			break
 		}
-		list.Discussions = append(list.Discussions, d)
+		kept = append(kept, row)
 	}
 	// Closed before Err, because after a cut it is Close that reads the rest
 	// of the result, and an error can still arrive in it.
 	rows.Close()
-	return list, rows.Err()
+	return kept, cut, rows.Err()
 }

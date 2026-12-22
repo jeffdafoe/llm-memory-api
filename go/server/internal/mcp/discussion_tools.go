@@ -151,7 +151,7 @@ func (s *Server) discussionPending(ctx context.Context, args *jsutil.Object, c c
 	if err != nil {
 		return "", err
 	}
-	discussionLines := func(rows []discussion.DiscussionRow) string {
+	discussionLines := func(rows []discussion.Discussion) string {
 		lines := make([]string, len(rows))
 		for i, d := range rows {
 			lines[i] = fmt.Sprintf("  #%d [%s] \"%s\"", d.ID, modeText(d.Mode), d.Topic)
@@ -175,8 +175,17 @@ func (s *Server) discussionPending(ctx context.Context, args *jsutil.Object, c c
 	if len(sections) == 0 {
 		return "Nothing pending.", nil
 	}
+	// First, as in discussion_list.
+	if pending.Truncated {
+		sections = append([]string{pendingTruncatedNotice}, sections...)
+	}
 	return strings.Join(sections, "\n\n"), nil
 }
+
+// pendingTruncatedNotice starts a pending list that left out rows
+// (discussion.PendingResult.Truncated). It names what takes a row off the
+// list, because that is how an agent reaches the ones left out.
+const pendingTruncatedNotice = "INCOMPLETE: more is waiting for you than one answer returns. You see the newest votes, and of the invitations and deferred discussions those that your own account started and then the newest; the rest is left out. Join or leave discussions and cast your ballots to see the rest."
 
 func (s *Server) conclude(ctx context.Context, args *jsutil.Object, c caller, cancel bool) (string, error) {
 	agentName, err := identity(args, "agent", c)

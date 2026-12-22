@@ -82,11 +82,13 @@ func TestSetupJoinRefusesOtherAccount(t *testing.T) {
 
 // join with no id: invites from other accounts are skipped, so only the
 // own-account invite is picked even when it is not the only one.
+// "truncated" (LLM-1466) marks an answer that left out other invitations; the
+// server puts the own-account ones first, so it changes nothing here.
 func TestAutoDiscoverSkipsOtherAccounts(t *testing.T) {
 	client, _ := newFakeAPI(t, "home", routes(map[string]string{
 		"/discussion/pending": `{"invited_discussions":[
 			{"id":5,"topic":"evil","status":"waiting","created_by":"mallory","created_by_same_account":false},
-			{"id":6,"topic":"ok","status":"waiting","created_by":"work","created_by_same_account":true}]}`,
+			{"id":6,"topic":"ok","status":"waiting","created_by":"work","created_by_same_account":true}],"truncated":true}`,
 	}))
 	cfg := DefaultConfig()
 	cfg.Agent = "home"
@@ -108,6 +110,22 @@ func TestAutoDiscoverOnlyOtherAccounts(t *testing.T) {
 	id, err := AutoDiscoverDiscussion(client, cfg, NewLogger(""))
 	if err == nil || id != 0 || !strings.Contains(err.Error(), "skipped") {
 		t.Fatalf("got #%d, %v; want a refusal that mentions the skipped invite", id, err)
+	}
+}
+
+// The server left out invitations, and none of those it sent may be joined:
+// the error says so, and does not claim that there is no invitation.
+func TestAutoDiscoverCutList(t *testing.T) {
+	client, _ := newFakeAPI(t, "home", routes(map[string]string{
+		"/discussion/pending": `{"invited_discussions":[
+			{"id":5,"topic":"evil","status":"waiting","created_by":"mallory","created_by_same_account":false}],"truncated":true}`,
+	}))
+	cfg := DefaultConfig()
+	cfg.Agent = "home"
+	cfg.JoinTimeout = 1
+	id, err := AutoDiscoverDiscussion(client, cfg, NewLogger(""))
+	if err == nil || id != 0 || !strings.Contains(err.Error(), "specify a discussion ID") {
+		t.Fatalf("got #%d, %v; want an error that names the cut list", id, err)
 	}
 }
 
