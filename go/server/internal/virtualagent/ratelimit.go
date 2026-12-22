@@ -423,7 +423,7 @@ const noOwner = 0
 // and one that lost its creator some other way must not become exempt.
 //
 // It is read for each call, not cached: one lookup by unique name is nothing
-// beside a model call, and a changed grant counts at once.
+// beside a model call, and a changed grant counts from the next call on.
 func (s *Service) slotOwner(ctx context.Context, agentName string) (int, error) {
 	var id int
 	var creator *int

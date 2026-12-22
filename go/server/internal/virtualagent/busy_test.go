@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/chat"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/providers"
@@ -85,6 +84,29 @@ func TestInvokeBusyThenAnswered(t *testing.T) {
 	}
 }
 
+// A busy last try does not hide the tries before it: they reached the
+// provider, so the call stays counted and its failure is recorded.
+func TestInvokeFailedThenBusyIsCounted(t *testing.T) {
+	sc := bookkeepingScenario(`[{"error":"provider down","status":503}]`)
+	s, r := newService(t, sc)
+	b := &busyProviders{Providers: r}
+	s.Providers = b
+	// Once the first try has gone out, every later one finds the server busy.
+	r.onCall = func() { b.n = 100 }
+	if _, err := s.Invoke(context.Background(), "va", InvokeOptions{UserMessage: "Hi", Retry: true}); !errors.Is(err, providers.ErrBusy) {
+		t.Fatalf("got %v, want the last try's ErrBusy", err)
+	}
+	if n := len(s.limiter.history["va"].calls); n != 1 {
+		t.Errorf("%d calls in the rate window, want the one that went out", n)
+	}
+	if !slices.Contains(r.kinds(), "usage-insert") {
+		t.Error("the failure was not recorded")
+	}
+	if len(s.limiter.inFlight) != 0 {
+		t.Errorf("slots left behind: %v", s.limiter.inFlight)
+	}
+}
+
 // The village engine's turn gets a 429 at once, with no retry: it says that
 // the model did not run, and the engine ticks again.
 func TestDirectChatBusy(t *testing.T) {
@@ -152,7 +174,6 @@ func TestDiscussionBusyKeepsTheAgent(t *testing.T) {
 		s, r := newDiscussionService(t, &c)
 		s.Providers = &busyProviders{Providers: s.Providers, n: 100}
 		runDiscussion(t, s, r, &c)
-		time.Sleep(20 * time.Millisecond)
 		wantUncounted(t, s, "va")
 		r.mu.Lock()
 		defer r.mu.Unlock()

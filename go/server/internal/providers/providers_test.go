@@ -619,8 +619,15 @@ func TestWaitForASlotEnds(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 		_, err = call(ctx, TextPrompt("s"), "q", nil)
-		if waited := time.Since(start); err == nil || waited > time.Minute {
-			t.Errorf("the wait ended after %s with %v, want an error within a minute", waited, err)
+		if waited := time.Since(start); !errors.Is(err, ErrBusy) || waited != slotWait {
+			t.Errorf("the wait ended after %s with %v, want ErrBusy after %s", waited, err, slotWait)
+		}
+		// A caller that gives up first gets both errors: the call was not made
+		// either (the signup name check allows 15 s).
+		short, stop := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stop()
+		if _, err := call(short, TextPrompt("s"), "q", nil); !errors.Is(err, ErrBusy) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("a wait cut short by its caller: %v", err)
 		}
 		if n := len(requests); n != maxCalls {
 			t.Errorf("%d requests went out, want %d: the busy call must make none", n, maxCalls)
