@@ -17,6 +17,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/notes"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/providers"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/ttlcache"
 )
 
 // Config is the config table (config.Store).
@@ -84,9 +85,11 @@ type Service struct {
 	// given. Tests replace it.
 	Sleep func(ctx context.Context, ms float64) error
 
-	limiter       limiter
-	overrideMu    sync.Mutex
-	overrideCache map[string]overrideEntry
+	limiter limiter
+	// overrideCache is each agent's own rate limits; use it through
+	// overrides(), which sets its clock.
+	overrideOnce  sync.Once
+	overrideCache ttlcache.Cache[string, *rateOverrides]
 	pingOnce      sync.Once
 	// inFlight holds the discussion generations running now, by
 	// "<discussion>:<agent>" (Node's inFlightVA).

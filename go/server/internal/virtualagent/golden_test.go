@@ -444,6 +444,12 @@ func (r *recorder) record(kind string, params []*string, timer bool) ([]any, err
 		}
 		raw = by[key]
 	}
+	if len(raw) == 0 && kind == "rate-overrides" {
+		// The limiter runs for a loaded agent, which has the row this reads.
+		// Node's recording left it out, because Node cached a missing row like
+		// an empty one; the Go service caches only a row it found (LLM-1435).
+		raw = json.RawMessage(`[{"configuration": null}]`)
+	}
 	if len(raw) == 0 {
 		return nil, nil
 	}
