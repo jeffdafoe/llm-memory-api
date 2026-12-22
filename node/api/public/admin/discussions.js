@@ -24,16 +24,30 @@ function useDiscussions({ api, showToast, onEvent }) {
     const discussionMessage = ref('');
     const discussionSending = ref(false);
 
-    // Stale-response guard for viewDiscussion
-    let currentDiscussionRequest = 0;
+    // Late-answer guards. Another click can run while a function waits at an
+    // `await`, so an answer can arrive after the page moved on. Each load takes
+    // the next number and keeps it. If the number is higher when the answer
+    // arrives, a newer load started (or the dialog was closed), and the answer
+    // is dropped.
+    let currentDiscussionRequest = 0; // the discussion dialog
+    let currentListRequest = 0;       // the discussion list
+
+    // The discussion the dialog is for, set when its load starts. null: closed.
+    let openDiscussionId = null;
+
+    // The live messages that came since a transcript load started. null again
+    // when the transcript is on the page.
+    let liveDuringLoad = null;
 
     async function loadDiscussions() {
+        const requestId = ++currentListRequest;
         try {
             const body = {};
             if (discussionFilter.value) {
                 body.status = discussionFilter.value;
             }
             const data = await api('/admin/discussions', body);
+            if (requestId !== currentListRequest) return;
             discussions.value = data.discussions;
             discussionsCut.value = data.truncated === true;
         } catch (err) {
@@ -43,6 +57,8 @@ function useDiscussions({ api, showToast, onEvent }) {
 
     async function viewDiscussion(id) {
         const requestId = ++currentDiscussionRequest;
+        openDiscussionId = id;
+        liveDuringLoad = [];
         discussionChat.value = null;
         try {
             const data = await api('/admin/discussions/detail', { discussion_id: id });
@@ -51,8 +67,7 @@ function useDiscussions({ api, showToast, onEvent }) {
             // Auto-load transcript
             const chat = await fetchDiscussionMessages(api, id);
             if (requestId !== currentDiscussionRequest) return;
-            discussionChat.value = chat.messages;
-            discussionChatCut.value = chat.cut;
+            showTranscript(chat);
             // Scroll dialog to bottom so chat input is visible
             await nextTick();
             scrollDiscussionToBottom();
@@ -69,11 +84,23 @@ function useDiscussions({ api, showToast, onEvent }) {
         }
     }
 
+    // Puts a loaded transcript on the page. The server can have read it before
+    // a message that has arrived live since, so those are added after it.
+    function showTranscript(chat) {
+        discussionChat.value = chat.messages;
+        discussionChatCut.value = chat.cut;
+        const live = liveDuringLoad;
+        liveDuringLoad = null;
+        live.forEach(appendLiveMessage);
+    }
+
     async function loadDiscussionChat(id) {
+        const requestId = ++currentDiscussionRequest;
+        liveDuringLoad = [];
         try {
             const chat = await fetchDiscussionMessages(api, id);
-            discussionChat.value = chat.messages;
-            discussionChatCut.value = chat.cut;
+            if (requestId !== currentDiscussionRequest) return;
+            showTranscript(chat);
             await nextTick();
             scrollDiscussionToBottom();
         } catch (err) {
@@ -122,15 +149,19 @@ function useDiscussions({ api, showToast, onEvent }) {
         if (!discussionMessage.value || !selectedDiscussion.value) return;
         discussionSending.value = true;
         const id = selectedDiscussion.value.discussion.id;
+        const message = discussionMessage.value;
         try {
             await api('/admin/discussions/send', {
                 discussion_id: id,
-                message: discussionMessage.value
+                message
             });
-            discussionMessage.value = '';
+            // Keep what was typed while the request ran.
+            if (discussionMessage.value === message) {
+                discussionMessage.value = '';
+            }
             // The live feed may be down, so read the sent message back,
             // unless the dialog was closed or changed meanwhile.
-            if (selectedDiscussion.value && selectedDiscussion.value.discussion.id === id) {
+            if (openDiscussionId === id) {
                 await loadDiscussionChat(id);
             }
         } catch (err) {
@@ -142,13 +173,16 @@ function useDiscussions({ api, showToast, onEvent }) {
 
     async function concludeDiscussion() {
         if (!selectedDiscussion.value) return;
+        const id = selectedDiscussion.value.discussion.id;
         try {
             await api('/admin/discussions/conclude', {
-                discussion_id: selectedDiscussion.value.discussion.id
+                discussion_id: id
             });
             showToast('Discussion concluded');
-            // Refresh the detail
-            await viewDiscussion(selectedDiscussion.value.discussion.id);
+            // Refresh the detail, unless the dialog was closed or changed meanwhile
+            if (openDiscussionId === id) {
+                await viewDiscussion(id);
+            }
             await loadDiscussions();
         } catch (err) {
             showToast(err.message || 'Failed to conclude discussion', 'error');
@@ -157,8 +191,17 @@ function useDiscussions({ api, showToast, onEvent }) {
 
     // Handle incoming WebSocket chat_message events — append to transcript if relevant
     function handleChatMessage(data) {
-        if (!selectedDiscussion.value || !discussionChat.value) return;
-        if (data.discussion_id !== selectedDiscussion.value.discussion.id) return;
+        if (openDiscussionId === null || data.discussion_id !== openDiscussionId) return;
+        if (liveDuringLoad) {
+            liveDuringLoad.push(data);
+        }
+        if (discussionChat.value) {
+            appendLiveMessage(data);
+            nextTick().then(scrollDiscussionToBottom);
+        }
+    }
+
+    function appendLiveMessage(data) {
         // Avoid duplicates (use message_text_id to prevent fan-out duplication)
         var dedupId = data.message_text_id || data.id;
         if (discussionChat.value.some(function(m) { return (m.message_text_id || m.id) === dedupId; })) return;
@@ -170,7 +213,6 @@ function useDiscussions({ api, showToast, onEvent }) {
             discussion_id: data.discussion_id,
             sent_at: data.sent_at
         });
-        nextTick().then(scrollDiscussionToBottom);
     }
 
     // Register WebSocket handler for live transcript updates
@@ -178,9 +220,16 @@ function useDiscussions({ api, showToast, onEvent }) {
         onEvent('chat_message', handleChatMessage);
     }
 
-    function closeDialogs() {
+    function closeDiscussion() {
+        currentDiscussionRequest++; // an answer still on its way must not open it again
+        openDiscussionId = null;
+        liveDuringLoad = null;
         selectedDiscussion.value = null;
         discussionChat.value = null;
+    }
+
+    function closeDialogs() {
+        closeDiscussion();
         discussionCreating.value = false;
     }
 
@@ -191,7 +240,7 @@ function useDiscussions({ api, showToast, onEvent }) {
         loadDiscussions, viewDiscussion, loadDiscussionChat,
         startCreateDiscussion, cancelCreateDiscussion, createDiscussion,
         sendDiscussionMessage, concludeDiscussion,
-        handleChatMessage, closeDialogs
+        handleChatMessage, closeDiscussion, closeDialogs
     };
 }
 

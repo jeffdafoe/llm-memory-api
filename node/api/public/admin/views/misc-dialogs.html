@@ -1,10 +1,10 @@
 <div>
 <!-- Discussion detail modal -->
-<dialog :open="selectedDiscussion !== null" @close="selectedDiscussion = null">
+<dialog :open="selectedDiscussion !== null" @close="closeDiscussion">
     <article v-if="selectedDiscussion" class="discussion-detail-dialog">
         <header>
             <h3>Discussion #{{ selectedDiscussion.discussion.id }}</h3>
-            <button aria-label="Close" rel="prev" @click="selectedDiscussion = null"></button>
+            <button aria-label="Close" rel="prev" @click="closeDiscussion"></button>
         </header>
         <div class="dialog-body">
             <p class="discussion-topic">{{ selectedDiscussion.discussion.topic }}</p>

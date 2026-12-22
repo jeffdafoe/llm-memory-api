@@ -30,11 +30,19 @@ function useDashboard({ api, authenticated, onEvent }) {
     const LIVE_POLL_MS = 5000;
     let liveTimer = null;
 
+    // Late-answer guard for the dashboard and its live panels. A load takes the
+    // next number, a refresh of the panels keeps the current one, and an answer
+    // whose number is no longer the current one is dropped. The number also goes
+    // up when a load has changed the panels, and when the page is left.
+    let currentLiveRequest = 0;
+
     async function loadDashboard() {
+        const requestId = ++currentLiveRequest;
         try {
             const data = await api('/admin/dashboard');
+            if (requestId !== currentLiveRequest) return;
             dashboard.value = data;
-            loadLiveDiscussions();
+            loadLiveDiscussions(requestId);
         } catch (err) {
             console.error('Failed to load dashboard:', err);
         }
@@ -42,13 +50,15 @@ function useDashboard({ api, authenticated, onEvent }) {
 
     let livePolling = false;
 
-    async function loadLiveDiscussions() {
+    async function loadLiveDiscussions(requestId) {
         if (!dashboard.value) return;
 
         const active = dashboard.value.discussions.filter(d => d.status === 'active');
         if (active.length === 0) {
+            // A refresh that started during this load would put the old panels back.
+            currentLiveRequest++;
             liveDiscussions.value = [];
-            stopLivePolling();
+            clearLiveTimer();
             return;
         }
 
@@ -71,6 +81,8 @@ function useDashboard({ api, authenticated, onEvent }) {
             }
         }));
 
+        if (requestId !== currentLiveRequest) return;
+        currentLiveRequest++; // the same as above
         liveDiscussions.value = results.filter(Boolean);
         scrollLiveChats(true);
         startLivePolling();
@@ -79,6 +91,7 @@ function useDashboard({ api, authenticated, onEvent }) {
     async function refreshLiveChats() {
         if (livePolling) return; // Guard against overlapping polls
         livePolling = true;
+        const requestId = currentLiveRequest;
         try {
             // Snapshot which transcripts are near the bottom BEFORE we replace
             // liveDiscussions.value. After the replace, Vue rerenders and the
@@ -118,10 +131,11 @@ function useDashboard({ api, authenticated, onEvent }) {
                     return live; // Keep on error
                 }
             }));
+            if (requestId !== currentLiveRequest) return;
             const stillActive = results.filter(Boolean);
             liveDiscussions.value = stillActive;
             if (stillActive.length === 0) {
-                stopLivePolling();
+                clearLiveTimer();
             }
             scrollLiveChats(false, nearBottomByDiscussionId);
         } finally {
@@ -161,7 +175,14 @@ function useDashboard({ api, authenticated, onEvent }) {
         }, LIVE_POLL_MS);
     }
 
+    // For when the page is left, hidden or logged out. An answer still on its
+    // way would start the timer again, so it is dropped.
     function stopLivePolling() {
+        currentLiveRequest++;
+        clearLiveTimer();
+    }
+
+    function clearLiveTimer() {
         if (liveTimer) {
             clearInterval(liveTimer);
             liveTimer = null;
