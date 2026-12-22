@@ -18,14 +18,14 @@
         </div>
         <div class="stat-item">
             <div class="stat-label">Discussions</div>
-            <div class="stat-value" :class="dashboard.discussions.filter(d => d.status === 'active').length > 0 ? 'accent' : 'muted'">{{ activeDiscussionCount }}</div>
+            <!-- The counts come from the server: the lists in this answer hold only the first rows. -->
+            <div class="stat-value" :class="dashboard.active_discussion_count > 0 ? 'accent' : 'muted'">{{ dashboard.active_discussion_count }}</div>
             <div class="stat-meta">active</div>
         </div>
         <div class="stat-item">
             <div class="stat-label">Unread Mail</div>
-            <div class="stat-value" :class="dashboard.mail.filter(m => !m.acked_at).length > 0 ? 'accent' : 'muted'">{{ unreadMailCount }}</div>
-            <div v-if="dashboard.mail_truncated" class="stat-meta">of the first {{ dashboard.mail.length }}</div>
-            <div v-else class="stat-meta">of {{ dashboard.mail.length }} total</div>
+            <div class="stat-value" :class="dashboard.unread_mail_count > 0 ? 'accent' : 'muted'">{{ dashboard.unread_mail_count }}</div>
+            <div class="stat-meta">of {{ dashboard.total_mail_count }} total</div>
         </div>
         <div class="stat-item">
             <div class="stat-label">Memories</div>

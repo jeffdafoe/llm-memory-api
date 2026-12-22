@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -29,18 +30,24 @@ const (
 	vectorHMAC  = "ab75dd616de750abeaaed49e2703f8d27bc9bdeabe9f137b1ea41e1556c37044"
 )
 
+// vectorStored is the hash a sessions row holds for vectorToken: vectorHash,
+// except with -tags fewrounds, which hashes with fewer rounds (rounds_few.go).
+var vectorStored, _ = Hash(vectorToken, vectorSalt)
+
 func TestHashMatchesNode(t *testing.T) {
-	got, err := Hash(vectorToken, vectorSalt)
-	if err != nil || got != vectorHash {
-		t.Fatalf("Hash = %s, %v", got, err)
+	// The count is written out, so this holds with fewrounds too.
+	// TestRealRounds checks that Hash uses it.
+	got, err := derive(vectorToken, vectorSalt, 100000)
+	if err != nil || hex.EncodeToString(got) != vectorHash {
+		t.Fatalf("derive = %x, %v", got, err)
 	}
-	if !Verify(vectorToken, vectorSalt, vectorHash) {
-		t.Fatal("Verify rejected the Node hash")
+	if !Verify(vectorToken, vectorSalt, vectorStored) {
+		t.Fatal("Verify rejected the stored hash")
 	}
-	if Verify("wrong", vectorSalt, vectorHash) {
+	if Verify("wrong", vectorSalt, vectorStored) {
 		t.Fatal("Verify accepted a wrong token")
 	}
-	if Verify(vectorToken, vectorSalt, vectorHash[:10]) {
+	if Verify(vectorToken, vectorSalt, vectorStored[:10]) {
 		t.Fatal("Verify accepted a truncated hash")
 	}
 	if Verify(vectorToken, vectorSalt, "not hex") {
@@ -59,7 +66,7 @@ var sessionCols = []string{"id", "actor_id", "token_hash", "token_salt", "expire
 
 func sessionRow(expires time.Time, actorID int, name string) *pgxmock.Rows {
 	return pgxmock.NewRows(sessionCols).
-		AddRow("8c1f6a52-0000-4000-8000-000000000001", actorID, vectorHash, vectorSalt, expires, name, []string{"llm-memory"})
+		AddRow("8c1f6a52-0000-4000-8000-000000000001", actorID, vectorStored, vectorSalt, expires, name, []string{"llm-memory"})
 }
 
 var noSessions = func() *pgxmock.Rows { return pgxmock.NewRows(sessionCols) }
@@ -102,7 +109,7 @@ func TestValidateExtendsNearExpiry(t *testing.T) {
 func TestValidateLookupMatchWithBadHashFailsClosed(t *testing.T) {
 	mock := testutil.NewMock(t)
 	rows := pgxmock.NewRows(sessionCols).
-		AddRow("id-1", 4, vectorHash, "different-salt", time.Now().Add(time.Hour), "work", []string{})
+		AddRow("id-1", 4, vectorStored, "different-salt", time.Now().Add(time.Hour), "work", []string{})
 	mock.ExpectQuery("token_lookup_hash = \\$2").WithArgs(SessionKindAPI, vectorSHA).WillReturnRows(rows)
 
 	s := &Sessions{DB: mock}

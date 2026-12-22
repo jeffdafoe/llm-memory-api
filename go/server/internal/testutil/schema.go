@@ -46,7 +46,9 @@ func RealSchema(t *testing.T) []string {
 			t.Fatal(err)
 		}
 		// The first line names the file in a ScratchDB error.
-		parts = append(parts, "-- "+filepath.Base(f)+"\n"+loadable(string(raw)))
+		part := "-- " + filepath.Base(f) + "\n" + loadable(string(raw))
+		markSchemaFile(part)
+		parts = append(parts, part)
 	}
 	return parts
 }
@@ -124,6 +126,7 @@ func TextEmbeddings(t *testing.T, schema []string) []string {
 	for i, part := range schema {
 		if !found && strings.Contains(part, from) {
 			part = strings.Replace(part, from, "embedding text", 1)
+			markSchemaFile(part)
 			found = true
 		}
 		out[i] = part
