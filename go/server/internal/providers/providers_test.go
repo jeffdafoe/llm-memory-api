@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
@@ -584,6 +585,59 @@ func TestModelCallLimit(t *testing.T) {
 	}
 	close(finish)
 	running.Wait()
+}
+
+// A call that finds every slot taken does not wait for ever: after slotWait
+// it fails as busy, without a request to the provider, and leaves nothing
+// behind in the slots (LLM-1436). synctest gives the test a clock of its own,
+// which jumps ahead when every goroutine in it is blocked.
+func TestWaitForASlotEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		requests := make(chan struct{}, 2*maxCalls)
+		finish := make(chan struct{})
+		p := &Providers{
+			Config: mapConfig{"virtual_agent_request_timeout": "3600"},
+			Client: &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+				requests <- struct{}{}
+				select {
+				case <-finish:
+				case <-r.Context().Done():
+				}
+				return nil, errors.New("no answer")
+			})},
+		}
+		call, err := p.CreateProvider("perplexity", "sonar", "k", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var running sync.WaitGroup
+		for range maxCalls {
+			running.Go(func() { call(context.Background(), TextPrompt("s"), "q", nil) })
+		}
+		synctest.Wait()
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		_, err = call(ctx, TextPrompt("s"), "q", nil)
+		if waited := time.Since(start); !errors.Is(err, ErrBusy) || waited != slotWait {
+			t.Errorf("the wait ended after %s with %v, want ErrBusy after %s", waited, err, slotWait)
+		}
+		// A caller that gives up first gets both errors: the call was not made
+		// either (the signup name check allows 15 s).
+		short, stop := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stop()
+		if _, err := call(short, TextPrompt("s"), "q", nil); !errors.Is(err, ErrBusy) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("a wait cut short by its caller: %v", err)
+		}
+		if n := len(requests); n != maxCalls {
+			t.Errorf("%d requests went out, want %d: the busy call must make none", n, maxCalls)
+		}
+		close(finish)
+		running.Wait()
+		if n := len(p.slots); n != 0 {
+			t.Errorf("%d slots still taken after every call ended", n)
+		}
+	})
 }
 
 func TestCatalogFetchHasATimeout(t *testing.T) {

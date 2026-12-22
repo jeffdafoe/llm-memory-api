@@ -13,6 +13,7 @@ import (
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/providers"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/ttlcache"
 )
 
@@ -35,6 +36,11 @@ type limiter struct {
 	// calls running at once all see the same total; capping them bounds
 	// how far a burst can go past the budget.
 	inFlight map[string]int
+	// ownerInFlight: owner -> the same calls, summed over the agents of one
+	// account (LLM-1436; slotOwner). All agents share the server's model call
+	// slots (providers.maxCalls), and this keeps one account from taking
+	// them all. Agents that are exempt are not in it.
+	ownerInFlight map[int]int
 }
 
 type callHistory struct {
@@ -511,13 +517,69 @@ func (s *Service) maxInFlight(ctx context.Context, agentName string) float64 {
 	return math.Max(1, n)
 }
 
+// defaultOwnerMaxInFlight is the owner limit when
+// virtual_agent_owner_max_in_flight is missing or unreadable.
+const defaultOwnerMaxInFlight = 8
+
+// ownerMaxInFlight is how many provider calls the agents of one account may
+// run at once, together (virtual_agent_owner_max_in_flight). It is also the
+// most that one of them may set as its own max_in_flight. A value under 1 is
+// 1, as for maxInFlight.
+func (s *Service) ownerMaxInFlight() float64 {
+	n, err := s.configInt("virtual_agent_owner_max_in_flight")
+	if err != nil || math.IsNaN(n) {
+		return defaultOwnerMaxInFlight
+	}
+	return math.Max(1, n)
+}
+
+// noOwner is slotOwner's answer for an agent without an owner limit; actor
+// ids start at 1.
+const noOwner = 0
+
+// slotOwner is the account whose limit an agent's calls count toward: its
+// creator, or noOwner when the creator is the system actor or a superadmin
+// (the *:* grant), who run the server's own agents.
+//
+// An account that signed up is its own creator, so it shares one limit with
+// the agents it made. An agent with no creator is its own owner: only an
+// agent put into the database by hand has none (some of the village's do),
+// and one that lost its creator some other way must not become exempt.
+//
+// It is read for each call, not cached: one lookup by unique name is nothing
+// beside a model call, and a changed grant counts from the next call on.
+func (s *Service) slotOwner(ctx context.Context, agentName string) (int, error) {
+	var id int
+	var creator *int
+	var exempt bool
+	err := s.DB.QueryRow(ctx,
+		`SELECT a.id, a.created_by,
+                EXISTS (SELECT 1 FROM actors c WHERE c.id = a.created_by AND c.name = 'system')
+                OR EXISTS (SELECT 1 FROM admin_permissions p
+                           WHERE p.actor_id = a.created_by AND p.resource = '*' AND p.action = '*') AS exempt
+         FROM actors a WHERE a.name = $1`, agentName).Scan(&id, &creator, &exempt)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return noOwner, errors.New("Agent not found: " + agentName)
+	case err != nil:
+		return noOwner, err
+	case exempt:
+		return noOwner, nil
+	case creator == nil:
+		return id, nil
+	}
+	return *creator, nil
+}
+
 // admission is one provider call let through by admit: counted in the
-// rate window and holding one of the agent's in-flight slots until
-// release. Every admission must be released; release is safe to call
-// more than once.
+// rate window and holding one of the agent's in-flight slots, and one of its
+// owner's, until release. Every admission must be released; release is safe
+// to call more than once.
 type admission struct {
 	s     *Service
 	agent string
+	// owner is whose limit the call counts toward, or noOwner.
+	owner int
 	// at is the time admit counted the call; counted is false for a call
 	// that rode on a scene already counted (it added nothing to refund).
 	at      float64
@@ -530,11 +592,11 @@ type admission struct {
 // admit is the rate check and the count under one lock (LLM-1286). The
 // check used to run before the provider call and the count after it, so
 // calls that started together all passed the check before any of them was
-// counted. It also takes an in-flight slot (takeSlot). A call of a scene
-// already counted passes the limit and the cooldown, as IsRateLimited lets
-// it through (the next step of a tick already running), but not the
-// in-flight cap: that bounds cost overshoot, which a tick's calls add to
-// like any other.
+// counted. It also takes an in-flight slot of the agent and one of its owner
+// (takeSlot). A call of a scene already counted passes the limit and the
+// cooldown, as IsRateLimited lets it through (the next step of a tick
+// already running), but not the in-flight caps: they bound cost overshoot
+// and slot use, which a tick's calls add to like any other.
 func (s *Service) admit(ctx context.Context, agentName, sceneID string) (*admission, error) {
 	return s.admitCall(ctx, agentName, sceneID, true)
 }
@@ -556,6 +618,15 @@ func (s *Service) admitCall(ctx context.Context, agentName, sceneID string, rate
 		}
 	}
 	maxInFlight := s.maxInFlight(ctx, agentName)
+	owner, err := s.slotOwner(ctx, agentName)
+	if err != nil {
+		return nil, err
+	}
+	ownerMax := math.Inf(1)
+	if owner != noOwner {
+		ownerMax = s.ownerMaxInFlight()
+		maxInFlight = math.Min(maxInFlight, ownerMax)
+	}
 
 	l := &s.limiter
 	l.mu.Lock()
@@ -575,7 +646,14 @@ func (s *Service) admitCall(ctx context.Context, agentName, sceneID string, rate
 		})
 		return nil, &RateLimitedError{Agent: agentName}
 	}
-	a := &admission{s: s, agent: agentName, at: now}
+	if owner != noOwner && float64(l.ownerInFlight[owner]) >= ownerMax {
+		s.logVA("owner-in-flight-limited", logger.Fields{
+			{Key: "agent", Value: agentName}, {Key: "ownerId", Value: owner},
+			{Key: "inFlight", Value: l.ownerInFlight[owner]}, {Key: "maxInFlight", Value: jsNumber(ownerMax)},
+		})
+		return nil, &RateLimitedError{Agent: agentName}
+	}
+	a := &admission{s: s, agent: agentName, owner: owner, at: now}
 	if rateLimited && !continuing {
 		a.counted = s.recordLocked(agentName, sceneID, now, rl.WindowMs)
 		if a.counted {
@@ -586,10 +664,16 @@ func (s *Service) admitCall(ctx context.Context, agentName, sceneID string, rate
 		l.inFlight = map[string]int{}
 	}
 	l.inFlight[agentName]++
+	if owner != noOwner {
+		if l.ownerInFlight == nil {
+			l.ownerInFlight = map[int]int{}
+		}
+		l.ownerInFlight[owner]++
+	}
 	return a, nil
 }
 
-// release gives the in-flight slot back. The call stays counted.
+// release gives the in-flight slots back. The call stays counted.
 func (a *admission) release() {
 	l := &a.s.limiter
 	l.mu.Lock()
@@ -607,12 +691,18 @@ func (a *admission) releaseLocked() {
 	if l.inFlight[a.agent] <= 0 {
 		delete(l.inFlight, a.agent)
 	}
+	if a.owner != noOwner {
+		l.ownerInFlight[a.owner]--
+		if l.ownerInFlight[a.owner] <= 0 {
+			delete(l.ownerInFlight, a.owner)
+		}
+	}
 }
 
 // refund takes the call back out of the window and releases the slot,
-// for a call that was admitted and then not made (over its cost limit, or
-// no provider could be built). The check used to come before the count, so
-// such a call was never counted; this keeps it that way.
+// for a call that was admitted and then not made (over its cost limit, no
+// provider could be built, or providers.ErrBusy). The check used to come
+// before the count, so such a call was never counted; this keeps it that way.
 func (a *admission) refund() {
 	l := &a.s.limiter
 	l.mu.Lock()
@@ -667,7 +757,8 @@ func (s *Service) admitWithCost(ctx context.Context, agent *Agent, sceneID strin
 // that attempt like any other error, and the backoff goes on.
 //
 // A failed attempt gives its slot back at once, so the slot is not held
-// through the backoff sleep (a failed call records no usage). The
+// through the backoff sleep (a failed call records no usage). One that got
+// no model call slot was never made, so its count goes back too. The
 // successful attempt keeps its slot in the returned heldSlot until the
 // caller releases it after writing the call's usage: until then the cost
 // check cannot see that spend, and a call let into the freed slot would
@@ -688,9 +779,12 @@ func gatedAttempts[T any](s *Service, agentName string, first *admission, gate f
 		attempted = true
 		result, err := fn(ctx)
 		if a != nil {
-			if err != nil {
+			switch {
+			case errors.Is(err, providers.ErrBusy):
+				a.refund()
+			case err != nil:
 				a.release()
-			} else {
+			default:
 				held.a = a
 			}
 		}
