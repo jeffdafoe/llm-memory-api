@@ -20,7 +20,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -412,7 +415,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -466,7 +472,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -520,7 +529,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -573,7 +585,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -626,7 +641,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -690,7 +708,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -744,7 +765,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -799,7 +823,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -919,7 +946,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -993,7 +1023,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -1300,7 +1333,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -1377,7 +1413,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -1444,7 +1483,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -1539,7 +1581,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -1658,7 +1703,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -1743,7 +1791,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -1812,7 +1863,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -1889,7 +1943,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -1996,7 +2053,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -2061,7 +2121,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -2155,7 +2218,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -2238,7 +2304,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -2321,7 +2390,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -2404,7 +2476,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -2487,7 +2562,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -2570,7 +2648,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -2653,7 +2734,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -2736,7 +2820,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -2819,7 +2906,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -2902,7 +2992,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -2985,7 +3078,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -3068,7 +3164,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -3151,7 +3250,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -3228,7 +3330,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -3305,7 +3410,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -3383,7 +3491,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -3452,7 +3563,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -3531,7 +3645,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -3600,7 +3717,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -3679,7 +3799,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -3757,7 +3880,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -3826,7 +3952,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -3904,7 +4033,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -4011,7 +4143,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -4118,7 +4253,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -4225,7 +4363,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -4332,7 +4473,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -4386,7 +4530,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -4469,7 +4616,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -4576,7 +4726,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -4656,7 +4809,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -4710,7 +4866,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -4764,7 +4923,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -4859,7 +5021,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -4954,7 +5119,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -5049,7 +5217,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
@@ -5144,7 +5315,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [],
    "unused": 0,
@@ -5198,7 +5372,10 @@
     "pending_access_request_retention_days": "0",
     "error_log_retention_days": "0",
     "mail_retention_days": "0",
-    "mail_unread_retention_days": "0"
+    "mail_unread_retention_days": "0",
+    "chat_retention_days": "0",
+    "chat_unread_retention_days": "0",
+    "discussion_retention_days": "0"
    },
    "script": [
     {
