@@ -247,26 +247,32 @@ func TestAccountsLeaveSlotsForTheVillage(t *testing.T) {
 	wantNoSlots(t, s)
 }
 
-// The error ping counts like any other call: an ordinary account's agent is not
-// pinged while the accounts hold all their slots, and its status stays. With
-// room it is pinged, and the slot goes back; so it does when the ping gets no
-// server slot, which is no news about the agent either.
-func TestErrorPingTakesASlot(t *testing.T) {
-	requests := 0
+// pingService is a slotsService for the ping of va-100, an ordinary account's
+// agent whose provider fails, and the count of the requests that went out.
+func pingService(t *testing.T) (*Service, *int) {
+	requests := new(int)
 	agents := manyAccounts(map[string]slotAgent{"one": {id: 100, creator: 40}}, 6)
 	s := slotsService(t, agents, func(*http.Request) (*http.Response, error) {
-		requests++
+		*requests++
 		return nil, errors.New("connection refused")
 	})
 	s.Actors = anyActor{}
+	return s, requests
+}
+
+// The error ping counts like any other call: an ordinary account's agent is not
+// pinged while the accounts hold all their slots, and its status stays. With
+// room it is pinged, and the slot goes back.
+func TestErrorPingTakesASlot(t *testing.T) {
+	s, requests := pingService(t)
 	r := s.DB.(fakeDB).r
 	var held []*admission
 	for i := 1; i <= 6; i++ {
 		held = append(held, admitAll(t, s, fmt.Sprintf("va-%d", 500+i), 4)...)
 	}
 	s.pingAgent(context.Background(), "va-100")
-	if requests != 0 || slices.Contains(r.kinds(), "status") {
-		t.Errorf("a refused ping made %d requests; queries %v", requests, r.kinds())
+	if *requests != 0 || slices.Contains(r.kinds(), "status") {
+		t.Errorf("a refused ping made %d requests; queries %v", *requests, r.kinds())
 	}
 	if s.limiter.sharedInFlight != 24 || s.limiter.inFlight["va-100"] != 0 {
 		t.Errorf("a refused ping is counted: %d, %v", s.limiter.sharedInFlight, s.limiter.inFlight)
@@ -275,16 +281,23 @@ func TestErrorPingTakesASlot(t *testing.T) {
 		a.release()
 	}
 	s.pingAgent(context.Background(), "va-100")
-	if requests != 1 {
-		t.Errorf("%d requests with room for the ping, want 1", requests)
+	if *requests != 1 {
+		t.Errorf("%d requests with room for the ping, want 1", *requests)
 	}
 	wantNoSlots(t, s)
+}
 
+// A ping that gets no server slot gives its own slot back, and is no news
+// about the agent. It has a service of its own: the call log of a ping before
+// it is written in the background, and could land among its queries.
+func TestErrorPingOnABusyServer(t *testing.T) {
+	s, requests := pingService(t)
+	r := s.DB.(fakeDB).r
 	s.Providers = &busyProviders{Providers: s.Providers, n: 1}
-	calls := len(r.kinds())
 	s.pingAgent(context.Background(), "va-100")
-	if got := r.kinds()[calls:]; requests != 1 || slices.Contains(got, "status") || slices.Contains(got, "call-insert") || slices.Contains(got, "usage-insert") {
-		t.Errorf("a ping without a server slot: %d requests, queries %v", requests-1, got)
+	got := r.kinds()
+	if *requests != 0 || slices.Contains(got, "status") || slices.Contains(got, "call-insert") || slices.Contains(got, "usage-insert") {
+		t.Errorf("a ping without a server slot: %d requests, queries %v", *requests, got)
 	}
 	wantNoSlots(t, s)
 }

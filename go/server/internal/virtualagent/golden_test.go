@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -225,6 +224,9 @@ func (m mapConfig) Get(key string) (string, error) {
 // recorder is the scenario being replayed: the stubs record into it and
 // answer from the golden's rows and answers.
 type recorder struct {
+	// skip is a kind of query to answer but not record; set it before the
+	// run.
+	skip   string
 	t      *testing.T
 	sc     *scenario
 	mu     sync.Mutex
@@ -437,7 +439,9 @@ func (r *recorder) query(ctx context.Context, sql string, args []any) (string, [
 func (r *recorder) record(kind string, params []*string, timer bool) ([]any, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.queries = append(r.queries, queryRec{kind, params, timer})
+	if kind != r.skip {
+		r.queries = append(r.queries, queryRec{kind, params, timer})
+	}
 	r.nth[kind]++
 	if nth := r.sc.FailNth[kind]; r.nth[kind] <= len(nth) && nth[r.nth[kind]-1] != nil {
 		return nil, errors.New(*nth[r.nth[kind]-1])
@@ -1219,10 +1223,10 @@ func TestPingMatchesNode(t *testing.T) {
 	for _, c := range loadGoldens(t).Ping {
 		t.Run(c.Name, func(t *testing.T) {
 			s, r := newService(t, &c)
-			s.pingErroredAgents(context.Background())
 			// The ping's in-flight slot (LLM-1443) reads the agent's limits,
 			// which Node's ping did not.
-			r.queries = slices.DeleteFunc(r.queries, func(q queryRec) bool { return q.Kind == "rate-overrides" })
+			r.skip = "rate-overrides"
+			s.pingErroredAgents(context.Background())
 			compare(t, &c, r, outcome{})
 		})
 	}
