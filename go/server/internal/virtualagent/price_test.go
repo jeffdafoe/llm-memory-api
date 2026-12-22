@@ -3,11 +3,15 @@ package virtualagent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/providers"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/system"
 )
 
@@ -15,7 +19,8 @@ import (
 // a provider (Invoke, mail, chat, discussion) replays a golden scenario with
 // the agent moved to another provider and model.
 
-// moveAgents puts every agent the scenario loads on this provider and model.
+// moveAgents puts every agent the scenario loads on this provider and model,
+// with learning off, so the reply is the only call and the only usage row.
 // The goldens are shared between tests, so the row maps are copied.
 func moveAgents(t *testing.T, sc *scenario, provider, model string) {
 	t.Helper()
@@ -28,6 +33,7 @@ func moveAgents(t *testing.T, sc *scenario, provider, model string) {
 		for _, row := range v.([]any) {
 			row.(*jsutil.Object).Set("provider", provider)
 			row.(*jsutil.Object).Set("model", model)
+			row.(*jsutil.Object).Set("learning_enabled", false)
 		}
 		return json.RawMessage(jsutil.Marshal(v))
 	}
@@ -123,19 +129,49 @@ func answered(t *testing.T) []answer {
 	return a
 }
 
-// queriesOf waits until the background writes stop, then returns the queries
-// of one kind.
+// queriesOf returns the queries of one kind. The sends and the usage row are
+// written before the call returns, so only the call log ("call-insert", written
+// in the background) is waited for.
 func queriesOf(r *recorder, kind string) []queryRec {
-	time.Sleep(30 * time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r.mu.Lock()
+		var out []queryRec
+		for _, q := range r.queries {
+			if q.Kind == kind {
+				out = append(out, q)
+			}
+		}
+		r.mu.Unlock()
+		if len(out) > 0 || kind != "call-insert" || time.Now().After(deadline) {
+			return out
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// warnings is how many usage-cost-unknown lines were logged. Each names its
+// usage row, by the id the scenario gives it.
+func warnings(t *testing.T, r *recorder) int {
+	t.Helper()
+	var ids []struct {
+		ID int `json:"id"`
+	}
+	if err := json.Unmarshal(r.sc.Rows["usage-insert"], &ids); err != nil {
+		t.Fatal(err)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var out []queryRec
-	for _, q := range r.queries {
-		if q.Kind == kind {
-			out = append(out, q)
+	n := 0
+	for _, l := range r.logs {
+		if l.Action == "usage-cost-unknown" {
+			n++
+			if !strings.Contains(l.Details, fmt.Sprintf(`"usageId":%d,`, ids[0].ID)) {
+				t.Errorf("warning %s, want usage id %d", l.Details, ids[0].ID)
+			}
 		}
 	}
-	return out
+	return n
 }
 
 func paramsText(q queryRec) string {
@@ -195,25 +231,101 @@ func TestAnswerWithoutACostIsRecordedAndDelivered(t *testing.T) {
 					t.Errorf("sent %v, want the answer", sent)
 				}
 			}
-			// The first row is the call's; a learning call may add its own.
 			rows := queriesOf(r, "usage-insert")
-			if len(rows) == 0 {
-				t.Fatal("no usage row")
+			if len(rows) != 1 {
+				t.Fatalf("%d usage rows, want 1", len(rows))
 			}
 			row := rows[0].Params
 			if *row[3] != "120" || *row[4] != "30" || *row[7] != "0" || *row[9] != "success" {
 				t.Errorf("usage row %s, want 120 and 30 tokens, cost 0, success", paramsText(rows[0]))
 			}
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			warnings := 0
-			for _, l := range r.logs {
-				if l.Action == "usage-cost-unknown" {
-					warnings++
+			if n := warnings(t, r); n != 1 {
+				t.Errorf("%d warnings, want 1", n)
+			}
+		})
+	}
+}
+
+// realProviders is the real provider layer behind the harness's key decryption.
+type realProviders struct {
+	*providers.Providers
+	r *recorder
+}
+
+func (p realProviders) DecryptAPIKey(k string) (string, error) { return p.r.DecryptAPIKey(k) }
+
+// The game engine's call (wait=true: it reads the reply inline), through the
+// real OpenRouter adapter and a local HTTP server. With no cost in the answer
+// and no such model in the catalog the cost is 0 with a warning; a billed cost
+// is recorded as it is. Either way the engine gets the reply, the reply's row
+// is acked as it is written, and the call log points at the usage row.
+func TestEngineChatThroughOpenRouter(t *testing.T) {
+	for _, c := range []struct {
+		name, usage, cost, source string
+		warnings                  int
+	}{
+		{"no cost", `{"prompt_tokens":120,"completion_tokens":30}`, "0", "", 1},
+		{"billed", `{"prompt_tokens":120,"completion_tokens":30,"cost":0.0125}`, "0.0125", "billed", 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					w.Write([]byte(`{"data":[]}`))
+					return
+				}
+				w.Write([]byte(`{"choices":[{"message":{"content":"Good day.","tool_calls":[]},"finish_reason":"stop"}],"usage":` + c.usage + `}`))
+			}))
+			defer srv.Close()
+			t.Setenv("OPENROUTER_API_BASE", srv.URL)
+
+			var sc *chatScenario
+			for _, g := range loadChatGoldens(t).Chat {
+				if g.Name == "companion long message no rag" {
+					sc = &g
 				}
 			}
-			if warnings != len(rows) {
-				t.Errorf("%d warnings for %d usage rows", warnings, len(rows))
+			if sc == nil {
+				t.Fatal("no chat scenario")
+			}
+			sc.Config = map[string]string{"virtual_agent_request_timeout": "30"}
+			moveAgents(t, &sc.scenario, "openrouter", "deepseek/deepseek-v4-flash")
+			s, r := newChatService(t, sc)
+			s.Providers = realProviders{&providers.Providers{Config: s.Config, Log: r}, r}
+
+			in := directChatFrom(t, sc.Inputs[0])
+			in.FromAgent = "salem-engine"
+			in.AckReplyOnInsert = true
+			reply, err := s.HandleDirectChat(context.Background(), in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(reply), "Good day.") {
+				t.Errorf("inline reply %s", reply)
+			}
+			sent := queriesOf(r, "chat-send")
+			// The last parameter is ackOnInsert.
+			if len(sent) != 1 || *sent[0].Params[2] != "Good day." || *sent[0].Params[8] != "true" {
+				t.Errorf("sent %v, want the reply, acked", sent)
+			}
+			rows := queriesOf(r, "usage-insert")
+			if len(rows) != 1 || *rows[0].Params[7] != c.cost || *rows[0].Params[9] != "success" {
+				t.Errorf("usage rows %v, want one success row with cost %s", rows, c.cost)
+			}
+			if n := warnings(t, r); n != c.warnings {
+				t.Errorf("%d warnings, want %d", n, c.warnings)
+			}
+			calls := queriesOf(r, "call-insert")
+			if len(calls) != 1 {
+				t.Fatalf("%d call rows, want 1", len(calls))
+			}
+			// Cost, usage id (41 is the scenario's usage row) and cost source.
+			p := calls[0].Params
+			source := ""
+			if p[24] != nil {
+				source = *p[24]
+			}
+			if *p[15] != c.cost || p[17] == nil || *p[17] != "41" || source != c.source {
+				t.Errorf("call row %s, want cost %s, usage id 41, source %q", paramsText(calls[0]), c.cost, c.source)
 			}
 		})
 	}
@@ -230,12 +342,8 @@ func TestFailedOpenRouterCallIsRecorded(t *testing.T) {
 			if len(rows) != 1 || *rows[0].Params[7] != "0" || *rows[0].Params[9] != "error" {
 				t.Errorf("usage rows %v, want one error row with cost 0", rows)
 			}
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			for _, l := range r.logs {
-				if l.Action == "usage-cost-unknown" {
-					t.Errorf("a warning for a call with no answer: %s", l.Details)
-				}
+			if n := warnings(t, r); n != 0 {
+				t.Errorf("%d warnings for a call with no answer", n)
 			}
 		})
 	}

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -18,14 +19,20 @@ import (
 // redirect, whatever its status, so nothing reaches the second host. The
 // custom headers are in Anthropic's configuration only.
 func TestModelCallsDoNotFollowRedirects(t *testing.T) {
+	// The servers' handlers run on their own goroutines.
+	var mu sync.Mutex
 	var landed []string
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
 		landed = append(landed, fmt.Sprintf("%s %s %v", r.Method, r.URL.Path, r.Header))
 		w.Write([]byte("{}"))
 	}))
 	defer target.Close()
 	status, first := 0, 0
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
 		first++
 		http.Redirect(w, r, target.URL+"/landed", status)
 	}))
@@ -41,8 +48,10 @@ func TestModelCallsDoNotFollowRedirects(t *testing.T) {
 		{"XAI_API_BASE", "xai", "grok-4.20-reasoning"},
 	} {
 		t.Setenv(c.base, source.URL)
-		for _, status = range []int{301, 302, 303, 307, 308} {
-			landed, first = nil, 0
+		for _, code := range []int{301, 302, 303, 307, 308} {
+			mu.Lock()
+			status, landed, first = code, nil, 0
+			mu.Unlock()
 			p := &Providers{Config: mapConfig{"virtual_agent_request_timeout": "30"}}
 			call, err := p.CreateProvider(c.provider, c.model, "secret", value(t, `{"headers":{"x-custom":"secret"}}`))
 			if err != nil {
@@ -50,12 +59,14 @@ func TestModelCallsDoNotFollowRedirects(t *testing.T) {
 			}
 			_, err = call(context.Background(), TextPrompt("s"), "hi", &RawOpts{})
 			var api *APIError
-			if !errors.As(err, &api) || api.Status != status {
-				t.Errorf("%s %d: error %v, want an APIError with the redirect's status", c.model, status, err)
+			if !errors.As(err, &api) || api.Status != code {
+				t.Errorf("%s %d: error %v, want an APIError with the redirect's status", c.model, code, err)
 			}
+			mu.Lock()
 			if first != 1 || len(landed) != 0 {
-				t.Errorf("%s %d: %d first requests, second host got %q", c.model, status, first, landed)
+				t.Errorf("%s %d: %d first requests, second host got %q", c.model, code, first, landed)
 			}
+			mu.Unlock()
 		}
 	}
 }
@@ -67,8 +78,11 @@ func TestModelCallsDoNotFollowRedirects(t *testing.T) {
 // header.
 func TestRedirectAcrossOriginsKeepsOnlyAccept(t *testing.T) {
 	sent := []header{{"Accept", "application/json"}, {"Authorization", "k1"}, {"x-api-key", "k2"}, {"x-goog-api-key", "k3"}, {"x-custom", "k4"}}
+	var mu sync.Mutex
 	var got []string
 	record := func(host string, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
 		line := host + r.URL.Path
 		for _, name := range []string{"Accept", "Authorization", "X-Api-Key", "X-Goog-Api-Key", "X-Custom"} {
 			line += " " + r.Header.Get(name)
@@ -97,6 +111,8 @@ func TestRedirectAcrossOriginsKeepsOnlyAccept(t *testing.T) {
 	if _, err := (&Providers{}).send(context.Background(), http.MethodGet, a.URL+"/start", sent, nil); err != nil {
 		t.Fatal(err)
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	want := []string{
 		"A/start application/json k1 k2 k3 k4",
 		"A/same application/json k1 k2 k3 k4",

@@ -258,7 +258,9 @@ func callCost(provider, model string, usage providers.Usage) (float64, error) {
 // recordUsage is recordUsage: one virtual_agent_usage row with the call's
 // cost, returning its id. status is success unless given. A cost that cannot
 // be known never stops the row (the call was made and may have been paid for):
-// it is recorded as 0, with a warning in the log when the call was answered.
+// it is recorded as 0, with a warning in the log when the call was answered. The
+// warning gives the reason, so a calculation error is not taken for a missing
+// price.
 func (s *Service) recordUsage(ctx context.Context, agentName, provider, model string, usage providers.Usage, usageContext, status, errorMessage string) (int, error) {
 	cost, costErr := callCost(provider, model, usage)
 	actor, err := s.Actors.RequireByName(ctx, agentName)
