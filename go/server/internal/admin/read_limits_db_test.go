@@ -43,7 +43,10 @@ func listFixture(t *testing.T) (*pgxpool.Pool, func(serve func(*ContentRoutes, h
 	if err := pool.QueryRow(ctx, "SELECT id FROM actors WHERE name = 'owner'").Scan(&id); err != nil {
 		t.Fatal(err)
 	}
-	rt := &ContentRoutes{Common: &Common{DB: pool, Visibility: &visibility.Visibility{DB: pool, Admin: &permissions.Admin{DB: pool}}}}
+	rt := &ContentRoutes{
+		Common:     &Common{DB: pool, Visibility: &visibility.Visibility{DB: pool, Admin: &permissions.Admin{DB: pool}}},
+		Namespaces: &permissions.Namespaces{DB: pool},
+	}
 	return pool, func(serve func(*ContentRoutes, http.ResponseWriter, *http.Request) error, key, body string) (int, bool, error) {
 		t.Helper()
 		r := httpapi.WithStateValue(httptest.NewRequest("POST", "/v1/admin/x", nil), &httpapi.State{
@@ -138,4 +141,96 @@ func TestMailListByteBudgetInPostgres(t *testing.T) {
 	if n, cut, err := list((*ContentRoutes).chatList, "messages", `{"limit":10}`); err != nil || n != 10 || cut {
 		t.Errorf("chat after a cut mail list: %d, %v, %v", n, cut, err)
 	}
+}
+
+// The discussion list holds the newest 500 discussions, and fewer when their
+// topics are long. The caller is no superadmin, so the statement runs with
+// its visibility filter, alone and with the status filter.
+func TestDiscussionListLimitsInPostgres(t *testing.T) {
+	pool, list := listFixture(t)
+	add := func(sql string) {
+		t.Helper()
+		if _, err := pool.Exec(context.Background(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := func(body string, rows int, cut bool) {
+		t.Helper()
+		if n, truncated, err := list((*ContentRoutes).discussionsList, "discussions", body); err != nil || n != rows || truncated != cut {
+			t.Errorf("%s: %d discussions, truncated %v, err %v; want %d, %v", body, n, truncated, err, rows, cut)
+		}
+	}
+	// Newer than all others, but its participant is an actor that the caller
+	// cannot see. It would be one too many in every count below.
+	add(`INSERT INTO actors (name) VALUES ('stranger');
+        INSERT INTO discussions (id, topic, status, created_by_actor_id, created_at)
+        SELECT 900, 'hidden', 'concluded', id, NOW() + INTERVAL '1 day' FROM actors WHERE name = 'stranger';
+        INSERT INTO discussion_participants (discussion_id, actor_id) SELECT 900, id FROM actors WHERE name = 'stranger'`)
+	// With the fixture's own discussion, exactly 500.
+	add(`INSERT INTO discussions (id, topic, status, created_by_actor_id, created_at)
+        SELECT 1000 + i, 't' || i, 'concluded', a.id, NOW() - i * INTERVAL '1 minute' FROM actors a, generate_series(1, 499) i WHERE a.name = 'owner'`)
+	want(`{}`, 500, false)
+	want(`{"status":"concluded"}`, 499, false)
+	add(`INSERT INTO discussions (id, topic, status, created_by_actor_id, created_at)
+        SELECT 2000 + i, 't' || i, 'concluded', a.id, NOW() - INTERVAL '1 day' FROM actors a, generate_series(1, 2) i WHERE a.name = 'owner'`)
+	want(`{}`, 500, true)
+	want(`{"status":"concluded"}`, 500, true)
+	want(`{"status":"active"}`, 1, false)
+	// The newest five have topics of 512 KiB: three fit in 2 MiB, because
+	// the fourth is over it with the other columns.
+	add(`INSERT INTO discussions (id, topic, status, created_by_actor_id, created_at)
+        SELECT 3000 + i, repeat('x', 512 * 1024), 'concluded', a.id, NOW() + i * INTERVAL '1 minute' FROM actors a, generate_series(1, 5) i WHERE a.name = 'owner'`)
+	want(`{}`, 3, true)
+}
+
+// The dashboard's mail and discussions stop at their byte budgets, each with
+// its own key, and the queries after the two cut ones still work: all of it
+// in one answer.
+func TestDashboardByteBudgetsInPostgres(t *testing.T) {
+	pool, list := listFixture(t)
+	want := func(mail, discussions int, truncated string) {
+		t.Helper()
+		var got map[string]json.RawMessage
+		if _, _, err := list(func(rt *ContentRoutes, w http.ResponseWriter, r *http.Request) error {
+			rec := httptest.NewRecorder()
+			if err := rt.dashboardSummary(rec, r); err != nil {
+				return err
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				return err
+			}
+			_, err := w.Write(rec.Body.Bytes())
+			return err
+		}, "mail", `{}`); err != nil {
+			t.Fatal(err)
+		}
+		if m, d := rowCount(t, got["mail"]), rowCount(t, got["discussions"]); m != mail || d != discussions {
+			t.Errorf("%d mails, %d discussions; want %d, %d", m, d, mail, discussions)
+		}
+		// An absent key is the empty string.
+		if m, d := string(got["mail_truncated"]), string(got["discussions_truncated"]); m != truncated || d != truncated {
+			t.Errorf("mail_truncated %q, discussions_truncated %q; want %q", m, d, truncated)
+		}
+		if string(got["error_count_24h"]) != "600" {
+			t.Errorf("error_count_24h %s, want 600", got["error_count_24h"])
+		}
+	}
+	want(15, 1, "")
+	if _, err := pool.Exec(context.Background(), `INSERT INTO mail (from_actor_id, to_actor_id, subject, body, sent_at)
+        SELECT id, id, 'big', repeat('x', 1024 * 1024), NOW() + i * INTERVAL '1 minute' FROM actors, generate_series(1, 20) i WHERE name = 'owner';
+        INSERT INTO discussions (id, topic, created_by_actor_id, created_at)
+        SELECT 1000 + i, repeat('x', 512 * 1024), id, NOW() + i * INTERVAL '1 minute' FROM actors, generate_series(1, 5) i WHERE name = 'owner'`); err != nil {
+		t.Fatal(err)
+	}
+	want(7, 3, "true")
+}
+
+// rowCount is the number of rows in one list of an answer.
+func rowCount(t *testing.T, list json.RawMessage) int {
+	t.Helper()
+	var rows []json.RawMessage
+	if err := json.Unmarshal(list, &rows); err != nil {
+		t.Fatal(err)
+	}
+	return len(rows)
 }

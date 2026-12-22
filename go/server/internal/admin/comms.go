@@ -41,9 +41,10 @@ func visibleIDs(v visibility.Visible) ([]int, bool, error) {
 	return ids, true, nil
 }
 
-// The limits of the two message lists, /admin/mail and /admin/chat
-// (LLM-1437). A normal account reads its own and its agents' messages there,
-// and may have stored far more of them than the server has memory.
+// The limits of /admin/mail, /admin/chat (LLM-1437) and /admin/discussions
+// (LLM-1442). A normal account reads its own and its agents' rows there, and
+// may have stored far more of them than the server has memory. The dashboard
+// (logs.go) holds its mail and its discussions to the same byte budgets.
 const (
 	// maxListRows is the most rows an admin list returns: the most the
 	// dashboard asks for.
@@ -54,6 +55,12 @@ const (
 	// hold a code review of 50 to 200 KB: the dashboard's page of 100 mails
 	// would often not fit in 2 MiB.
 	mailListByteBudget = 8 * 1024 * 1024
+	// discussionListByteBudget is for the topics, which have no maximum
+	// length of their own. 500 discussions with ordinary topics are well
+	// under it. As in the other lists the first row is always kept, so one
+	// topic (at most a request body) may be over it: an empty list would hide
+	// every discussion behind that one.
+	discussionListByteBudget = 2 * 1024 * 1024
 )
 
 // messageList is the answer of the message lists, newest first. Truncated is
@@ -93,7 +100,15 @@ func limitOr(f httpapi.Fields, fallback int) any {
 	return pgbind.Value(raw)
 }
 
-// discussionsList is POST /admin/discussions: every discussion whose
+// discussionList is the answer of the discussion list, newest first.
+// Truncated is set when maxListRows or the byte budget left out discussions
+// (the oldest); a full answer has no such key.
+type discussionList struct {
+	Discussions []pgjson.Row `json:"discussions"`
+	Truncated   bool         `json:"truncated,omitempty"`
+}
+
+// discussionsList is POST /admin/discussions: the discussions whose
 // participants the caller can all see, newest first, optionally by status.
 func (rt *ContentRoutes) discussionsList(w http.ResponseWriter, r *http.Request) error {
 	f, ok := httpapi.BodyFields(r)
@@ -126,12 +141,13 @@ func (rt *ContentRoutes) discussionsList(w http.ResponseWriter, r *http.Request)
 	if len(conditions) > 0 {
 		sql += " WHERE " + joinAnd(conditions)
 	}
-	sql += " GROUP BY d.id, ac.name ORDER BY d.created_at DESC"
-	rows, err := pgjson.Query(r.Context(), rt.DB, sql, params...)
+	// One row past the maximum tells a cut list from one of exactly 500.
+	sql += " GROUP BY d.id, ac.name ORDER BY d.created_at DESC LIMIT " + strconv.Itoa(maxListRows+1)
+	rows, cut, err := pgjson.QueryLimited(r.Context(), rt.DB, pgjson.Limits{Rows: maxListRows, Bytes: discussionListByteBudget}, sql, params...)
 	if err != nil {
 		return err
 	}
-	return httpapi.WriteJSON(w, http.StatusOK, map[string][]pgjson.Row{"discussions": rows})
+	return httpapi.WriteJSON(w, http.StatusOK, discussionList{Discussions: rows, Truncated: cut})
 }
 
 func joinAnd(conditions []string) string {
