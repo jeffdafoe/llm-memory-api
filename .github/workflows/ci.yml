@@ -124,12 +124,34 @@ jobs:
           go build -trimpath -ldflags "-X main.version=$GITHUB_SHA" -o "$RUNNER_TEMP/memory-api" ./cmd/memory-api
           test "$("$RUNNER_TEMP/memory-api" --version)" = "$GITHUB_SHA"
 
+      # The tests make and drop some 800 databases, and Postgres waits for the
+      # disk each time. fsync = off stops the waiting; it risks the data only
+      # when the machine crashes, and this server lives as long as the job.
+      - name: Stop Postgres waiting for the disk
+        run: |
+          psql="docker exec -i ${{ job.services.postgres.id }} psql -U postgres -v ON_ERROR_STOP=1 -tA"
+          $psql -c "ALTER SYSTEM SET fsync = off" -c "SELECT pg_reload_conf()"
+          # The reload is only a request; wait until it has taken effect.
+          for i in $(seq 1 20); do
+            if [ "$($psql -c 'SHOW fsync')" = "off" ]; then echo "fsync is off"; exit 0; fi
+            sleep 0.5
+          done
+          echo "fsync is still on"; exit 1
+
       # Go stops a package's tests after 10 minutes unless -timeout says
-      # otherwise. The admin package has taken 366 to 601 seconds here, by the
-      # speed of the runner, so the default failed PRs that broke nothing
-      # (LLM-1468). The job itself has no limit below GitHub's 6 hours.
+      # otherwise, and a slow runner has needed more than twice the time of a
+      # fast one (LLM-1468). The job itself has no limit below GitHub's 6
+      # hours.
       - name: Test
-        run: go test -race -timeout 20m ./...
+        run: go test -race -tags fewrounds -timeout 20m ./...
+
+      # What the step above changes or leaves out, because the race detector
+      # makes it many times slower: -tags fewrounds hashes passwords and tokens
+      # with few rounds (internal/auth/rounds_few.go), and a race build does
+      # not decode the big images (internal/mail/attachments_decode_test.go).
+      # Here these two packages run as the released binary has them.
+      - name: Test without the race detector
+        run: go test ./internal/auth ./internal/mail
 
       # See the go-client job: a reachable vulnerability in the toolchain or a
       # module fails the build.

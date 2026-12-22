@@ -35,11 +35,6 @@ func randomHex(n int) string {
 // column, which a few call sites hand it.
 var ErrNullSalt = errors.New(`The "salt" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received null`)
 
-// passwordIterations is the PBKDF2 count for passwords and passphrases. It can
-// be raised: a stored hash carries its own count, and a login replaces one
-// made with fewer.
-const passwordIterations = 210000
-
 // HashPassword is the stored form of a password or a passphrase:
 // "<iterations>:<base64>". Base64 because actors.token_hash holds 128
 // characters, which hex alone fills. A hash from before that form is hex with

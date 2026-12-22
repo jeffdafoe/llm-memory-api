@@ -1,31 +1,10 @@
 // dashboard.js — Dashboard view with live discussion polling
-import { ref, computed, nextTick } from 'vue';
+import { ref, nextTick } from 'vue';
 import { fetchDiscussionMessages } from './discussion-messages.js';
 
 function useDashboard({ api, authenticated, onEvent }) {
     const dashboard = ref(null);
     const liveDiscussions = ref([]);
-
-    // The number a tile shows for the rows that match. The server sends unread
-    // mail before read mail, and active discussions before the others. So when
-    // it cut the list and every row it sent matches, there can be more: "9+".
-    function tileCount(rows, cut, matches) {
-        const count = rows.filter(matches).length;
-        if (cut && count === rows.length) {
-            return count + '+';
-        }
-        return String(count);
-    }
-
-    // computed() is a value that Vue works out again when `dashboard` changes.
-    const unreadMailCount = computed(() => {
-        if (!dashboard.value) return '';
-        return tileCount(dashboard.value.mail, dashboard.value.mail_truncated, m => !m.acked_at);
-    });
-    const activeDiscussionCount = computed(() => {
-        if (!dashboard.value) return '';
-        return tileCount(dashboard.value.discussions, dashboard.value.discussions_truncated, d => d.status === 'active');
-    });
 
     const LIVE_POLL_MS = 5000;
     let liveTimer = null;
@@ -222,7 +201,7 @@ function useDashboard({ api, authenticated, onEvent }) {
     }
 
     return {
-        dashboard, liveDiscussions, unreadMailCount, activeDiscussionCount,
+        dashboard, liveDiscussions,
         loadDashboard, startLivePolling, stopLivePolling,
         liveChatText, liveChatSending, sendLiveChat
     };

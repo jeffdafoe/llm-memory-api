@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +13,10 @@ import (
 )
 
 const dbPassword = "chosen long ago"
+
+// newHashPrefix starts every password hash made now: the round count, which
+// -tags fewrounds lowers (rounds_few.go).
+var newHashPrefix = strconv.Itoa(passwordIterations) + ":"
 
 // oldAccount is an account from before passwords had their own setting.
 func oldAccount(t *testing.T) (pool *pgxpool.Pool, id int, oldHash string) {
@@ -63,7 +68,7 @@ func TestLoginUpgradesOldHash(t *testing.T) {
 		t.Fatalf("oauth_salt changed: %v", salts)
 	}
 	now, passphrase := storedHashes(t, pool)
-	if !strings.HasPrefix(now, "210000:") || passphrase != oldHash {
+	if !strings.HasPrefix(now, newHashPrefix) || passphrase != oldHash {
 		t.Fatalf("password %.12s, passphrase %.12s", now, passphrase)
 	}
 	if got, err := VerifyPasswordLogin(ctx, pool, "alice", "wrong"); got != nil || err != nil {
@@ -114,7 +119,7 @@ func TestUpgradeDoesNotUndoChange(t *testing.T) {
 	if err := UpgradePassphrase(ctx, pool, id, dbPassword, oldHash); err != nil {
 		t.Fatal(err)
 	}
-	if _, passphrase := storedHashes(t, pool); !strings.HasPrefix(passphrase, "210000:") {
+	if _, passphrase := storedHashes(t, pool); !strings.HasPrefix(passphrase, newHashPrefix) {
 		t.Fatalf("%.12s", passphrase)
 	}
 }
