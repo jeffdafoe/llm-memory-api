@@ -19,7 +19,8 @@ import (
 // The discussion goldens (testdata/goldens_discussion.json) are what Node's
 // handleVirtualAgent and the functions only it uses did, with the same stubs
 // as the direct-chat goldens, plus recorders for evaluateVote and
-// discussionLeave.
+// discussionLeave. One order is changed by hand: a ballot's reason (chat-send)
+// comes before the evaluate-vote, which Node ran first (LLM-1465).
 
 func init() {
 	for name, id := range map[string]int{"system": 1, "prudence": 7, "ezekiel-crane": 8, "wendy": 13, "home": 14} {

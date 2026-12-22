@@ -8710,12 +8710,6 @@
      ]
     },
     {
-     "kind": "evaluate-vote",
-     "params": [
-      "55"
-     ]
-    },
-    {
      "kind": "chat-send",
      "params": [
       "prudence",
@@ -8723,6 +8717,12 @@
       "101",
       "Pies sell.",
       "false"
+     ]
+    },
+    {
+     "kind": "evaluate-vote",
+     "params": [
+      "55"
      ]
     },
     {
@@ -9761,12 +9761,6 @@
      ]
     },
     {
-     "kind": "evaluate-vote",
-     "params": [
-      "55"
-     ]
-    },
-    {
      "kind": "chat-send",
      "params": [
       "prudence",
@@ -9774,6 +9768,12 @@
       "101",
       "Pies sell.",
       "false"
+     ]
+    },
+    {
+     "kind": "evaluate-vote",
+     "params": [
+      "55"
      ]
     },
     {
@@ -9871,12 +9871,6 @@
      ]
     },
     {
-     "kind": "evaluate-vote",
-     "params": [
-      "55"
-     ]
-    },
-    {
      "kind": "chat-send",
      "params": [
       "ezekiel-crane",
@@ -9884,6 +9878,12 @@
       "101",
       "Pies sell.",
       "false"
+     ]
+    },
+    {
+     "kind": "evaluate-vote",
+     "params": [
+      "55"
      ]
     }
    ],
@@ -12086,12 +12086,6 @@
      ]
     },
     {
-     "kind": "evaluate-vote",
-     "params": [
-      "55"
-     ]
-    },
-    {
      "kind": "chat-send",
      "params": [
       "prudence",
@@ -12099,6 +12093,12 @@
       "101",
       "No question.",
       "false"
+     ]
+    },
+    {
+     "kind": "evaluate-vote",
+     "params": [
+      "55"
      ]
     }
    ],
@@ -12462,12 +12462,6 @@
      ]
     },
     {
-     "kind": "evaluate-vote",
-     "params": [
-      "\"55\""
-     ]
-    },
-    {
      "kind": "chat-send",
      "params": [
       "prudence",
@@ -12475,6 +12469,12 @@
       "101",
       "ok",
       "false"
+     ]
+    },
+    {
+     "kind": "evaluate-vote",
+     "params": [
+      "\"55\""
      ]
     }
    ],
@@ -13190,12 +13190,6 @@
      ]
     },
     {
-     "kind": "evaluate-vote",
-     "params": [
-      "55"
-     ]
-    },
-    {
      "kind": "chat-send",
      "params": [
       "prudence",
@@ -13203,6 +13197,12 @@
       "101",
       "yes",
       "false"
+     ]
+    },
+    {
+     "kind": "evaluate-vote",
+     "params": [
+      "55"
      ]
     },
     {
@@ -13300,12 +13300,6 @@
      ]
     },
     {
-     "kind": "evaluate-vote",
-     "params": [
-      "55"
-     ]
-    },
-    {
      "kind": "chat-send",
      "params": [
       "ezekiel-crane",
@@ -13313,6 +13307,12 @@
       "101",
       "yes",
       "false"
+     ]
+    },
+    {
+     "kind": "evaluate-vote",
+     "params": [
+      "55"
      ]
     }
    ],
@@ -24780,12 +24780,6 @@
      ]
     },
     {
-     "kind": "evaluate-vote",
-     "params": [
-      "55"
-     ]
-    },
-    {
      "kind": "chat-send",
      "params": [
       "prudence",
@@ -24793,6 +24787,12 @@
       "101",
       "Pies sell, and we have the flour already.",
       "false"
+     ]
+    },
+    {
+     "kind": "evaluate-vote",
+     "params": [
+      "55"
      ]
     }
    ],

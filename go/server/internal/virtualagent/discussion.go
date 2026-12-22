@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/chat"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/discussion"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsregex"
@@ -241,49 +242,85 @@ func parseVoteResponse(response string) *voteChoice {
 	return &voteChoice{choice: choice, reason: reason}
 }
 
-// castVote is castVote: the agent's ballot, once, then the vote's
-// evaluation (it may close the vote and conclude the discussion). It is
-// refused, with ok false, for a vote of another discussion, for a closed vote
-// and for an agent that is not in this discussion.
-func (s *Service) castVote(ctx context.Context, discussionID, voteID discussion.ID, agentName string, v *voteChoice) (ok bool, err error) {
+// castVote is castVote and the post after it: the agent's ballot, once, its
+// reason as a message in the discussion, then the vote's evaluation (it may
+// close the vote and conclude the discussion). For a vote of another
+// discussion, for a closed vote and for an agent that is not in this
+// discussion it does nothing.
+//
+// Node evaluated the vote before it posted the reason. A ballot that passes a
+// conclude vote ends the discussion, and a finished one takes no posts, so
+// that reason was refused. The ballot stays first: if it cannot be stored, no
+// reason is posted for it.
+func (s *Service) castVote(ctx context.Context, d *discussionRow, discussionID, voteID discussion.ID, agentName string, v *voteChoice) error {
 	actor, err := s.Actors.RequireByName(ctx, agentName)
 	if err != nil {
-		return false, err
+		return err
 	}
-	ok, err = s.Discussions.AgentMayVote(ctx, discussionID, voteID, actor.ID)
+	ok, err := s.Discussions.AgentMayVote(ctx, discussionID, voteID, actor.ID)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if !ok {
 		s.logVA("vote-refused", logger.Fields{{Key: "voteId", Value: voteID}, {Key: "discussionId", Value: discussionID}, {Key: "agent", Value: agentName}})
-		return false, nil
+		return nil
 	}
 	var one int
 	err = s.DB.QueryRow(ctx, "SELECT 1 FROM discussion_ballots WHERE vote_id = $1 AND actor_id = $2", voteID.Param(), actor.ID).Scan(&one)
 	if err == nil {
 		s.logVA("already-voted", logger.Fields{{Key: "voteId", Value: voteID}, {Key: "agent", Value: agentName}})
-		return true, nil
+		return s.postVoteReason(ctx, d, voteID, agentName, v.reason)
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return false, err
+		return err
 	}
 	// The model's reason may be of any length. The ballot stores at most
-	// discussion.MaxReasonChars of it. The caller then posts the whole text to
-	// the discussion, except when this ballot passes a conclude vote: that
-	// ends the discussion, and a finished one takes no posts.
+	// discussion.MaxReasonChars of it, and the discussion gets the whole text.
 	reason := bindJS(v.reason)
 	if text, isText := reason.(string); isText {
 		reason = discussion.CutReason(text)
 	}
 	if _, err := s.DB.Exec(ctx, "INSERT INTO discussion_ballots (vote_id, actor_id, choice, reason) VALUES ($1, $2, $3, $4)",
 		voteID.Param(), actor.ID, bindJS(v.choice), reason); err != nil {
-		return false, err
+		return err
 	}
+	// A failed post is returned only after the evaluation: with every ballot
+	// in, the vote must close whether or not the reason could be posted.
+	postErr := s.postVoteReason(ctx, d, voteID, agentName, v.reason)
 	if err := s.Discussions.EvaluateVote(ctx, voteID); err != nil {
-		return false, err
+		// errors.Join leaves out a nil postErr.
+		return errors.Join(postErr, err)
 	}
 	s.logVA("vote-cast", logger.Fields{{Key: "voteId", Value: voteID}, {Key: "agent", Value: agentName}, {Key: "choice", Value: jsNumber(v.choice)}})
-	return true, nil
+	return postErr
+}
+
+// postVoteReason posts a ballot's reason, if it has one, to the discussion.
+// The discussion can end between the ballot and the post: a status read
+// evaluates the open votes too, and sees every ballot in. The post is then
+// refused, which is only logged, because the ballot counts and holds the
+// reason.
+func (s *Service) postVoteReason(ctx context.Context, d *discussionRow, voteID discussion.ID, agentName string, reason any) error {
+	if reason == nil {
+		return nil
+	}
+	text, err := messageParam(reason)
+	if err != nil {
+		return err
+	}
+	err = s.discussionSend(ctx, agentName, d, text, false)
+	if isNotJoined(err) {
+		s.logVA("vote-reason-not-posted", logger.Fields{{Key: "voteId", Value: voteID}, {Key: "discussionId", Value: d.ID}, {Key: "agent", Value: agentName}})
+		return nil
+	}
+	return err
+}
+
+// isNotJoined reports whether err is chat's refusal of a sender who is not in
+// the discussion, which after its end is everybody.
+func isNotJoined(err error) bool {
+	_, code := apierr.StatusAndCode(err)
+	return code == "NOT_JOINED"
 }
 
 // discussionSend posts as the agent to the discussion.
@@ -859,18 +896,8 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 			return false, err
 		}
 		if v := parseVoteResponse(text); v != nil {
-			cast, err := s.castVote(ctx, p.discussionID, p.voteID, agent.Name, v)
-			if err != nil {
+			if err := s.castVote(ctx, d, p.discussionID, p.voteID, agent.Name, v); err != nil {
 				return false, err
-			}
-			if cast && v.reason != nil {
-				reasonText, err := messageParam(v.reason)
-				if err != nil {
-					return false, err
-				}
-				if err := s.discussionSend(ctx, agent.Name, d, reasonText, false); err != nil {
-					return false, err
-				}
 			}
 		} else if jsutil.Trim(text) != "" {
 			s.logVA("vote-parse-failed", logger.Fields{{Key: "discussionId", Value: p.discussionID}, {Key: "agent", Value: agent.Name}})
@@ -954,7 +981,9 @@ func replyText(response any) (text string, posted bool, err error) {
 // try), error_log, a [Malfunction] post, the agent leaves the discussion
 // (a failure there is only logged) and goes to error status, where the error
 // ping picks it up. A failed post or status change is returned, which ends
-// the wave, as Node's rejection did.
+// the wave, as Node's rejection did. Only a post refused because the
+// discussion has ended is not: nobody is left to read the notice, and the
+// agent still goes to error status.
 func (s *Service) discussionFailed(ctx context.Context, agent *Agent, d *discussionRow, p *vaPayload, cause error) error {
 	provider, model := str(agent.Provider), str(agent.Model)
 	var usageID *int
@@ -972,7 +1001,7 @@ func (s *Service) discussionFailed(ctx context.Context, agent *Agent, d *discuss
 	// No trigger: once the agent has left, its post passes for a human
 	// message, and the other agents would answer it.
 	notice := "[Malfunction] " + agent.Name + " encountered an error and is leaving the discussion: " + cause.Error()
-	if _, _, err := s.Chat.Send(ctx, chat.SendInput{FromAgent: agent.Name, DiscussionID: int64(d.ID), Message: &notice, NoTrigger: true}); err != nil {
+	if _, _, err := s.Chat.Send(ctx, chat.SendInput{FromAgent: agent.Name, DiscussionID: int64(d.ID), Message: &notice, NoTrigger: true}); err != nil && !isNotJoined(err) {
 		return err
 	}
 	s.leaveDiscussion(ctx, agent, p)
