@@ -30,13 +30,14 @@ function useDiscussions({ api, showToast, onEvent }) {
     // arrives, a newer load started (or the dialog was closed), and the answer
     // is dropped.
     let currentDiscussionRequest = 0; // the discussion dialog
+    let currentChatRequest = 0;       // its transcript, which can load again alone
     let currentListRequest = 0;       // the discussion list
 
     // The discussion the dialog is for, set when its load starts. null: closed.
     let openDiscussionId = null;
 
-    // The live messages that came since a transcript load started. null again
-    // when the transcript is on the page.
+    // The live messages that came since a transcript load started. null: no
+    // load runs.
     let liveDuringLoad = null;
 
     async function loadDiscussions() {
@@ -58,19 +59,13 @@ function useDiscussions({ api, showToast, onEvent }) {
     async function viewDiscussion(id) {
         const requestId = ++currentDiscussionRequest;
         openDiscussionId = id;
-        liveDuringLoad = [];
-        discussionChat.value = null;
+        dropTranscript();
         try {
             const data = await api('/admin/discussions/detail', { discussion_id: id });
             if (requestId !== currentDiscussionRequest) return;
             selectedDiscussion.value = data;
             // Auto-load transcript
-            const chat = await fetchDiscussionMessages(api, id);
-            if (requestId !== currentDiscussionRequest) return;
-            showTranscript(chat);
-            // Scroll dialog to bottom so chat input is visible
-            await nextTick();
-            scrollDiscussionToBottom();
+            await loadDiscussionChat(id);
         } catch (err) {
             console.error('Failed to load discussion:', err);
         }
@@ -84,28 +79,34 @@ function useDiscussions({ api, showToast, onEvent }) {
         }
     }
 
-    // Puts a loaded transcript on the page. The server can have read it before
-    // a message that has arrived live since, so those are added after it.
-    function showTranscript(chat) {
-        discussionChat.value = chat.messages;
-        discussionChatCut.value = chat.cut;
-        const live = liveDuringLoad;
-        liveDuringLoad = null;
-        live.forEach(appendLiveMessage);
-    }
-
     async function loadDiscussionChat(id) {
-        const requestId = ++currentDiscussionRequest;
+        const requestId = ++currentChatRequest;
         liveDuringLoad = [];
         try {
             const chat = await fetchDiscussionMessages(api, id);
-            if (requestId !== currentDiscussionRequest) return;
-            showTranscript(chat);
+            if (requestId !== currentChatRequest) return;
+            discussionChat.value = chat.messages;
+            discussionChatCut.value = chat.cut;
+            // The server can have read the transcript before a message that
+            // has arrived live since, so add those.
+            liveDuringLoad.forEach(appendLiveMessage);
+            liveDuringLoad = null;
+            // Scroll dialog to bottom so chat input is visible
             await nextTick();
             scrollDiscussionToBottom();
         } catch (err) {
+            if (requestId === currentChatRequest) {
+                liveDuringLoad = null;
+            }
             console.error('Failed to load discussion chat:', err);
         }
+    }
+
+    // Takes the transcript off the page, and drops one that is still loading.
+    function dropTranscript() {
+        currentChatRequest++;
+        liveDuringLoad = null;
+        discussionChat.value = null;
     }
 
     function startCreateDiscussion() {
@@ -124,6 +125,7 @@ function useDiscussions({ api, showToast, onEvent }) {
         discussionTopic.value = discussionTopic.value.trim();
         if (!discussionTopic.value || discussionParticipants.value.length === 0) return;
         discussionCreateSaving.value = true;
+        const requestId = currentDiscussionRequest;
         try {
             const data = await api('/admin/discussions/create', {
                 topic: discussionTopic.value,
@@ -135,8 +137,11 @@ function useDiscussions({ api, showToast, onEvent }) {
             const newId = data.discussion ? data.discussion.id : data.discussion_id;
             showToast('Discussion #' + newId + ' created');
             await loadDiscussions();
-            // Open the new discussion
-            await viewDiscussion(newId);
+            // Open the new discussion, unless the user pressed Escape or
+            // opened another one meanwhile
+            if (requestId === currentDiscussionRequest) {
+                await viewDiscussion(newId);
+            }
         } catch (err) {
             showToast(err.message || 'Failed to create discussion', 'error');
         } finally {
@@ -223,9 +228,8 @@ function useDiscussions({ api, showToast, onEvent }) {
     function closeDiscussion() {
         currentDiscussionRequest++; // an answer still on its way must not open it again
         openDiscussionId = null;
-        liveDuringLoad = null;
         selectedDiscussion.value = null;
-        discussionChat.value = null;
+        dropTranscript();
     }
 
     function closeDialogs() {
