@@ -150,6 +150,9 @@ func TestSearchSQLMatchesNode(t *testing.T) {
 			if !c.Args.LimitMissing {
 				in.Limit = jsutil.ToNumber(c.Args.Limit)
 			}
+			if in.Limit > SearchMaxLimit {
+				t.Skip("Node had no maximum limit; TestSearchCapsTheLimit covers it")
+			}
 			if c.Args.Readable != nil {
 				in.Readable = c.Args.Readable
 				in.FilterReadable = true

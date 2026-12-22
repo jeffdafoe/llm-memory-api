@@ -416,14 +416,12 @@ func (rt *Routes) grep(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	results, err := rt.Service.Grep(r.Context(), in)
+	answer, err := rt.Service.Grep(r.Context(), in)
 	if err != nil {
 		return err
 	}
-	if err := fence.Check(r.Context(), GrepReadItems(in, results)...); err != nil {
+	if err := fence.Check(r.Context(), GrepReadItems(in, answer.Results)...); err != nil {
 		return err
 	}
-	return httpapi.WriteJSON(w, http.StatusOK, struct {
-		Results []GrepResult `json:"results"`
-	}{results})
+	return httpapi.WriteJSON(w, http.StatusOK, answer)
 }

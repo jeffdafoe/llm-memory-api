@@ -158,7 +158,8 @@ func TestTakeSlot(t *testing.T) {
 func TestMaxInFlightOverride(t *testing.T) {
 	s := admitService(t, "100", "5")
 	n := 1.0
-	s.overrideCache = map[string]overrideEntry{"va": {at: s.nowMs(), overrides: &rateOverrides{maxInFlight: &n}}}
+	cache := s.overrides()
+	cache.SetIfCurrent(cache.Generation(), "va", &rateOverrides{maxInFlight: &n}, s.now().Add(time.Minute))
 	ctx := context.Background()
 	if _, err := s.admit(ctx, "va", ""); err != nil {
 		t.Fatal(err)

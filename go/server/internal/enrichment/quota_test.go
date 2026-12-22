@@ -1,9 +1,13 @@
 package enrichment
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/providers"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/virtualagent"
 )
 
 type quotaConfig map[string]string
@@ -47,5 +51,34 @@ func TestTakeQuota(t *testing.T) {
 	}
 	if missing.takeQuota("a") {
 		t.Fatal("missing key: default quota not applied")
+	}
+}
+
+// failingAgents is a configured enrichment agent whose every call fails.
+type failingAgents struct{ err error }
+
+func (failingAgents) LoadAgent(ctx context.Context, name string) (*virtualagent.Agent, error) {
+	v := "x"
+	return &virtualagent.Agent{Name: name, Virtual: true, Provider: &v, Model: &v, APIKey: &v}, nil
+}
+
+func (f failingAgents) Invoke(ctx context.Context, agentName string, opts virtualagent.InvokeOptions) (*virtualagent.InvokeResult, error) {
+	return nil, f.err
+}
+
+// A call that found the server busy was never made, so it does not use up
+// the namespace's quota (LLM-1436). A call that failed does.
+func TestBusyCallKeepsTheQuota(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		used int
+	}{{providers.ErrBusy, 0}, {errors.New("provider down"), 1}} {
+		e := &Enricher{Config: quotaConfig{"note_enrichment_enabled": "true", "note_enrichment_daily_quota": "2"}, Agents: failingAgents{c.err}}
+		if err := e.Enrich(context.Background(), 1, "ns", "notes/a", "t", "text", nil); err != nil {
+			t.Fatal(err)
+		}
+		if n := e.quotaUsed["ns"]; n != c.used {
+			t.Errorf("%v: %d calls used, want %d", c.err, n, c.used)
+		}
 	}
 }

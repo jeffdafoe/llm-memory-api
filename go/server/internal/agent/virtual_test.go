@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -23,6 +24,7 @@ type fakeAgents struct {
 	limits    map[string]virtualagent.RateLimit
 	limitErr  error
 	looked    []string
+	lookups   int
 	invoked   []string
 	opts      []virtualagent.InvokeOptions
 	ctxErr    error
@@ -34,15 +36,21 @@ type fakeAgents struct {
 	started, release chan struct{}
 }
 
-func (f *fakeAgents) EffectiveRateLimit(_ context.Context, agent string) (virtualagent.RateLimit, error) {
-	f.looked = append(f.looked, agent)
+func (f *fakeAgents) EffectiveRateLimits(_ context.Context, agents []string) (map[string]virtualagent.RateLimit, error) {
+	f.lookups++
+	f.looked = append(f.looked, agents...)
 	if f.limitErr != nil {
-		return virtualagent.RateLimit{}, f.limitErr
+		return nil, f.limitErr
 	}
-	if rl, ok := f.limits[agent]; ok {
-		return rl, nil
+	out := map[string]virtualagent.RateLimit{}
+	for _, agent := range agents {
+		rl, ok := f.limits[agent]
+		if !ok {
+			rl = virtualagent.RateLimit{Limit: 10, WindowMs: 60000, CooldownMs: 30000}
+		}
+		out[agent] = rl
 	}
-	return virtualagent.RateLimit{Limit: 10, WindowMs: 60000, CooldownMs: 30000}, nil
+	return out, nil
 }
 
 func (f *fakeAgents) Invoke(ctx context.Context, agent string, opts virtualagent.InvokeOptions) (*virtualagent.InvokeResult, error) {
@@ -159,7 +167,7 @@ func TestVirtualNoBody(t *testing.T) {
 	}
 }
 
-// Slugs are looked up once each in first-seen order; the answer is in
+// Slugs are looked up in one call, once each in first-seen order; the answer is in
 // JavaScript key order (array-index keys first), with __proto__ left out
 // and NaN written as null.
 func TestRateLimitAnswer(t *testing.T) {
@@ -178,6 +186,9 @@ func TestRateLimitAnswer(t *testing.T) {
 		`"alpha":{"limit":10,"window_ms":60000,"cooldown_ms":30000}}}`
 	if rec.Code != 200 || rec.Body.String() != want {
 		t.Errorf("%d %s", rec.Code, rec.Body)
+	}
+	if fa.lookups != 1 {
+		t.Errorf("%d lookups, want 1", fa.lookups)
 	}
 	looked := []string{"zeta", "7", "bad", "__proto__", "alpha"}
 	if len(fa.looked) != len(looked) {
@@ -272,6 +283,8 @@ func TestTickErrors(t *testing.T) {
 		{"cost", costErr, 402, "COST_LIMIT", costErr.Error()},
 		{"cost for a rate-limited name", &virtualagent.OverCostLimitError{Agent: "rate-limited-npc", Reason: "x"},
 			429, "RATE_LIMITED", "Agent rate-limited-npc over cost limit: x"},
+		{"busy", fmt.Errorf("%w: %w", providers.ErrBusy, context.DeadlineExceeded), 429, "RATE_LIMITED",
+			"Server busy — too many model calls at once, so this one was not made: context deadline exceeded"},
 		{"provider text", errors.New("upstream says: over cost limit"), 402, "COST_LIMIT", "upstream says: over cost limit"},
 	}
 	for _, c := range cases {

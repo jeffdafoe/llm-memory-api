@@ -268,6 +268,9 @@ func (s *Service) HandleDirectMail(ctx context.Context, virtualAgentName, fromAg
 // answerMail is handleDirectMail's try block.
 func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailID string, m incomingMail) error {
 	provider, model := *agent.Provider, *agent.Model
+	if err := checkPrice(agent); err != nil {
+		return err
+	}
 	apiKey, err := s.Providers.DecryptAPIKey(*agent.APIKey)
 	if err != nil {
 		return err
@@ -385,10 +388,8 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 	if err != nil {
 		return err
 	}
-	cost, err := providers.CalculateCost(provider, model, result.Usage)
-	if err != nil {
-		return err
-	}
+	// recordUsage warns when the cost is not known.
+	cost, _ := callCost(provider, model, result.Usage)
 	callLog := CallLog{
 		ActorID: agent.ActorID, AgentName: agent.Name, Context: "mail", ContextID: mailID,
 		Provider: provider, Model: model, SystemPrompt: &system, UserMessage: userMessage,

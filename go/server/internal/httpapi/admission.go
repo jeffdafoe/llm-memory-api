@@ -41,7 +41,8 @@ import (
 // As a workload sample, not a bound: with the budget full (eight 3 MB image
 // mails and sixty-four 256 KiB bodies, all parsed and kept), the requests
 // held 92 MiB of heap, 2.4 times their body bytes. Image pixel decodes come
-// on top; decodeSlots in internal/mail/attachments.go lets two run at once.
+// on top: one at a time, of at most 100 MB (decodeSlots and MaxDecodeBytes in
+// internal/mail/attachments.go).
 //
 // The limits are far above real traffic. In the week to 2026-12-11 the
 // largest body was a 2.97 MB mail with image attachments, and no two bodies

@@ -27,9 +27,11 @@ const maxListNamespaces = 500
 // defaultAdminListLimit is the admin listing's `limit || 200`.
 var defaultAdminListLimit = json.RawMessage("200")
 
+// adminListLimit is the caller's limit, at most notes.ListMaxLimit (500) as
+// in the clients' note listing, and the most the dashboard asks for.
 func adminListLimit(f httpapi.Fields) json.RawMessage {
 	if f.Truthy("limit") {
-		return f.Raw("limit")
+		return notes.ClientListLimit(f.Raw("limit"))
 	}
 	return defaultAdminListLimit
 }
@@ -42,7 +44,9 @@ type listResult struct {
 
 // notesList is POST /admin/notes/list: one namespace, or with `namespaces`
 // several in one call (LLM-829). Every namespace of a batch is checked
-// before any is read, so one unreadable namespace refuses the whole batch.
+// before any is read, so one unreadable namespace refuses the whole batch. A
+// namespace named more than once is listed once, at its first place:
+// otherwise 500 copies of one name would give 500 times its notes.
 func (rt *ContentRoutes) notesList(w http.ResponseWriter, r *http.Request) error {
 	f, ok := httpapi.BodyFields(r)
 	if !ok {
@@ -52,18 +56,22 @@ func (rt *ContentRoutes) notesList(w http.ResponseWriter, r *http.Request) error
 		elems, isArray := f.Array("namespaces")
 		names := make([]string, 0, len(elems))
 		valid := isArray
+		seen := map[string]bool{}
 		for _, e := range elems {
 			var s string
 			if len(e) == 0 || e[0] != '"' || json.Unmarshal(e, &s) != nil || s == "" {
 				valid = false
 				break
 			}
-			names = append(names, s)
+			if !seen[s] {
+				seen[s] = true
+				names = append(names, s)
+			}
 		}
 		if !valid {
 			return httpapi.BadRequest(w, "namespaces must be an array of namespace names")
 		}
-		if len(names) > maxListNamespaces {
+		if len(elems) > maxListNamespaces {
 			return httpapi.BadRequest(w, fmt.Sprintf("At most %d namespaces per request", maxListNamespaces))
 		}
 		for _, ns := range names {

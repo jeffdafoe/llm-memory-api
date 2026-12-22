@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -16,10 +17,10 @@ import (
 // and /agent/rate-limit call (*virtualagent.Service).
 type VirtualAgents interface {
 	Invoke(ctx context.Context, agentName string, opts virtualagent.InvokeOptions) (*virtualagent.InvokeResult, error)
-	EffectiveRateLimit(ctx context.Context, agentName string) (virtualagent.RateLimit, error)
+	EffectiveRateLimits(ctx context.Context, agentNames []string) (map[string]virtualagent.RateLimit, error)
 }
 
-// Bounds on one /agent/rate-limit batch: each slug is an override lookup.
+// Bounds on one /agent/rate-limit batch, whose slugs all go into one query.
 const (
 	rateLimitBatchMax    = 200
 	rateLimitSlugMaxLen  = 200
@@ -73,17 +74,18 @@ func (rt *Routes) rateLimit(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 
+	effective, err := rt.Agents.EffectiveRateLimits(r.Context(), unique)
+	if err != nil {
+		return err
+	}
 	limits := jsutil.NewObject()
 	for _, slug := range unique {
-		eff, err := rt.Agents.EffectiveRateLimit(r.Context(), slug)
-		if err != nil {
-			return err
-		}
 		// limits["__proto__"] = {...} set the object's prototype in Node,
-		// so JSON.stringify left that slug out. The lookup still ran.
+		// so JSON.stringify left that slug out.
 		if slug == "__proto__" {
 			continue
 		}
+		eff := effective[slug]
 		// NaN (a setting parseInt cannot read) is written as null, as
 		// JSON.stringify writes it.
 		entry := jsutil.NewObject()
@@ -169,7 +171,9 @@ func (rt *Routes) tick(w http.ResponseWriter, r *http.Request) error {
 		if message == "" {
 			message = tickFallbackMessage
 		}
-		if strings.Contains(message, tickRateLimitedMatch) {
+		// A busy server (LLM-1436) gets the same answer as a rate limit: the
+		// model did not run, try again later.
+		if errors.Is(err, providers.ErrBusy) || strings.Contains(message, tickRateLimitedMatch) {
 			httpapi.WriteError(w, http.StatusTooManyRequests, "RATE_LIMITED", message)
 			return nil
 		}
@@ -197,7 +201,8 @@ func (rt *Routes) tick(w http.ResponseWriter, r *http.Request) error {
 }
 
 // tickMargin is the time a tick may take beyond the provider call's own
-// timeout, for the reads before it.
+// timeout, for the reads before it and the wait for a model call slot (at
+// most 30 s, providers.slotWait).
 const tickMargin = 60 * time.Second
 
 // tickTimeout is the provider timeout as the providers read it

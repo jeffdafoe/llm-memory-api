@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	// The blank imports register the PNG and JPEG decoders with the image
 	// package, so image.DecodeConfig and image.Decode read those formats.
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -43,23 +45,38 @@ const MaxAttachmentBytes = 3 * 1024 * 1024
 // not universal), and the standard library decodes both in full.
 var imageTypes = map[string]string{"image/png": "png", "image/jpeg": "jpeg"}
 
-// MaxImageSide and MaxImagePixels bound an image's dimensions, checked from
-// its header before it is decoded: decoding allocates about four bytes a
-// pixel, and a small file can declare a huge image.
+// The limits on an image's size, checked from its header before it is
+// decoded, because a small file can declare a huge image.
 const (
 	MaxImageSide   = 4096
 	MaxImagePixels = 12_000_000
 	// MaxMessagePixels bounds the pixels of all of one message's images
-	// together (LLM-1284): eight images at the per-image limit would decode
-	// to several hundred MB.
+	// together (LLM-1284), and so the decode work one send can ask for.
 	MaxMessagePixels = 24_000_000
+
+	// MaxDecodeBytes is the most memory the decode of one image may take
+	// (LLM-1434). Pixels alone do not bound it: a 12 MP image takes 36 MB as
+	// a plain JPEG and up to 228 MB as a progressive one. decodeCost works
+	// out an image's need from its header, and an image over the budget is
+	// refused. decodeSlots lets one decode run at a time, so this is also
+	// the most that all image checks hold at once: a quarter of the
+	// service's GOMEMLIMIT (400 MiB). A decode uses up to 1 MB more for row
+	// buffers and the decompressor. Memory of finished decodes can stay
+	// allocated until the garbage collector runs; GOMEMLIMIT, a target and
+	// not a hard limit, makes it run before that adds up (a test program with
+	// 60 MiB of other data and a constant stream of the costliest images
+	// peaked at 395 MiB).
+	//
+	// What it allows: every 12 MP image except a progressive JPEG (5.2 MP)
+	// and an interlaced PNG with 16 bits a channel (6.2 MP).
+	MaxDecodeBytes = 100_000_000
 )
 
-// decodeSlots bounds how many images the whole server decodes at once
-// (LLM-1284). A full decode of a 12 MP image allocates about 48 MB, so
-// parallel sends could otherwise exhaust the VPS's memory. It is a buffered
-// channel used as a semaphore: a send takes a slot, a receive frees it.
-var decodeSlots = make(chan struct{}, 2)
+// decodeSlots lets the whole server decode one image at a time (LLM-1284,
+// LLM-1434), so parallel sends cannot add up to more than MaxDecodeBytes. It
+// is a buffered channel used as a semaphore: a send takes the slot, a
+// receive frees it.
+var decodeSlots = make(chan struct{}, 1)
 
 // decodeWaiters counts the decodes taking or waiting for a slot. Each holds
 // its request's attachments (up to 3 MiB) while it waits, so past
@@ -71,6 +88,14 @@ const (
 	maxDecodeWaiters  = 8
 	decodeWaitTimeout = 30 * time.Second
 )
+
+// decodeTimeout is the longest one decode may take. A 12 MP image takes well
+// under a second, but a progressive JPEG can ask for tens of thousands of
+// passes over the picture in 3 MiB, which is minutes of work, and would keep
+// the only slot all that time. The decoder is stopped at its next read of the
+// file (contextReader), so it can run a little over. A variable so that a test
+// can shorten it.
+var decodeTimeout = 10 * time.Second
 
 var errDecodeBusy = apierr.New(http.StatusServiceUnavailable, "The server is busy reading other images; try again shortly")
 
@@ -159,8 +184,9 @@ func validateAttachments(ctx context.Context, list []Attachment) error {
 	return nil
 }
 
-// checkImageHeader reads the image's header only: the format, and
-// dimensions within the limits. It returns the pixel count.
+// checkImageHeader reads the image's header only: the format, the
+// dimensions within the limits, and the decode within MaxDecodeBytes. It
+// returns the pixel count.
 func checkImageHeader(data []byte, format string) (int, error) {
 	conf, got, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
@@ -174,13 +200,103 @@ func checkImageHeader(data []byte, format string) (int, error) {
 		return 0, fmt.Errorf("%dx%d is outside the limits (at most %d a side, %d pixels)",
 			conf.Width, conf.Height, MaxImageSide, MaxImagePixels)
 	}
+	cost, err := decodeCost(data, format, conf)
+	if err != nil {
+		return 0, err
+	}
+	if cost > MaxDecodeBytes {
+		advice := "save it without interlacing"
+		if format == "jpeg" {
+			advice = "save it as a baseline (not progressive) JPEG"
+		}
+		return 0, fmt.Errorf("%dx%d in this form takes too much memory to check (%d MB, at most %d MB): %s, or make it smaller",
+			conf.Width, conf.Height, cost/1_000_000, MaxDecodeBytes/1_000_000, advice)
+	}
 	return conf.Width * conf.Height, nil
 }
 
+// progressiveMarker is the two bytes that start the frame header of a
+// progressive JPEG.
+var progressiveMarker = []byte{0xff, 0xc2}
+
+// decodeCost is the most memory, in bytes, that image.Decode takes for the
+// pixels of an image, worked out from its header. It counts everything the
+// decoder allocates for them, also what it could free before the end;
+// TestAcceptedImagesStayInTheDecodeBudget holds it against the real decoders.
+// The rest is small: under 1 MB, plus 4 KB for each unknown chunk of a PNG,
+// which is garbage as soon as the chunk is read.
+//
+// It does not go by conf.ColorModel, except to refuse CMYK, because the
+// decoders may allocate more than that suggests: a marker that turns a JPEG
+// into RGB can come after the part DecodeConfig reads, and a gray PNG with a
+// transparent level decodes to four channels.
+func decodeCost(data []byte, format string, conf image.Config) (int, error) {
+	if format == "jpeg" {
+		// The most costly form (24 bytes a pixel), used for print and not by
+		// screenshots or cameras.
+		if conf.ColorModel == color.CMYKModel {
+			return 0, errors.New("a CMYK JPEG is not accepted; save it as RGB")
+		}
+		// 3 bytes a pixel for the picture, and 4 for the RGBA copy Go makes
+		// of a JPEG that holds RGB.
+		perPixel := 3 + 4
+		// A progressive file also keeps one int32 a pixel for each of the
+		// three components until its last pass. DecodeConfig does not tell
+		// which kind it is, so look for the marker anywhere in the file
+		// instead of following the file's structure as the decoder does: a
+		// decoder that sees a progressive frame has read these two bytes
+		// next to each other, so this cannot miss one. It can only be wrong
+		// the safe way, when a baseline file has the two bytes in its
+		// metadata (the picture data never has them).
+		if bytes.Contains(data, progressiveMarker) {
+			perPixel += 3 * 4
+		}
+		// The decoder works in whole blocks of up to 32x32 pixels.
+		return roundUp32(conf.Width) * roundUp32(conf.Height) * perPixel, nil
+	}
+
+	// PNG: the bit depth and the interlace flag are bytes of the IHDR chunk.
+	// The PNG standard wants that chunk first, so they are at a fixed place;
+	// Go's decoder also takes a file with some other chunk before it.
+	const ihdrName, ihdrDepth, ihdrInterlace = 12, 24, 28
+	if len(data) <= ihdrInterlace || string(data[ihdrName:ihdrName+4]) != "IHDR" {
+		return 0, errors.New("not a readable image (the PNG does not start with its header chunk)")
+	}
+	perPixel := 4
+	if data[ihdrDepth] == 16 {
+		perPixel = 8
+	}
+	// An interlaced PNG is decoded as seven smaller pictures, together as big
+	// as the whole, that are copied into it.
+	if data[ihdrInterlace] != 0 {
+		perPixel *= 2
+	}
+	return conf.Width * conf.Height * perPixel, nil
+}
+
+func roundUp32(n int) int { return (n + 31) / 32 * 32 }
+
+// contextReader is a reader that fails once its context has ended. The image
+// decoders take no context, but they read the file piece by piece, so this
+// stops them at their next read.
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
 // decodeImage decodes the whole image, which catches a file cut short after
-// its header, holding one of decodeSlots while it does. A wait for a slot
+// its header, holding the decode slot while it does. A wait for the slot
 // ends with ctx, or after decodeWaitTimeout with errDecodeBusy; with too
-// many waiting already it is errDecodeBusy at once.
+// many waiting already it is errDecodeBusy at once. The decode itself ends
+// with ctx, or after decodeTimeout. The caller has checked the header
+// (checkImageHeader), which is what bounds the memory.
 func decodeImage(ctx context.Context, data []byte) error {
 	if decodeWaiters.Add(1) > maxDecodeWaiters {
 		decodeWaiters.Add(-1)
@@ -199,7 +315,16 @@ func decodeImage(ctx context.Context, data []byte) error {
 		return errDecodeBusy
 	}
 	defer func() { <-decodeSlots }()
-	if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
+	decodeCtx, cancel := context.WithTimeout(ctx, decodeTimeout)
+	defer cancel()
+	if _, _, err := image.Decode(contextReader{decodeCtx, bytes.NewReader(data)}); err != nil {
+		// ctx first: decodeCtx ends with it too.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if decodeCtx.Err() != nil {
+			return errors.New("the image takes too long to decode")
+		}
 		return fmt.Errorf("the image does not decode (%v)", err)
 	}
 	return nil

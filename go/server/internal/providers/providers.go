@@ -73,16 +73,35 @@ func (p *Providers) client() *http.Client {
 // maxCalls is how many model calls run at the same time; more wait.
 const maxCalls = 32
 
-// acquire waits for a free slot for a model call, or until ctx ends. The
-// channel's buffer is the limit: a send blocks while it is full. The caller
-// runs release when the call is done.
+// slotWait is how long a call waits for a free slot before it fails as busy
+// (LLM-1436). The salem engine gives up on a turn after 90 s and /agent/tick
+// allows 60 s beside the call itself (agent.tickMargin), so a longer wait
+// would start calls whose answer nobody reads.
+const slotWait = 30 * time.Second
+
+// ErrBusy is a call that got no slot: slotWait passed, or the caller's
+// context ended while it waited (the error then wraps that error too). No
+// request went to the provider, so the caller must not count the call.
+var ErrBusy = errors.New("Server busy — too many model calls at once, so this one was not made")
+
+// acquire waits for a free slot for a model call, at most slotWait or until
+// ctx ends. The channel's buffer is the limit: a send blocks while it is
+// full. The caller runs release when the call is done. A failed wait took
+// nothing, so it has nothing to give back.
 func (p *Providers) acquire(ctx context.Context) (release func(), err error) {
 	p.slotsOnce.Do(func() { p.slots = make(chan struct{}, maxCalls) })
+	timeout := time.NewTimer(slotWait)
+	defer timeout.Stop()
+	// select waits for whichever of the three comes first.
 	select {
 	case p.slots <- struct{}{}:
 		return func() { <-p.slots }, nil
+	case <-timeout.C:
+		p.logProvider("slots-busy", logger.Fields{{Key: "slots", Value: maxCalls}, {Key: "waitedSeconds", Value: int(slotWait / time.Second)}})
+		return nil, ErrBusy
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		// Two %w: errors.Is finds ErrBusy and the context's error.
+		return nil, fmt.Errorf("%w: %w", ErrBusy, ctx.Err())
 	}
 }
 
@@ -388,8 +407,11 @@ type adapter struct {
 	aliases            []string
 	models             Models
 	acceptsTurnContext bool
-	createCall         func(p *Providers, model, apiKey string, conf any) callFunc
-	formatPricing      func(p *Providers, modelID string, conf any) string
+	// billsInAnswer: the provider reports each call's cost in its answer, so a
+	// model needs no price in the registry (see CheckPrice).
+	billsInAnswer bool
+	createCall    func(p *Providers, model, apiKey string, conf any) callFunc
+	formatPricing func(p *Providers, modelID string, conf any) string
 }
 
 var adapters = []*adapter{anthropicAdapter, googleAdapter, openaiAdapter, openrouterAdapter, perplexityAdapter, xaiAdapter}
@@ -505,19 +527,53 @@ func withTimeout(ctx context.Context, seconds float64, provider, model string, f
 	return res, err
 }
 
-// GetModelPricing returns a copy of a model's pricing, or nil.
+// GetModelPricing returns a copy of a model's pricing, or nil. A model may be
+// set by the provider's own id for it (apiId, "claude-haiku-4-5-20251001")
+// instead of the registry's; it is the same model at the same price.
 func GetModelPricing(provider, modelID string) (*Pricing, error) {
-	_, m, err := lookupModel(provider, modelID)
-	if err != nil || m == nil {
+	a, m, err := lookupModel(provider, modelID)
+	if err != nil || a == nil {
 		return nil, err
 	}
+	if m == nil && modelID != "" {
+		for _, candidate := range a.models {
+			if candidate.APIID == modelID {
+				m = candidate
+				break
+			}
+		}
+	}
+	if m == nil {
+		return nil, nil
+	}
 	return m.Pricing.clone(), nil
+}
+
+// CheckPrice refuses a model whose calls could not be costed: the registry has
+// no price for it, and the provider does not report the cost in its answer.
+// It is asked before a call, because after one the money is spent and the
+// agent's cost limits cannot count it. An unknown provider passes:
+// CreateProvider refuses it with its own message.
+func CheckPrice(provider, modelID string) error {
+	a, err := resolveProvider(provider)
+	if err != nil || a == nil || a.billsInAnswer {
+		return nil
+	}
+	pricing, err := GetModelPricing(provider, modelID)
+	if err != nil {
+		return err
+	}
+	if pricing == nil {
+		return fmt.Errorf("no price is known for the model %s/%s, so it was not called", provider, modelID)
+	}
+	return nil
 }
 
 // CalculateCost is the dollar cost of one call: the provider's own cost
 // when it reported a finite non-negative one, else the registry pricing
 // (per million tokens; Anthropic cache tiers priced apart; Perplexity's
-// per-request fee per thousand requests).
+// per-request fee per thousand requests). It fails when neither is known; a
+// caller that has an answer in hand still records and delivers it.
 func CalculateCost(provider, modelID string, usage Usage) (float64, error) {
 	if usage.Cost != nil {
 		c := *usage.Cost

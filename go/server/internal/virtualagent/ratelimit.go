@@ -4,12 +4,17 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/providers"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/ttlcache"
 )
 
 // The rate limiter (Node's callHistory and countedScenes). Times are
@@ -31,6 +36,11 @@ type limiter struct {
 	// calls running at once all see the same total; capping them bounds
 	// how far a burst can go past the budget.
 	inFlight map[string]int
+	// ownerInFlight: owner -> the same calls, summed over the agents of one
+	// account (LLM-1436; slotOwner). All agents share the server's model call
+	// slots (providers.maxCalls), and this keeps one account from taking
+	// them all. Agents that are exempt are not in it.
+	ownerInFlight map[int]int
 }
 
 type callHistory struct {
@@ -89,12 +99,7 @@ type rateOverrides struct {
 	maxInFlight *float64
 }
 
-type overrideEntry struct {
-	at        float64
-	overrides *rateOverrides
-}
-
-const overrideCacheTTL = 60 * 1000
+const overrideCacheTTL = time.Minute
 
 // mergeRateLimit is virtual-agent-rate-limit.js: each override that is set
 // replaces its global.
@@ -145,43 +150,144 @@ func isNullish(v any) bool {
 	return v == nil || v == jsutil.Undefined
 }
 
-// rateLimitOverrides reads the agent's overrides from its configuration
-// JSON, cached for 60 seconds. A failure is logged and caches no overrides.
-func (s *Service) rateLimitOverrides(ctx context.Context, agentName string) *rateOverrides {
-	now := s.nowMs()
-	s.overrideMu.Lock()
-	if e, ok := s.overrideCache[agentName]; ok && now-e.at < overrideCacheTTL {
-		s.overrideMu.Unlock()
-		return e.overrides
-	}
-	s.overrideMu.Unlock()
+// overrides is the override cache. The first use gives it the service's
+// clock: a Service is built as a plain struct with no constructor, and
+// sync.Once runs the function exactly once however many goroutines call.
+func (s *Service) overrides() *ttlcache.Cache[string, *rateOverrides] {
+	s.overrideOnce.Do(func() { s.overrideCache.Now = s.now })
+	return &s.overrideCache
+}
 
-	overrides, err := s.readRateLimitOverrides(ctx, agentName)
+// rateLimitOverrides reads one agent's overrides from its configuration
+// JSON, cached for 60 seconds. A failure is logged and caches no overrides.
+//
+// It is for the limiter, whose agent the caller has already loaded. The
+// names of a request body go through rateLimitOverridesFor, which never
+// caches a name it did not find.
+//
+// An expired entry is not used again, but it stays in memory until the next
+// write to the cache. There is at most one for each real agent's name.
+func (s *Service) rateLimitOverrides(ctx context.Context, agentName string) *rateOverrides {
+	cache := s.overrides()
+	if o, ok := cache.Get(agentName); ok {
+		return o
+	}
+	gen := cache.Generation()
+	overrides, found, err := s.readRateLimitOverrides(ctx, agentName)
 	if err != nil {
-		s.logVA("rate-limit-override-read-failed", logger.Fields{{Key: "agent", Value: agentName}, {Key: "error", Value: err.Error()}})
+		s.logOverrideReadFailed(agentName, err)
+		// Another call may have read the overrides while this read was
+		// failing: use those, and do not replace them with none. Overrides
+		// cached between this look and the store below are still replaced,
+		// and the agent then has the default limits for up to 60 seconds.
+		if o, ok := cache.Get(agentName); ok {
+			return o
+		}
 		overrides = nil
 	}
-	s.overrideMu.Lock()
-	if s.overrideCache == nil {
-		s.overrideCache = map[string]overrideEntry{}
+	if found || err != nil {
+		cache.SetIfCurrent(gen, agentName, overrides, s.now().Add(overrideCacheTTL))
 	}
-	s.overrideCache[agentName] = overrideEntry{at: s.nowMs(), overrides: overrides}
-	s.overrideMu.Unlock()
 	return overrides
 }
 
-func (s *Service) readRateLimitOverrides(ctx context.Context, agentName string) (*rateOverrides, error) {
+// rateLimitOverridesFor is rateLimitOverrides for many names, with at most
+// one query. Only agents that have overrides are in the result; reading a
+// missing key of a Go map gives nil, which means no overrides.
+//
+// The names may be anything a caller sent (LLM-1435), so only a name whose
+// agent_configuration row was read is cached: neither an unknown name nor
+// a failed query leaves an entry.
+func (s *Service) rateLimitOverridesFor(ctx context.Context, names []string) map[string]*rateOverrides {
+	out := map[string]*rateOverrides{}
+	cache := s.overrides()
+	var uncached []string
+	for _, name := range names {
+		if o, ok := cache.Get(name); ok {
+			out[name] = o
+		} else if utf8.ValidString(name) && !strings.Contains(name, "\x00") {
+			// Postgres text holds neither invalid UTF-8 nor a zero byte, so
+			// no actor has such a name, and one in the array would fail the
+			// query for every other name.
+			uncached = append(uncached, name)
+		}
+	}
+	if len(uncached) == 0 {
+		return out
+	}
+
+	gen := cache.Generation()
+	found, err := s.readConfigurations(ctx, uncached)
+	if err != nil {
+		s.logVA("rate-limit-override-read-failed", logger.Fields{{Key: "agents", Value: len(uncached)}, {Key: "error", Value: err.Error()}})
+		return out
+	}
+	expires := s.now().Add(overrideCacheTTL)
+	for name, raw := range found {
+		o, err := parseRateOverrides(raw)
+		if err != nil {
+			s.logOverrideReadFailed(name, err)
+			o = nil
+		}
+		cache.SetIfCurrent(gen, name, o, expires)
+		out[name] = o
+	}
+	return out
+}
+
+func (s *Service) logOverrideReadFailed(agentName string, err error) {
+	s.logVA("rate-limit-override-read-failed", logger.Fields{{Key: "agent", Value: agentName}, {Key: "error", Value: err.Error()}})
+}
+
+// readConfigurations reads the configuration text of the named agents, by
+// name. A name with no agent_configuration row is not in the result.
+func (s *Service) readConfigurations(ctx context.Context, names []string) (map[string]*string, error) {
+	rows, err := s.DB.Query(ctx,
+		`SELECT a.name, ac.configuration FROM agent_configuration ac
+             JOIN actors a ON a.id = ac.actor_id
+             WHERE a.name = ANY($1)`, names)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	found := map[string]*string{}
+	for rows.Next() {
+		var name string
+		var raw *string
+		if err := rows.Scan(&name, &raw); err != nil {
+			return nil, err
+		}
+		found[name] = raw
+	}
+	// Next also returns false when the connection fails part way, and only
+	// Err tells that from the end of the rows.
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return found, nil
+}
+
+// readRateLimitOverrides reads one agent's overrides. found is whether the
+// agent has an agent_configuration row.
+func (s *Service) readRateLimitOverrides(ctx context.Context, agentName string) (o *rateOverrides, found bool, err error) {
 	var raw *string
-	err := s.DB.QueryRow(ctx,
+	err = s.DB.QueryRow(ctx,
 		`SELECT ac.configuration FROM agent_configuration ac
              JOIN actors a ON a.id = ac.actor_id
              WHERE a.name = $1`, agentName).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	o, err = parseRateOverrides(raw)
+	return o, true, err
+}
+
+// parseRateOverrides reads the overrides out of an agent's configuration
+// JSON; nil when it sets none.
+func parseRateOverrides(raw *string) (*rateOverrides, error) {
 	if raw == nil || *raw == "" {
 		return nil, nil
 	}
@@ -238,9 +344,34 @@ func (s *Service) readRateLimitOverrides(ctx context.Context, agentName string) 
 }
 
 // EffectiveRateLimit is effectiveRateLimit: the config-table limits with the
-// agent's overrides applied. The /agent/rate-limit route reports these same
-// numbers, so the engine paces against what is enforced.
+// agent's overrides applied.
 func (s *Service) EffectiveRateLimit(ctx context.Context, agentName string) (RateLimit, error) {
+	globals, err := s.globalRateLimit()
+	if err != nil {
+		return RateLimit{}, err
+	}
+	return mergeRateLimit(globals, s.rateLimitOverrides(ctx, agentName)), nil
+}
+
+// EffectiveRateLimits is EffectiveRateLimit for many names at once, with an
+// entry for every name given. The /agent/rate-limit route reports these
+// numbers, the same ones the limiter enforces, so the engine paces against
+// what is enforced. A name with no agent gets the config-table limits.
+func (s *Service) EffectiveRateLimits(ctx context.Context, agentNames []string) (map[string]RateLimit, error) {
+	globals, err := s.globalRateLimit()
+	if err != nil {
+		return nil, err
+	}
+	overrides := s.rateLimitOverridesFor(ctx, agentNames)
+	out := make(map[string]RateLimit, len(agentNames))
+	for _, name := range agentNames {
+		out[name] = mergeRateLimit(globals, overrides[name])
+	}
+	return out, nil
+}
+
+// globalRateLimit is the config-table limits, before any agent's overrides.
+func (s *Service) globalRateLimit() (RateLimit, error) {
 	limit, err := s.configInt("virtual_agent_rate_limit")
 	if err != nil {
 		return RateLimit{}, err
@@ -253,8 +384,7 @@ func (s *Service) EffectiveRateLimit(ctx context.Context, agentName string) (Rat
 	if err != nil {
 		return RateLimit{}, err
 	}
-	globals := RateLimit{Limit: limit, WindowMs: window * 1000, CooldownMs: cooldown * 1000}
-	return mergeRateLimit(globals, s.rateLimitOverrides(ctx, agentName)), nil
+	return RateLimit{Limit: limit, WindowMs: window * 1000, CooldownMs: cooldown * 1000}, nil
 }
 
 // IsRateLimited is isRateLimited: whether a call should be refused. A call
@@ -387,13 +517,69 @@ func (s *Service) maxInFlight(ctx context.Context, agentName string) float64 {
 	return math.Max(1, n)
 }
 
+// defaultOwnerMaxInFlight is the owner limit when
+// virtual_agent_owner_max_in_flight is missing or unreadable.
+const defaultOwnerMaxInFlight = 8
+
+// ownerMaxInFlight is how many provider calls the agents of one account may
+// run at once, together (virtual_agent_owner_max_in_flight). It is also the
+// most that one of them may set as its own max_in_flight. A value under 1 is
+// 1, as for maxInFlight.
+func (s *Service) ownerMaxInFlight() float64 {
+	n, err := s.configInt("virtual_agent_owner_max_in_flight")
+	if err != nil || math.IsNaN(n) {
+		return defaultOwnerMaxInFlight
+	}
+	return math.Max(1, n)
+}
+
+// noOwner is slotOwner's answer for an agent without an owner limit; actor
+// ids start at 1.
+const noOwner = 0
+
+// slotOwner is the account whose limit an agent's calls count toward: its
+// creator, or noOwner when the creator is the system actor or a superadmin
+// (the *:* grant), who run the server's own agents.
+//
+// An account that signed up is its own creator, so it shares one limit with
+// the agents it made. An agent with no creator is its own owner: only an
+// agent put into the database by hand has none (some of the village's do),
+// and one that lost its creator some other way must not become exempt.
+//
+// It is read for each call, not cached: one lookup by unique name is nothing
+// beside a model call, and a changed grant counts from the next call on.
+func (s *Service) slotOwner(ctx context.Context, agentName string) (int, error) {
+	var id int
+	var creator *int
+	var exempt bool
+	err := s.DB.QueryRow(ctx,
+		`SELECT a.id, a.created_by,
+                EXISTS (SELECT 1 FROM actors c WHERE c.id = a.created_by AND c.name = 'system')
+                OR EXISTS (SELECT 1 FROM admin_permissions p
+                           WHERE p.actor_id = a.created_by AND p.resource = '*' AND p.action = '*') AS exempt
+         FROM actors a WHERE a.name = $1`, agentName).Scan(&id, &creator, &exempt)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return noOwner, errors.New("Agent not found: " + agentName)
+	case err != nil:
+		return noOwner, err
+	case exempt:
+		return noOwner, nil
+	case creator == nil:
+		return id, nil
+	}
+	return *creator, nil
+}
+
 // admission is one provider call let through by admit: counted in the
-// rate window and holding one of the agent's in-flight slots until
-// release. Every admission must be released; release is safe to call
-// more than once.
+// rate window and holding one of the agent's in-flight slots, and one of its
+// owner's, until release. Every admission must be released; release is safe
+// to call more than once.
 type admission struct {
 	s     *Service
 	agent string
+	// owner is whose limit the call counts toward, or noOwner.
+	owner int
 	// at is the time admit counted the call; counted is false for a call
 	// that rode on a scene already counted (it added nothing to refund).
 	at      float64
@@ -406,11 +592,11 @@ type admission struct {
 // admit is the rate check and the count under one lock (LLM-1286). The
 // check used to run before the provider call and the count after it, so
 // calls that started together all passed the check before any of them was
-// counted. It also takes an in-flight slot (takeSlot). A call of a scene
-// already counted passes the limit and the cooldown, as IsRateLimited lets
-// it through (the next step of a tick already running), but not the
-// in-flight cap: that bounds cost overshoot, which a tick's calls add to
-// like any other.
+// counted. It also takes an in-flight slot of the agent and one of its owner
+// (takeSlot). A call of a scene already counted passes the limit and the
+// cooldown, as IsRateLimited lets it through (the next step of a tick
+// already running), but not the in-flight caps: they bound cost overshoot
+// and slot use, which a tick's calls add to like any other.
 func (s *Service) admit(ctx context.Context, agentName, sceneID string) (*admission, error) {
 	return s.admitCall(ctx, agentName, sceneID, true)
 }
@@ -432,6 +618,15 @@ func (s *Service) admitCall(ctx context.Context, agentName, sceneID string, rate
 		}
 	}
 	maxInFlight := s.maxInFlight(ctx, agentName)
+	owner, err := s.slotOwner(ctx, agentName)
+	if err != nil {
+		return nil, err
+	}
+	ownerMax := math.Inf(1)
+	if owner != noOwner {
+		ownerMax = s.ownerMaxInFlight()
+		maxInFlight = math.Min(maxInFlight, ownerMax)
+	}
 
 	l := &s.limiter
 	l.mu.Lock()
@@ -451,7 +646,14 @@ func (s *Service) admitCall(ctx context.Context, agentName, sceneID string, rate
 		})
 		return nil, &RateLimitedError{Agent: agentName}
 	}
-	a := &admission{s: s, agent: agentName, at: now}
+	if owner != noOwner && float64(l.ownerInFlight[owner]) >= ownerMax {
+		s.logVA("owner-in-flight-limited", logger.Fields{
+			{Key: "agent", Value: agentName}, {Key: "ownerId", Value: owner},
+			{Key: "inFlight", Value: l.ownerInFlight[owner]}, {Key: "maxInFlight", Value: jsNumber(ownerMax)},
+		})
+		return nil, &RateLimitedError{Agent: agentName}
+	}
+	a := &admission{s: s, agent: agentName, owner: owner, at: now}
 	if rateLimited && !continuing {
 		a.counted = s.recordLocked(agentName, sceneID, now, rl.WindowMs)
 		if a.counted {
@@ -462,10 +664,16 @@ func (s *Service) admitCall(ctx context.Context, agentName, sceneID string, rate
 		l.inFlight = map[string]int{}
 	}
 	l.inFlight[agentName]++
+	if owner != noOwner {
+		if l.ownerInFlight == nil {
+			l.ownerInFlight = map[int]int{}
+		}
+		l.ownerInFlight[owner]++
+	}
 	return a, nil
 }
 
-// release gives the in-flight slot back. The call stays counted.
+// release gives the in-flight slots back. The call stays counted.
 func (a *admission) release() {
 	l := &a.s.limiter
 	l.mu.Lock()
@@ -483,12 +691,18 @@ func (a *admission) releaseLocked() {
 	if l.inFlight[a.agent] <= 0 {
 		delete(l.inFlight, a.agent)
 	}
+	if a.owner != noOwner {
+		l.ownerInFlight[a.owner]--
+		if l.ownerInFlight[a.owner] <= 0 {
+			delete(l.ownerInFlight, a.owner)
+		}
+	}
 }
 
 // refund takes the call back out of the window and releases the slot,
-// for a call that was admitted and then not made (over its cost limit, or
-// no provider could be built). The check used to come before the count, so
-// such a call was never counted; this keeps it that way.
+// for a call that was admitted and then not made (over its cost limit, no
+// provider could be built, or providers.ErrBusy). The check used to come
+// before the count, so such a call was never counted; this keeps it that way.
 func (a *admission) refund() {
 	l := &a.s.limiter
 	l.mu.Lock()
@@ -543,7 +757,8 @@ func (s *Service) admitWithCost(ctx context.Context, agent *Agent, sceneID strin
 // that attempt like any other error, and the backoff goes on.
 //
 // A failed attempt gives its slot back at once, so the slot is not held
-// through the backoff sleep (a failed call records no usage). The
+// through the backoff sleep (a failed call records no usage). One that got
+// no model call slot was never made, so its count goes back too. The
 // successful attempt keeps its slot in the returned heldSlot until the
 // caller releases it after writing the call's usage: until then the cost
 // check cannot see that spend, and a call let into the freed slot would
@@ -564,9 +779,12 @@ func gatedAttempts[T any](s *Service, agentName string, first *admission, gate f
 		attempted = true
 		result, err := fn(ctx)
 		if a != nil {
-			if err != nil {
+			switch {
+			case errors.Is(err, providers.ErrBusy):
+				a.refund()
+			case err != nil:
 				a.release()
-			} else {
+			default:
 				held.a = a
 			}
 		}

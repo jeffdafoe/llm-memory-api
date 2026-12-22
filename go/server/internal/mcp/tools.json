@@ -15,7 +15,7 @@
                 },
                 "limit": {
                     "type": "number",
-                    "description": "Max results (default: 5)"
+                    "description": "Max results (default: 5, max: 100)"
                 }
             },
             "required": [
@@ -246,7 +246,7 @@
     },
     {
         "name": "grep",
-        "description": "Search notes for text matches (case-insensitive). Returns matching lines with line numbers and ±2 lines of surrounding context by default. Widen or narrow the window with `context_before`/`context_after` (or `context` for both); max 50 lines per direction, `context: 0` disables context entirely. Pass `regex: true` to treat the pattern as a JavaScript regex (still case-insensitive); default is an exact substring. Output format: match lines prefixed `> NNNN: `, context lines prefixed `  NNNN: `, notes separated by `---`, non-contiguous context blocks within a single note separated by `--`.",
+        "description": "Search notes for text matches (case-insensitive). Returns matching lines with line numbers and ±2 lines of surrounding context by default. Widen or narrow the window with `context_before`/`context_after` (or `context` for both); max 50 lines per direction, `context: 0` disables context entirely. Pass `regex: true` to treat the pattern as a JavaScript regex (still case-insensitive); default is an exact substring. Output format: match lines prefixed `> NNNN: `, context lines prefixed `  NNNN: `, notes separated by `---`, non-contiguous context blocks within a single note separated by `--`. An answer that starts with `INCOMPLETE:` left out matches because the notes hold too much text for one call.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -260,7 +260,7 @@
                 },
                 "limit": {
                     "type": "number",
-                    "description": "Max matching notes to return (default: 20)"
+                    "description": "Max matching notes to return (default: 20, max: 100)"
                 },
                 "context_before": {
                     "type": "number",

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
@@ -187,8 +188,7 @@ func TestAnthropicRegistryEntries(t *testing.T) {
 }
 
 // Anthropic's published prices for a million tokens of each kind. A model
-// without a registry price fails the call after the provider has answered,
-// so its cost is never recorded (LLM-1423).
+// without a registry price is refused (CheckPrice).
 func TestAnthropicCost(t *testing.T) {
 	million := 1_000_000.0
 	for model, want := range map[string][4]float64{
@@ -584,6 +584,59 @@ func TestModelCallLimit(t *testing.T) {
 	}
 	close(finish)
 	running.Wait()
+}
+
+// A call that finds every slot taken does not wait for ever: after slotWait
+// it fails as busy, without a request to the provider, and leaves nothing
+// behind in the slots (LLM-1436). synctest gives the test a clock of its own,
+// which jumps ahead when every goroutine in it is blocked.
+func TestWaitForASlotEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		requests := make(chan struct{}, 2*maxCalls)
+		finish := make(chan struct{})
+		p := &Providers{
+			Config: mapConfig{"virtual_agent_request_timeout": "3600"},
+			Client: &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+				requests <- struct{}{}
+				select {
+				case <-finish:
+				case <-r.Context().Done():
+				}
+				return nil, errors.New("no answer")
+			})},
+		}
+		call, err := p.CreateProvider("perplexity", "sonar", "k", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var running sync.WaitGroup
+		for range maxCalls {
+			running.Go(func() { call(context.Background(), TextPrompt("s"), "q", nil) })
+		}
+		synctest.Wait()
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		_, err = call(ctx, TextPrompt("s"), "q", nil)
+		if waited := time.Since(start); !errors.Is(err, ErrBusy) || waited != slotWait {
+			t.Errorf("the wait ended after %s with %v, want ErrBusy after %s", waited, err, slotWait)
+		}
+		// A caller that gives up first gets both errors: the call was not made
+		// either (the signup name check allows 15 s).
+		short, stop := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stop()
+		if _, err := call(short, TextPrompt("s"), "q", nil); !errors.Is(err, ErrBusy) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("a wait cut short by its caller: %v", err)
+		}
+		if n := len(requests); n != maxCalls {
+			t.Errorf("%d requests went out, want %d: the busy call must make none", n, maxCalls)
+		}
+		close(finish)
+		running.Wait()
+		if n := len(p.slots); n != 0 {
+			t.Errorf("%d slots still taken after every call ended", n)
+		}
+	})
 }
 
 func TestCatalogFetchHasATimeout(t *testing.T) {
@@ -1093,5 +1146,46 @@ func TestRequestBodyKeepsJavaScriptText(t *testing.T) {
 	want := `{"model":"sonar","messages":[{"role":"system","content":"a` + " " + `b <tag> & \"q\""},{"role":"user","content":"x"}],"max_tokens":1.5,"temperature":100}`
 	if got := *c.requests[0].Body; got != want {
 		t.Errorf("body\n got %s\nwant %s", got, want)
+	}
+}
+
+// CheckPrice refuses only a model that no price is known for, on a provider
+// that does not bill in its answer. An unknown provider is left to
+// CreateProvider, which has its own message.
+func TestCheckPrice(t *testing.T) {
+	for _, c := range []struct {
+		provider, model string
+		ok              bool
+	}{
+		{"anthropic", "claude-haiku-4-5", true},
+		{"anthropic", "claude-haiku-4-5-20251001", true},
+		{"Gemini", "gemini-2.5-pro", true},
+		{"anthropic", "not-a-model", false},
+		{"openai", "gpt-99", false},
+		{"google", "", false},
+		{"xai", "grok-4.20-0309-reasoning", true},
+		{"openrouter", "deepseek/deepseek-v4-flash", true},
+		{"open-router", "anything", true},
+		{"unknown-provider", "x", true},
+		{"constructor", "x", true},
+	} {
+		if err := CheckPrice(c.provider, c.model); (err == nil) != c.ok {
+			t.Errorf("%s/%s: %v, want ok %v", c.provider, c.model, err, c.ok)
+		}
+	}
+	for _, a := range adapters {
+		for _, m := range a.models {
+			if err := CheckPrice(a.name, m.ID); err != nil {
+				t.Errorf("a registry model is refused: %v", err)
+			}
+		}
+	}
+}
+
+// A model set by its API id is priced as the registry entry with that id.
+func TestCostOfAModelSetByAPIID(t *testing.T) {
+	usage := Usage{InputTokens: 1_000_000.0}
+	if got, err := CalculateCost("anthropic", "claude-haiku-4-5-20251001", usage); err != nil || got != 1 {
+		t.Errorf("got %v %v, want 1", got, err)
 	}
 }

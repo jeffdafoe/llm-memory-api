@@ -80,6 +80,8 @@ func (fx *accountFixture) say(message string) {
 
 // cannedProvider answers every provider call with the same text, or fails
 // every one.
+// The tests use it with an OpenRouter model: a made-up model of any other
+// provider has no price and is refused before the call (LLM-1438).
 type cannedProvider struct{ fail bool }
 
 func (cannedProvider) DecryptAPIKey(string) (string, error) { return "key", nil }
@@ -135,11 +137,11 @@ func TestErrorLineOncePerMessageDB(t *testing.T) {
 	live.mu.Unlock()
 	fx.want("bob-token", "/chat/receive", `{"agent":"bob","discussion_id":50}`, 200, "[Error: No API key configured]")
 
-	fx.exec(`UPDATE agent_configuration SET api_key = 'k', provider = 'openai', model = 'm' WHERE actor_id = 6`)
+	fx.exec(`UPDATE agent_configuration SET api_key = 'k', provider = 'openrouter', model = 'm' WHERE actor_id = 6`)
 	fx.say("second")
 	fx.wantPosts("one fails", "helper 2 errors 0 replies, everyones 1 errors 1 replies")
 
-	fx.exec(`UPDATE agent_configuration SET api_key = 'k', provider = 'openai', model = 'm', cost_budget_daily = 0 WHERE actor_id = 5`)
+	fx.exec(`UPDATE agent_configuration SET api_key = 'k', provider = 'openrouter', model = 'm', cost_budget_daily = 0 WHERE actor_id = 5`)
 	fx.say("third")
 	fx.wantPosts("one over budget", "helper 3 errors 0 replies, everyones 1 errors 2 replies")
 
@@ -154,11 +156,14 @@ func TestErrorLineOncePerMessageDB(t *testing.T) {
 func TestMalfunctionSendsNoTriggerDB(t *testing.T) {
 	fx := errorLineFixture(t)
 	fx.s.Agents.Providers = cannedProvider{fail: true}
-	fx.exec(`UPDATE agent_configuration SET api_key = 'k', provider = 'openai', model = 'm' WHERE actor_id = 6`)
+	fx.exec(`UPDATE agent_configuration SET api_key = 'k', provider = 'openrouter', model = 'm' WHERE actor_id = 6`)
 	fx.say("hello")
 	fx.wantPosts("one leaves", "helper 1 errors 0 replies, everyones 0 errors 1 replies")
 	if got := fx.participant(50, 6); got != "left" {
 		t.Errorf("everyones is %q, want left", got)
+	}
+	if n := fx.count("SELECT count(*) FROM chat_message_texts WHERE discussion_id = 50 AND from_actor_id = 6 AND message LIKE '%provider down%'"); n != 1 {
+		t.Errorf("%d posts name the provider's error, want 1", n)
 	}
 	fx.wantTriggers(1)
 }

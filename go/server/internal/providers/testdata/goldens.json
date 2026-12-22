@@ -9379,7 +9379,7 @@
     "out": "null"
    },
    "pricing": {
-    "out": "null"
+    "out": "{\"input\":2,\"output\":6,\"cache_read\":0.2}"
    }
   }
  ],
@@ -12792,7 +12792,7 @@
    "usage": "{\"input_tokens\":1000,\"output_tokens\":500}",
    "cost_nan": false,
    "out": {
-    "error": "No pricing data for xai/grok-4.20-0309-reasoning — cannot calculate cost"
+    "out": "0.005"
    }
   },
   {
@@ -12801,7 +12801,7 @@
    "usage": "{\"input_tokens\":1000,\"output_tokens\":500,\"cache_creation_input_tokens\":300,\"cache_read_input_tokens\":200}",
    "cost_nan": false,
    "out": {
-    "error": "No pricing data for xai/grok-4.20-0309-reasoning — cannot calculate cost"
+    "out": "0.00504"
    }
   },
   {
@@ -12810,7 +12810,7 @@
    "usage": "{\"input_tokens\":\"1000\",\"output_tokens\":null}",
    "cost_nan": false,
    "out": {
-    "error": "No pricing data for xai/grok-4.20-0309-reasoning — cannot calculate cost"
+    "out": "0.002"
    }
   },
   {
@@ -12828,7 +12828,7 @@
    "usage": "{\"input_tokens\":10,\"output_tokens\":1,\"cost\":-1}",
    "cost_nan": false,
    "out": {
-    "error": "No pricing data for xai/grok-4.20-0309-reasoning — cannot calculate cost"
+    "out": "0.000026000000000000002"
    }
   },
   {
@@ -12837,7 +12837,7 @@
    "usage": "{\"input_tokens\":10,\"output_tokens\":1,\"cost\":null}",
    "cost_nan": true,
    "out": {
-    "error": "No pricing data for xai/grok-4.20-0309-reasoning — cannot calculate cost"
+    "out": "0.000026000000000000002"
    }
   },
   {
@@ -12855,7 +12855,7 @@
    "usage": "{}",
    "cost_nan": false,
    "out": {
-    "error": "No pricing data for xai/grok-4.20-0309-reasoning — cannot calculate cost"
+    "out": "0"
    }
   },
   {
@@ -12864,7 +12864,7 @@
    "usage": "{\"input_tokens\":{\"toString\":0},\"output_tokens\":1}",
    "cost_nan": false,
    "out": {
-    "error": "No pricing data for xai/grok-4.20-0309-reasoning — cannot calculate cost"
+    "error": "Cannot convert object to primitive value"
    }
   }
  ],

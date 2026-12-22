@@ -719,6 +719,9 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 		return false, nil
 	}
 	provider, model := *agent.Provider, *agent.Model
+	if err := checkPrice(agent); err != nil {
+		return false, err
+	}
 	apiKey, err := s.Providers.DecryptAPIKey(*agent.APIKey)
 	if err != nil {
 		return false, err
@@ -780,7 +783,15 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 			return call(ctx, systemPrompt, userMessage, opts)
 		})
 	}
+	const busyLine = "Server busy — too many model calls at once. Please try again."
 	result, err := callWith(&providers.RawOpts{Cache: true, Stop: discussionStop})
+	if errors.Is(err, providers.ErrBusy) {
+		// The call was never made (LLM-1436). Like a rate limit it gets an
+		// error line, and the agent stays: nothing is wrong with it.
+		adm.refund()
+		s.postError(ctx, agent.Name, d, humanID, busyLine)
+		return false, nil
+	}
 	if err != nil {
 		// The one failure retried: this provider or model refuses the stop
 		// field. The scan below still catches an impersonation.
@@ -788,7 +799,13 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 			return false, err
 		}
 		s.logVA("stop-unsupported", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "provider", Value: provider}, {Key: "model", Value: model}, {Key: "error", Value: err.Error()}})
-		if result, err = callWith(&providers.RawOpts{Cache: true}); err != nil {
+		result, err = callWith(&providers.RawOpts{Cache: true})
+		if errors.Is(err, providers.ErrBusy) {
+			// Counted: the first try did reach the provider.
+			s.postError(ctx, agent.Name, d, humanID, busyLine)
+			return false, nil
+		}
+		if err != nil {
 			return false, err
 		}
 	}
@@ -814,10 +831,8 @@ func (s *Service) generateDiscussionReply(ctx context.Context, agent *Agent, d *
 	if err != nil {
 		return false, err
 	}
-	cost, err := providers.CalculateCost(provider, model, usage)
-	if err != nil {
-		return false, err
-	}
+	// recordUsage warns when the cost is not known.
+	cost, _ := callCost(provider, model, usage)
 	s.goLogCall(CallLog{
 		ActorID: agent.ActorID, AgentName: agent.Name, Context: "discussion", ContextID: p.discussionID.String(),
 		Provider: provider, Model: model, SystemPrompt: &systemPrompt, UserMessage: userMessage,
