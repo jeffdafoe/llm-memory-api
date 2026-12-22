@@ -3,6 +3,7 @@ package admin
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 
@@ -40,9 +41,50 @@ func visibleIDs(v visibility.Visible) ([]int, bool, error) {
 	return ids, true, nil
 }
 
+// The limits of the two message lists, /admin/mail and /admin/chat
+// (LLM-1437). A normal account reads its own and its agents' messages there,
+// and may have stored far more of them than the server has memory.
+const (
+	// maxListRows is the most rows an admin list returns: the most the
+	// dashboard asks for.
+	maxListRows = 500
+	// chatListByteBudget is chat receive's (chat.receiveByteBudget).
+	chatListByteBudget = 2 * 1024 * 1024
+	// mailListByteBudget is larger because one mail may hold 1 MiB and many
+	// hold a code review of 50 to 200 KB: the dashboard's page of 100 mails
+	// would often not fit in 2 MiB.
+	mailListByteBudget = 8 * 1024 * 1024
+)
+
+// messageList is the answer of the message lists, newest first. Truncated is
+// set when maxListRows or the byte budget left out messages the caller asked
+// for (the oldest); a full answer has no such key.
+type messageList struct {
+	Messages  []pgjson.Row `json:"messages"`
+	Truncated bool         `json:"truncated,omitempty"`
+}
+
+// writeMessages runs a message list's statement, which has no LIMIT yet, and
+// writes its answer.
+//
+// The caller's limit is capped in SQL because Postgres is what reads it: it
+// takes spellings of a number that a check here would not ("1_000_000"), and
+// LEAST skips a null, which LIMIT alone reads as no limit. The statement may
+// return one row past maxListRows, which tells QueryLimited that there are
+// more.
+func (rt *ContentRoutes) writeMessages(w http.ResponseWriter, r *http.Request, byteBudget int, sql string, params []any, limit any) error {
+	params = append(params, limit)
+	sql += fmt.Sprintf(" LIMIT LEAST($%d::bigint, %d)", len(params), maxListRows+1)
+	rows, cut, err := pgjson.QueryLimited(r.Context(), rt.DB, pgjson.Limits{Rows: maxListRows, Bytes: byteBudget}, sql, params...)
+	if err != nil {
+		return err
+	}
+	return httpapi.WriteJSON(w, http.StatusOK, messageList{Messages: rows, Truncated: cut})
+}
+
 // limitOr is `const { limit = fallback } = req.body`: the default only for
-// an absent field (null stays null, which LIMIT reads as no limit), bound
-// as node-postgres bound the value.
+// an absent field (null stays null), bound as node-postgres bound the value.
+// writeMessages caps it.
 func limitOr(f httpapi.Fields, fallback int) any {
 	raw := f.Raw("limit")
 	if raw == nil {
@@ -331,7 +373,6 @@ func (rt *ContentRoutes) chatList(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
-	limit := limitOr(f, 50)
 	const sceneSelect = `, cmt.scene_structure AS structure_name`
 	var sql string
 	var params []any
@@ -360,13 +401,8 @@ func (rt *ContentRoutes) chatList(w http.ResponseWriter, r *http.Request) error 
 		}
 		sql += " WHERE " + joinAnd(conditions)
 	}
-	sql += " ORDER BY cmt.sent_at DESC LIMIT $" + strconv.Itoa(len(params)+1)
-	params = append(params, limit)
-	rows, err := pgjson.Query(r.Context(), rt.DB, sql, params...)
-	if err != nil {
-		return err
-	}
-	return httpapi.WriteJSON(w, http.StatusOK, map[string][]pgjson.Row{"messages": rows})
+	sql += " ORDER BY cmt.sent_at DESC"
+	return rt.writeMessages(w, r, chatListByteBudget, sql, params, limitOr(f, 50))
 }
 
 // mailList is POST /admin/mail: mail to or from the actors the caller can
@@ -391,13 +427,8 @@ func (rt *ContentRoutes) mailList(w http.ResponseWriter, r *http.Request) error 
 		params = append(params, ids)
 		sql += " WHERE (m.from_actor_id = ANY($1) OR m.to_actor_id = ANY($1))"
 	}
-	sql += " ORDER BY m.sent_at DESC LIMIT $" + strconv.Itoa(len(params)+1)
-	params = append(params, limitOr(f, 50))
-	rows, err := pgjson.Query(r.Context(), rt.DB, sql, params...)
-	if err != nil {
-		return err
-	}
-	return httpapi.WriteJSON(w, http.StatusOK, map[string][]pgjson.Row{"messages": rows})
+	sql += " ORDER BY m.sent_at DESC"
+	return rt.writeMessages(w, r, mailListByteBudget, sql, params, limitOr(f, 50))
 }
 
 type deletedMessage struct {

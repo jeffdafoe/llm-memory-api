@@ -16,7 +16,7 @@ type SearchInput struct {
 	// Namespace "" or "*" searches every namespace the caller may read.
 	Namespace string
 	// Limit is Number(limit) as the caller sent it; NaN when it was not
-	// sent. It becomes max(1, floor(limit) || 5).
+	// sent. It becomes max(1, floor(limit) || 5), at most SearchMaxLimit.
 	Limit float64
 	// LimitErr is the TypeError Number(limit) threw; Search returns it
 	// before any other work, where searchMemory's Math.floor threw.
@@ -119,9 +119,14 @@ func loadSearchConfig(store *config.Store) (searchConfig, error) {
 	return c, firstErr
 }
 
-// maxResults is max(1, floor(limit) || 5).
+// SearchMaxLimit is the most notes one search returns (LLM-1437). Each comes
+// with the text of its best chunk. The candidate pool already held a search
+// to 500 chunks.
+const SearchMaxLimit = 100
+
+// maxResults is max(1, floor(limit) || 5), at most SearchMaxLimit.
 func maxResults(limit float64) float64 {
-	return math.Max(1, jsutil.FloorOr(limit, 5))
+	return math.Min(math.Max(1, jsutil.FloorOr(limit, 5)), SearchMaxLimit)
 }
 
 // buildSearch writes the search SQL and its parameters, in the same order

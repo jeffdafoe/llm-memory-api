@@ -138,7 +138,8 @@ func (rt *ContentRoutes) dashboardSummary(w http.ResponseWriter, r *http.Request
 }
 
 // logEntries is getEntries / getErrorLogEntries: rows after since_id
-// (oldest first, at most 500), or the newest `limit` rows in id order.
+// (oldest first, at most 500), or the newest `limit` rows, at most
+// maxListRows (LLM-1437), in id order.
 // visible filters by actor; an empty list sees nothing. The actor ids go as
 // one placeholder each, as Node wrote them.
 func logEntries(ctx context.Context, rt *ContentRoutes, cols, table, alias string, includeUnattributed bool, sinceID, limit json.RawMessage, ids []int, filter bool) ([]pgjson.Row, error) {
@@ -172,7 +173,7 @@ func logEntries(ctx context.Context, rt *ContentRoutes, cols, table, alias strin
 	}
 	params = append(params, lim)
 	rows, err := pgjson.Query(ctx, rt.DB,
-		"SELECT "+cols+from+" WHERE 1=1"+visFilter+" ORDER BY "+alias+".id DESC LIMIT $"+strconv.Itoa(len(params)), params...)
+		"SELECT "+cols+from+" WHERE 1=1"+visFilter+" ORDER BY "+alias+".id DESC LIMIT LEAST($"+strconv.Itoa(len(params))+"::bigint, "+strconv.Itoa(maxListRows)+")", params...)
 	if err != nil {
 		return nil, err
 	}
