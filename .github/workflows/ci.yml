@@ -131,6 +131,12 @@ jobs:
       - name: Test
         run: go test -race -timeout 20m ./...
 
+      # A race build hashes passwords and tokens with few rounds, or the
+      # hashing would be most of the test time (internal/auth/rounds_race.go).
+      # This runs the auth package on the rounds the released binary has.
+      - name: Test the auth package with the real hash rounds
+        run: go test ./internal/auth
+
       # See the go-client job: a reachable vulnerability in the toolchain or a
       # module fails the build.
       - name: Vulnerability check
