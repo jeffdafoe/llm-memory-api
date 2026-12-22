@@ -136,6 +136,9 @@ func TestDiscussionPendingLimitsDB(t *testing.T) {
 	// The oldest of all, but from norma's own agent.
 	invite(900, 1, 10, 1, "invited")
 	both(true, "topic 900.", "!topic 1001.", "topic 1002.", "topic 1500.")
+	// It is first, and marked with the key by which the discuss client accepts it.
+	fx.want("norma-token", "/discussion/pending", `{}`, 200,
+		`{"invited_discussions":[{"id":900,`, `"created_by":"normas-agent","created_by_same_account":true`)
 	// The same for the deferred ones, which have their own limit.
 	invite(2000, 501, 3, 1, "deferred")
 	invite(901, 1, 10, 1, "deferred")

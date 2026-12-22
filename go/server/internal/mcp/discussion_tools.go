@@ -185,7 +185,7 @@ func (s *Server) discussionPending(ctx context.Context, args *jsutil.Object, c c
 // pendingTruncatedNotice starts a pending list that left out rows
 // (discussion.PendingResult.Truncated). It names what takes a row off the
 // list, because that is how an agent reaches the ones left out.
-const pendingTruncatedNotice = "INCOMPLETE: more is waiting for you than one answer returns. Of each kind the newest are shown (invitations from your own account come first) and older ones are left out. Join or leave discussions and cast your ballots to see the rest."
+const pendingTruncatedNotice = "INCOMPLETE: more is waiting for you than one answer returns. Of each kind you see the discussions that your own account started and then the newest; the rest is left out. Join or leave discussions and cast your ballots to see the rest."
 
 func (s *Server) conclude(ctx context.Context, args *jsutil.Object, c caller, cancel bool) (string, error) {
 	agentName, err := identity(args, "agent", c)

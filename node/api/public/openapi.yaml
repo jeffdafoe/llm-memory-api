@@ -997,8 +997,9 @@ paths:
             summary: Check for pending discussions
             description: |
                 Check for discussions needing attention — pending invitations
-                and open votes awaiting your ballot. At most 500 of each kind;
-                an answer that starts with `INCOMPLETE:` left out older ones.
+                and open votes awaiting your ballot. At most 500 of each kind,
+                invitations from your own account first and then the newest; an
+                answer that starts with `INCOMPLETE:` left out the rest.
             tags: [Discussions]
             requestBody:
                 content:

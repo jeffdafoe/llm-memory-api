@@ -174,8 +174,9 @@ func TestPendingNamedDiscussionOrder(t *testing.T) {
 	}
 }
 
-// An answer that is not cut is, byte for byte, what the route returned before
-// it had limits.
+// The keys and values of an answer that is not cut are, byte for byte, what
+// the route returned before it had limits. (Several invitations had no order
+// then.)
 func TestPendingAnswerIsUnchanged(t *testing.T) {
 	s, mock := newService(t)
 	expectActorByName(mock, "agent-a", 1)
