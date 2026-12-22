@@ -55,11 +55,11 @@ const (
 	// hold a code review of 50 to 200 KB: the dashboard's page of 100 mails
 	// would often not fit in 2 MiB.
 	mailListByteBudget = 8 * 1024 * 1024
-	// discussionListByteBudget is for the topics, which have no maximum
-	// length of their own. 500 discussions with ordinary topics are well
-	// under it. As in the other lists the first row is always kept, so one
-	// topic (at most a request body) may be over it: an empty list would hide
-	// every discussion behind that one.
+	// discussionListByteBudget is for the topics. 500 of the longest that can
+	// be written (discussion.MaxTopicChars) fit in it, but one stored
+	// before that maximum may be of any length. As in the other lists the
+	// first row is always kept, so such a topic may be over the budget: an
+	// empty list would hide every discussion behind that one.
 	discussionListByteBudget = 2 * 1024 * 1024
 )
 
