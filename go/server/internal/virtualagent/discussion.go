@@ -267,8 +267,16 @@ func (s *Service) castVote(ctx context.Context, discussionID, voteID discussion.
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return false, err
 	}
+	// The model's reason may be of any length. The ballot stores at most
+	// discussion.MaxReasonChars of it. The caller then posts the whole text to
+	// the discussion, except when this ballot passes a conclude vote: that
+	// ends the discussion, and a finished one takes no posts.
+	reason := bindJS(v.reason)
+	if text, isText := reason.(string); isText {
+		reason = discussion.CutReason(text)
+	}
 	if _, err := s.DB.Exec(ctx, "INSERT INTO discussion_ballots (vote_id, actor_id, choice, reason) VALUES ($1, $2, $3, $4)",
-		voteID.Param(), actor.ID, bindJS(v.choice), bindJS(v.reason)); err != nil {
+		voteID.Param(), actor.ID, bindJS(v.choice), reason); err != nil {
 		return false, err
 	}
 	if err := s.Discussions.EvaluateVote(ctx, voteID); err != nil {

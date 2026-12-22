@@ -621,6 +621,9 @@ func (s *Service) VoteCast(ctx context.Context, voteID ID, agent string, choice,
 		if err := json.Unmarshal(reason, &text); err != nil {
 			return nil, httpapi.NotString("reason")
 		}
+		if err := checkLength("reason", text, MaxReasonChars); err != nil {
+			return nil, err
+		}
 		reasonText = &text
 	}
 

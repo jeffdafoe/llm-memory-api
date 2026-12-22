@@ -80,11 +80,11 @@ func (s *Server) discussionList(ctx context.Context, args *jsutil.Object, c call
 	if err != nil {
 		return "", err
 	}
-	if len(list) == 0 {
+	if len(list.Discussions) == 0 {
 		return "No discussions found.", nil
 	}
-	lines := make([]string, len(list))
-	for i, d := range list {
+	lines := make([]string, len(list.Discussions))
+	for i, d := range list.Discussions {
 		line := fmt.Sprintf("#%d [%s] [%s] \"%s\" (created %s)", d.ID, d.Status, modeText(d.Mode), d.Topic, jsutil.DateString(d.CreatedAt.Time, s.location()))
 		if d.Outcome != nil && *d.Outcome != "" {
 			line += " outcome: " + *d.Outcome
@@ -94,8 +94,19 @@ func (s *Server) discussionList(ctx context.Context, args *jsutil.Object, c call
 		}
 		lines[i] = line
 	}
-	return strings.Join(lines, "\n"), nil
+	text := strings.Join(lines, "\n")
+	// First, as in grep: a client that cuts a long answer at its end does not
+	// lose the notice.
+	if list.Truncated {
+		text = listTruncatedNotice + "\n\n" + text
+	}
+	return text, nil
 }
+
+// listTruncatedNotice starts a discussion list that left out discussions
+// (discussion.DiscussionList.Truncated). It names the statuses because that
+// filter is how an agent reaches an older discussion that is still open.
+const listTruncatedNotice = "INCOMPLETE: you are in more discussions than one list returns. The newest come first; older ones are left out. To find an older one, filter by status (waiting, active, concluded, cancelled or timed_out)."
 
 // voteLine is `Vote #${v.id} [${v.status}] (${v.type}, ${v.threshold}): ${v.question}`.
 func voteLine(v discussion.VoteRow) string {
