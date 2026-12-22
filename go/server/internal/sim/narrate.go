@@ -131,56 +131,63 @@ func formatItemQty(item, qty any) (string, error) {
 	return name, nil
 }
 
-func isObject(v any) bool {
-	switch v.(type) {
-	case *jsutil.Object, []any:
-		return true
-	}
-	return false
-}
-
-// formatLaborReward is a labor reward's terms: the in-kind goods
-// (reward_items, each line a positive integer qty and a name that survives
-// sanitizing) and the coins when positive, or the coins alone when there
-// are no goods ("0 coins" for an empty reward), joined with commas and
-// "and".
-func formatLaborReward(p any) (string, error) {
+// goodsParts is a list of goods from an engine row ([{"item","qty"}]) in
+// words, one entry for each good: "ale", "3x bread". The engine always writes
+// a text and a positive whole number. A line with anything else is left out,
+// and so is every line when v is not a list. It returns no error on purpose:
+// an error from NarrateEvent stops the note of the whole day, and one bad line
+// of goods is not worth that.
+func goodsParts(v any) []string {
+	// The two-value form of a type assertion gives nil when v is not a list, and
+	// a loop over nil runs zero times.
+	items, _ := v.([]any)
 	var parts []string
-	if items, ok := prop(p, "reward_items").([]any); ok {
-		for _, line := range items {
-			if !jsutil.Truthy(line) || !isObject(line) {
-				continue
-			}
-			item, err := SanitizeLabel(or(prop(line, "item"), ""))
-			if err != nil {
-				return "", err
-			}
-			qty, err := number(prop(line, "qty"))
-			if err != nil {
-				return "", err
-			}
-			if item == "" || qty != math.Trunc(qty) || math.IsInf(qty, 0) || math.IsNaN(qty) || qty < 1 {
-				continue
-			}
-			s, err := formatItemQty(prop(line, "item"), prop(line, "qty"))
-			if err != nil {
-				return "", err
-			}
-			parts = append(parts, s)
+	for _, line := range items {
+		// The real JSON types, not text() and number(): those follow JavaScript and
+		// would read a qty of true as 1, which is goods that nobody gave.
+		name, isText := prop(line, "item").(string)
+		qty, isNumber := jsutil.AsFloat(prop(line, "qty"))
+		if !isText || !isNumber || qty < 1 || qty != math.Trunc(qty) || math.IsInf(qty, 0) {
+			continue
 		}
-	}
-	coins, err := number(prop(p, "amount"))
-	if err != nil {
-		return "", err
-	}
-	if (!math.IsNaN(coins) && !math.IsInf(coins, 0) && coins > 0) || len(parts) == 0 {
-		s, err := formatCoins(prop(p, "amount"))
+		// A name with no usable character becomes "", and formatItemQty would call
+		// that "something".
+		name, err := SanitizeLabel(name)
+		if err != nil || name == "" {
+			continue
+		}
+		s, err := formatItemQty(name, qty)
 		if err != nil {
-			return "", err
+			continue
 		}
 		parts = append(parts, s)
 	}
-	return joinAnd(parts), nil
+	return parts
+}
+
+// formatTender is what one side gave: the goods, then the coins when there are
+// any ("iron", "2x iron and 3 coins"). With no goods it is the coins alone, so
+// an empty tender is "0 coins".
+func formatTender(goods []string, amount any) (string, error) {
+	n, err := number(amount)
+	if err != nil {
+		return "", err
+	}
+	if len(goods) > 0 && (math.IsNaN(n) || math.IsInf(n, 0) || n <= 0) {
+		return joinAnd(goods), nil
+	}
+	coins, err := formatCoins(amount)
+	if err != nil {
+		return "", err
+	}
+	// A new slice, because append can write into the caller's one.
+	return joinAnd(append(append([]string(nil), goods...), coins)), nil
+}
+
+// formatLaborReward is a labor reward's terms: the in-kind goods
+// (reward_items) and the coins.
+func formatLaborReward(p any) (string, error) {
+	return formatTender(goodsParts(prop(p, "reward_items")), prop(p, "amount"))
 }
 
 // joinAnd is "a", "a and b", "a, b and c".
@@ -291,11 +298,24 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 		if err != nil {
 			return "", err
 		}
-		reason := ""
-		if forText != "" {
-			reason = " for " + forText
+		// LLM-1416: pay_items are the goods the payer handed over, alone (a barter
+		// has amount 0) or beside the coins. "for" is what came back.
+		goods := goodsParts(prop(p, "pay_items"))
+		given, err := formatTender(goods, prop(p, "amount"))
+		if err != nil {
+			return "", err
 		}
-		return "(paid " + recipient + " " + coins + reason + ")", nil
+		if forText != "" {
+			return "(paid " + recipient + " " + given + " for " + forText + ")", nil
+		}
+		// A sale on the engine's pay ledger always names what was bought, so a
+		// ledger row with goods and no "for" is a gift (the engine's courtPaidText
+		// makes the same test). The empty "for" alone does not show it: a bare coin
+		// payment can have one too, but has no ledger_id.
+		if len(goods) > 0 && jsutil.Truthy(prop(p, "ledger_id")) {
+			return "(gave " + recipient + " " + given + " as a gift)", nil
+		}
+		return "(paid " + recipient + " " + given + ")", nil
 	case "object_refresh":
 		refreshes, _ := prop(p, "refreshes").([]any)
 		objectName, err := SanitizeLabel(or(prop(p, "object_name"), "something"))
