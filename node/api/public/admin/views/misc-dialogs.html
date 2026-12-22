@@ -46,7 +46,7 @@
                 <div v-if="discussionChat">
                     <div v-if="discussionChat.length === 0" class="ts"><em>No messages yet.</em></div>
                     <div v-else class="chat-transcript" ref="chatTranscriptEl">
-                        <div v-if="discussionChatCut" class="cut-note">Older messages are not shown.</div>
+                        <div v-if="discussionChatCut" class="cut-note">Only the newest messages are shown ({{ discussionChat.length }}).</div>
                         <div v-for="msg in discussionChat" :key="msg.id" class="chat-bubble">
                             <div class="chat-meta">
                                 <!-- chat-meta is flex space-between, so the ref-id chip is

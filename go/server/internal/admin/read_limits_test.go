@@ -86,13 +86,13 @@ func TestMessageListsCapTheRows(t *testing.T) {
 }
 
 // The statement itself is limited, so Postgres does not send every row for
-// the server to drop. One row past the maximum tells a cut list from one of
-// exactly 500.
+// the server to drop. It has the newest first, so the oldest are left out. One
+// row past the maximum tells a cut list from one of exactly 500.
 func TestMessageListsLimitTheStatement(t *testing.T) {
 	for _, c := range commsRoutes {
 		routes, mock, _ := newRoutes(t, nil)
 		grants(mock, 2, "*", "*")
-		mock.ExpectQuery(`(?s)` + c.from + `.* LIMIT LEAST\(\$\d::bigint, 501\)$`).
+		mock.ExpectQuery(`(?s)` + c.from + `.* ORDER BY (m|cmt)\.sent_at DESC LIMIT LEAST\(\$\d::bigint, 501\)$`).
 			WithArgs(append(append([]any{}, c.args...), nil)...).WillReturnRows(pgxmock.NewRows([]string{"id"}))
 		rec := httptest.NewRecorder()
 		if err := c.serve(&ContentRoutes{Common: routes.Common}, rec, request(`{`+c.body+`"limit":null}`)); err != nil {
@@ -118,15 +118,14 @@ func TestMessageListsLeaveAFullAnswerAsItWas(t *testing.T) {
 
 // The dashboard asks for 501 messages of a discussion, to learn if there are
 // more than the 500 it gets. A discussion of exactly 500 is not cut; one of
-// 501 gives the newest 500 and says so.
+// 501 gives the first 500 rows of the statement and says so. That the statement
+// has the newest first is in TestMessageListsLimitTheStatement.
 func TestMessageListsTellMoreThanTheMaximumFromExactlyIt(t *testing.T) {
 	for _, c := range commsRoutes {
 		got, body := askComms(t, c, "501", jsutil.Num(501), make([]string, 500))
 		if len(got.Messages) != 500 || strings.Contains(body, "truncated") {
 			t.Errorf("%s of 500: %d messages, truncated %v", c.name, len(got.Messages), got.Truncated)
 		}
-		// The mock's rows are newest first, as the statement orders them, so
-		// the one left out has to be the last.
 		got, _ = askComms(t, c, "501", jsutil.Num(501), make([]string, 501))
 		if len(got.Messages) != 500 || got.Messages[0].ID != "1" || got.Messages[499].ID != "500" || got.Truncated == nil || !*got.Truncated {
 			t.Errorf("%s of 501: %d messages, truncated %v", c.name, len(got.Messages), got.Truncated)
