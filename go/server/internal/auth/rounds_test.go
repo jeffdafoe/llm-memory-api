@@ -1,0 +1,20 @@
+//go:build !race
+
+package auth
+
+import (
+	"strings"
+	"testing"
+)
+
+// The round counts of the real server, which rounds_race.go lowers in a race
+// build. This test is only in a build without -race; CI runs this package
+// that way too. The stored hashes in production depend on the first count.
+func TestRealRounds(t *testing.T) {
+	if got, err := Hash(vectorToken, vectorSalt); err != nil || got != vectorHash {
+		t.Errorf("Hash = %s, %v", got, err)
+	}
+	if got, err := HashPassword("right", vectorSalt); err != nil || !strings.HasPrefix(got, "210000:") {
+		t.Errorf("HashPassword = %.20s, %v", got, err)
+	}
+}
