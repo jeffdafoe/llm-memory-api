@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -169,7 +170,9 @@ func (rt *Routes) tick(w http.ResponseWriter, r *http.Request) error {
 		if message == "" {
 			message = tickFallbackMessage
 		}
-		if strings.Contains(message, tickRateLimitedMatch) {
+		// A busy server (LLM-1436) gets the same answer as a rate limit: the
+		// model did not run, try again later.
+		if errors.Is(err, providers.ErrBusy) || strings.Contains(message, tickRateLimitedMatch) {
 			httpapi.WriteError(w, http.StatusTooManyRequests, "RATE_LIMITED", message)
 			return nil
 		}
@@ -197,7 +200,8 @@ func (rt *Routes) tick(w http.ResponseWriter, r *http.Request) error {
 }
 
 // tickMargin is the time a tick may take beyond the provider call's own
-// timeout, for the reads before it.
+// timeout, for the reads before it and the wait for a model call slot (at
+// most 30 s, providers.slotWait).
 const tickMargin = 60 * time.Second
 
 // tickTimeout is the provider timeout as the providers read it

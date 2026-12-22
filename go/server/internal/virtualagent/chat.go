@@ -391,6 +391,13 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 			return s.chatSend(ctx, d.VirtualAgent, d.FromAgent, text, errorOpts)
 		})
 	}
+	if errors.Is(err, providers.ErrBusy) {
+		// The call was never made (LLM-1436): it is not counted, and a
+		// wait=true caller gets the 429 that says the model did not run.
+		// HandleDirectChat sends the notice.
+		adm.refund()
+		return nil, &statusError{429, &chat.RateLimitedError{Message: err.Error()}}
+	}
 	if err != nil {
 		return nil, err
 	}

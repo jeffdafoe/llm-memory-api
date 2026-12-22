@@ -312,7 +312,12 @@ func (s *Service) Invoke(ctx context.Context, agentName string, opts InvokeOptio
 		raw.Messages = opts.Messages
 	}
 	callFn := func(ctx context.Context) (*providers.Result, error) {
-		return call(ctx, system, opts.UserMessage, raw)
+		result, err := call(ctx, system, opts.UserMessage, raw)
+		// ErrBusy: the call got no slot and never went out (LLM-1436).
+		if !errors.Is(err, providers.ErrBusy) {
+			reachedProvider = true
+		}
+		return result, err
 	}
 
 	// The bookkeeping after the call runs whether or not the caller is
@@ -330,7 +335,6 @@ func (s *Service) Invoke(ctx context.Context, agentName string, opts InvokeOptio
 		return s.recordUsage(c, agentName, provider, model, usage, opts.Context, status, message)
 	}
 	start := s.now()
-	reachedProvider = true
 	var result *providers.Result
 	if opts.Retry {
 		attempts, held := gatedAttempts(s, agentName, firstAdmission, gate, callFn)
@@ -340,6 +344,12 @@ func (s *Service) Invoke(ctx context.Context, agentName string, opts InvokeOptio
 		result, err = retryWithBackoff(ctx, s, agentName, attempts, nil)
 	} else {
 		result, err = callFn(ctx)
+	}
+	if err != nil && !reachedProvider {
+		// No call was made, so there is none to record, as for a refusal by
+		// the limits above.
+		clearActive()
+		return nil, err
 	}
 	if err != nil {
 		duration := s.now().Sub(start)

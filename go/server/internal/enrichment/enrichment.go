@@ -19,6 +19,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/dockind"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/providers"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/virtualagent"
 )
 
@@ -102,6 +103,15 @@ func (e *Enricher) takeQuota(namespace string) bool {
 	return true
 }
 
+// returnQuota takes back a call takeQuota counted that was then never made.
+func (e *Enricher) returnQuota(namespace string) {
+	e.quotaMu.Lock()
+	defer e.quotaMu.Unlock()
+	if e.quotaUsed[namespace] > 0 {
+		e.quotaUsed[namespace]--
+	}
+}
+
 func (e *Enricher) now() time.Time {
 	if e.Now != nil {
 		return e.Now()
@@ -160,6 +170,9 @@ func (e *Enricher) Enrich(ctx context.Context, documentID int, namespace, slug, 
 		SkipRateLimit: true,
 		Context:       "note-enrichment",
 	})
+	if errors.Is(err, providers.ErrBusy) {
+		e.returnQuota(namespace)
+	}
 	if err != nil {
 		e.log("agent-error", logger.Fields{{Key: "namespace", Value: namespace}, {Key: "slug", Value: slug}, {Key: "error", Value: message(err)}})
 		return nil

@@ -272,12 +272,16 @@ type recorder struct {
 // mail had none), the shared spend budget (LLM-1286) and the check that a
 // mail was not unsent (LLM-1285). They answer from a scenario's rows, else
 // goOnlyDefaults, and stay out of the compared sequence; mail_images_test.go
-// and mail_unsent_test.go cover them.
-var goOnlyKinds = map[string]bool{"mail-attachments": true, "shared-budget": true, "mail-live": true}
+// and mail_unsent_test.go cover them. So is who owns an agent's calls
+// (LLM-1436; owner_slots_test.go).
+var goOnlyKinds = map[string]bool{"mail-attachments": true, "shared-budget": true, "mail-live": true, "slot-owner": true}
 
 // goOnlyDefaults answer a Go-only kind a scenario has no rows for: every
-// Node golden's mail was live.
-var goOnlyDefaults = map[string]string{"mail-live": `[{"live": true}]`}
+// Node golden's mail was live, and no golden agent has an owner's limit.
+var goOnlyDefaults = map[string]string{
+	"mail-live":  `[{"live": true}]`,
+	"slot-owner": `[{"id": 7, "created_by": 1, "exempt": true}]`,
+}
 
 var kinds = []struct {
 	kind string
@@ -287,6 +291,7 @@ var kinds = []struct {
 	{"mail-live", regexp.MustCompile(`SELECT deleted_at IS NULL AS live FROM mail`)},
 	{"load-agent", regexp.MustCompile(`SELECT ac\.id AS actor_id, ac\.name AS agent`)},
 	{"rate-overrides", regexp.MustCompile(`SELECT ac\.configuration FROM agent_configuration`)},
+	{"slot-owner", regexp.MustCompile(`SELECT a\.id, a\.created_by`)},
 	{"cost-sums", regexp.MustCompile(`SUM\(CASE WHEN created_at`)},
 	// The dream job's daily budget (LLM-1286; Go only).
 	{"shared-budget", regexp.MustCompile(`WHERE context = ANY\(\$1\)`)},
@@ -369,6 +374,9 @@ func (r *recorder) query(ctx context.Context, sql string, args []any) (string, [
 		// Not in Node's recording: answered from the scenario's rows (none
 		// in the Node goldens), never recorded.
 		raw := r.sc.Rows[kind]
+		if by, ok := r.sc.RowsBy[kind]; ok {
+			raw = by[fmt.Sprint(args[0])]
+		}
 		if len(raw) == 0 {
 			raw = json.RawMessage(goOnlyDefaults[kind])
 		}

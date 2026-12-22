@@ -468,6 +468,7 @@ INSERT INTO config (key, value, description) VALUES
     ('virtual_agent_learning_enabled', 'true', 'Global toggle for post-interaction learning extraction'),
     ('virtual_agent_learning_min_tokens', '500', 'Minimum response tokens before learning extraction triggers'),
     ('virtual_agent_max_in_flight', '4', 'Max provider calls one virtual agent may run at once (LLM-1286). An agent''s configuration JSON may override it with max_in_flight.'),
+    ('virtual_agent_owner_max_in_flight', '8', 'Max provider calls the virtual agents of one account may run at once, together (LLM-1436). Also the most that one agent''s own max_in_flight may be. Agents created by the system actor or by a superadmin have no such limit.'),
     ('virtual_agent_rate_limit', '10', 'Max API calls per agent within the rate window'),
     ('virtual_agent_rate_window_seconds', '60', 'Rate limit sliding window duration (seconds)'),
     ('virtual_agent_request_timeout', '120', 'Seconds before a virtual agent provider request is abandoned'),

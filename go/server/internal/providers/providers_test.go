@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
@@ -584,6 +585,52 @@ func TestModelCallLimit(t *testing.T) {
 	}
 	close(finish)
 	running.Wait()
+}
+
+// A call that finds every slot taken does not wait for ever: after slotWait
+// it fails as busy, without a request to the provider, and leaves nothing
+// behind in the slots (LLM-1436). synctest gives the test a clock of its own,
+// which jumps ahead when every goroutine in it is blocked.
+func TestWaitForASlotEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		requests := make(chan struct{}, 2*maxCalls)
+		finish := make(chan struct{})
+		p := &Providers{
+			Config: mapConfig{"virtual_agent_request_timeout": "3600"},
+			Client: &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+				requests <- struct{}{}
+				select {
+				case <-finish:
+				case <-r.Context().Done():
+				}
+				return nil, errors.New("no answer")
+			})},
+		}
+		call, err := p.CreateProvider("perplexity", "sonar", "k", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var running sync.WaitGroup
+		for range maxCalls {
+			running.Go(func() { call(context.Background(), TextPrompt("s"), "q", nil) })
+		}
+		synctest.Wait()
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		_, err = call(ctx, TextPrompt("s"), "q", nil)
+		if waited := time.Since(start); err == nil || waited > time.Minute {
+			t.Errorf("the wait ended after %s with %v, want an error within a minute", waited, err)
+		}
+		if n := len(requests); n != maxCalls {
+			t.Errorf("%d requests went out, want %d: the busy call must make none", n, maxCalls)
+		}
+		close(finish)
+		running.Wait()
+		if n := len(p.slots); n != 0 {
+			t.Errorf("%d slots still taken after every call ended", n)
+		}
+	})
 }
 
 func TestCatalogFetchHasATimeout(t *testing.T) {

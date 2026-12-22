@@ -546,6 +546,12 @@ Default: `4`
 
 Max provider calls one virtual agent may run at once (LLM-1286). An agent's configuration JSON may override it with max\_in\_flight.
 
+### `virtual_agent_owner_max_in_flight`
+
+Default: `8`
+
+Max provider calls the virtual agents of one account may run at once, together (LLM-1436). Also the most that one agent's own max\_in\_flight may be. Agents created by the system actor or by a superadmin have no such limit.
+
 ### `virtual_agent_rate_limit`
 
 Default: `10`

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -272,6 +273,8 @@ func TestTickErrors(t *testing.T) {
 		{"cost", costErr, 402, "COST_LIMIT", costErr.Error()},
 		{"cost for a rate-limited name", &virtualagent.OverCostLimitError{Agent: "rate-limited-npc", Reason: "x"},
 			429, "RATE_LIMITED", "Agent rate-limited-npc over cost limit: x"},
+		{"busy", fmt.Errorf("%w: %w", providers.ErrBusy, context.DeadlineExceeded), 429, "RATE_LIMITED",
+			"Server busy — too many model calls at once, so this one was not made: context deadline exceeded"},
 		{"provider text", errors.New("upstream says: over cost limit"), 402, "COST_LIMIT", "upstream says: over cost limit"},
 	}
 	for _, c := range cases {
