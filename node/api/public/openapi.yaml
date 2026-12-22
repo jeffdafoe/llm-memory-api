@@ -921,7 +921,7 @@ paths:
                             properties:
                                 topic:
                                     type: string
-                                    description: Discussion topic
+                                    description: Discussion topic (max 1000 chars; put background in context)
                                 participants:
                                     type: array
                                     items:
@@ -948,7 +948,10 @@ paths:
         post:
             operationId: discussion_list
             summary: List discussions
-            description: List discussions, optionally filtered by status and/or agent.
+            description: |
+                List the discussions you take part in, newest first, optionally
+                filtered by status. At most 500; an answer that starts with
+                `INCOMPLETE:` left out older ones.
             tags: [Discussions]
             requestBody:
                 content:
@@ -958,7 +961,7 @@ paths:
                             properties:
                                 status:
                                     type: string
-                                    enum: [active, concluded, timed_out, cancelled]
+                                    enum: [waiting, active, concluded, timed_out, cancelled]
                                     description: Filter by status
                                 agent:
                                     type: string
@@ -1153,7 +1156,7 @@ paths:
                                     description: Discussion ID
                                 question:
                                     type: string
-                                    description: Vote question with numbered options (e.g. "1=approve 2=reject")
+                                    description: Vote question with numbered options (e.g. "1=approve 2=reject"; max 4000 chars)
                                 type:
                                     type: string
                                     enum: [general, conclude]
@@ -1195,7 +1198,7 @@ paths:
                                     description: Integer choice matching options in the question
                                 reason:
                                     type: string
-                                    description: Optional reason for your choice
+                                    description: Optional reason for your choice (max 2000 chars)
                                 agent:
                                     type: string
                                     description: 'Voting agent (default: configured agent)'

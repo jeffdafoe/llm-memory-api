@@ -83,6 +83,9 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*CreateResult, er
 	if in.Topic == "" || in.CreatedBy == "" || in.Participants == nil {
 		return nil, apierr.New(http.StatusBadRequest, "Required fields: topic, created_by, participants (array)")
 	}
+	if err := checkLength("topic", in.Topic, MaxTopicChars); err != nil {
+		return nil, err
+	}
 	optional := in.Optional
 	if optional == nil {
 		optional = []string{}
@@ -268,46 +271,33 @@ func (s *Service) creatorName(ctx context.Context, actorID int) (*string, error)
 }
 
 // List is discussionList: the discussions the agent takes part in (none for
-// an unknown agent), optionally of one status, newest first.
-func (s *Service) List(ctx context.Context, status ID, agent string) ([]Discussion, error) {
+// an unknown agent), optionally of one status, newest first, within the
+// limits of queryDiscussionList.
+func (s *Service) List(ctx context.Context, status ID, agent string) (DiscussionList, error) {
+	none := DiscussionList{Discussions: []Discussion{}}
 	actor, ok, err := s.Actors.ResolveByName(ctx, agent)
-	if err != nil {
-		return nil, err
+	if err != nil || !ok {
+		return none, err
 	}
-	if !ok {
-		return []Discussion{}, nil
-	}
-	query := "SELECT " + discussionColumns + " FROM discussions d JOIN discussion_participants dp ON d.id = dp.discussion_id WHERE dp.actor_id = $1"
+	query := "SELECT " + discussionColumns + `, ac.name AS created_by FROM discussions d
+         JOIN discussion_participants dp ON d.id = dp.discussion_id
+         LEFT JOIN actors ac ON ac.id = d.created_by_actor_id
+         WHERE dp.actor_id = $1`
 	params := []any{actor.ID}
 	if status.Truthy() {
 		params = append(params, status.Param())
 		query += " AND d.status = $2"
 	}
-	query += " ORDER BY d.created_at DESC"
-	rows, err := s.DB.Query(ctx, query, params...)
+	list, err := queryDiscussionList(ctx, s.DB, query, params...)
 	if err != nil {
-		return nil, err
-	}
-	found, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (DiscussionRow, error) {
-		return scanDiscussionRow(row)
-	})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Discussion, len(found))
-	for i, d := range found {
-		name, err := s.creatorName(ctx, d.CreatedByActorID)
-		if err != nil {
-			return nil, err
-		}
-		out[i] = Discussion{DiscussionRow: d, CreatedBy: name}
+		return none, err
 	}
 	fields := logger.Fields{}
 	if len(status.raw) > 0 {
 		fields = append(fields, field("status", status))
 	}
-	s.log("list", append(fields, field("agent", agent), field("count", len(out))))
-	return out, nil
+	s.log("list", append(fields, field("agent", agent), field("count", len(list.Discussions))))
+	return list, nil
 }
 
 // StatusResult is the answer to a status.
@@ -734,6 +724,9 @@ func kind(v ID, fallback string, allowed ...string) (string, bool) {
 func (s *Service) Propose(ctx context.Context, in ProposeInput) (*ProposeResult, error) {
 	if !in.DiscussionID.Truthy() || in.ProposedBy == "" || in.Question == "" {
 		return nil, apierr.New(http.StatusBadRequest, "Required fields: discussion_id, proposed_by, question")
+	}
+	if err := checkLength("question", in.Question, MaxQuestionChars); err != nil {
+		return nil, err
 	}
 	refused, err := s.requireJoined(ctx, in.DiscussionID.Param(), in.ProposedBy)
 	if err != nil {

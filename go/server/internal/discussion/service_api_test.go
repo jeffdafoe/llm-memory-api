@@ -136,20 +136,20 @@ func TestList(t *testing.T) {
 	// An unknown agent lists nothing, and nothing else is read.
 	mock.ExpectQuery(q(actorByName)).WithArgs("nobody").WillReturnRows(pgxmock.NewRows([]string{"id", "name"}))
 	got, err := s.List(ctx, RawID(nil), "nobody")
-	if err != nil || len(got) != 0 {
+	if err != nil || len(got.Discussions) != 0 {
 		t.Fatalf("unknown agent: %v %v", got, err)
 	}
 
 	expectActorByName(mock, "a", 1)
-	mock.ExpectQuery(q("SELECT "+discussionColumns+" FROM discussions d JOIN discussion_participants dp ON d.id = dp.discussion_id WHERE dp.actor_id = $1 AND d.status = $2 ORDER BY d.created_at DESC")).
-		WithArgs(1, "active").WillReturnRows(discussionRow(7, "active", 4))
-	// The creator is resolved by id; a gone actor is null.
-	mock.ExpectQuery(q("SELECT id, name FROM actors WHERE id = $1")).WithArgs(4).WillReturnRows(pgxmock.NewRows([]string{"id", "name"}))
+	// A creator that is gone is null.
+	mock.ExpectQuery(`LEFT JOIN actors ac ON ac\.id = d\.created_by_actor_id\s+WHERE dp\.actor_id = \$1 AND d\.status = \$2 ORDER BY d\.created_at DESC, d\.id DESC LIMIT 501$`).
+		WithArgs(1, "active").WillReturnRows(pgxmock.NewRows([]string{"id", "topic", "status", "channel", "created_at", "concluded_at", "mode", "context", "timeout_at", "outcome", "created_by_actor_id", "created_by"}).
+		AddRow(7, "Topic", "active", nil, fixedNow, nil, "realtime", nil, nil, nil, 4, nil))
 	got, err = s.List(ctx, RawID(json.RawMessage(`"active"`)), "a")
-	if err != nil || len(got) != 1 || got[0].CreatedBy != nil {
+	if err != nil || len(got.Discussions) != 1 || got.Discussions[0].CreatedBy != nil {
 		t.Fatalf("list: %+v %v", got, err)
 	}
-	body, _ := json.Marshal(got[0])
+	body, _ := json.Marshal(got.Discussions[0])
 	if string(body) != `{"id":7,"topic":"Topic","status":"active","channel":null,"created_at":"2026-11-06T12:00:00.000Z","concluded_at":null,"mode":"realtime","context":null,"timeout_at":null,"outcome":null,"created_by_actor_id":4,"created_by":null}` {
 		t.Errorf("row %s", body)
 	}
