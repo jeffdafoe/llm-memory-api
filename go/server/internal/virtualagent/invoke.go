@@ -621,12 +621,28 @@ func (s *Service) pingErroredAgents(ctx context.Context) {
 	}
 }
 
+// pingAgent skips the rate and cost limits, which would keep a failed agent
+// from recovering, but its call takes in-flight slots like any other
+// (LLM-1443): runs can overlap, so the pings of ordinary accounts' agents
+// could otherwise use the server slots kept free for the exempt ones. A
+// ping that is refused, or that gets no server slot, says nothing about the
+// agent, whose status stays until the next run.
 func (s *Service) pingAgent(ctx context.Context, agentName string) {
+	slot, err := s.takeSlot(ctx, agentName)
+	if err != nil {
+		s.logVA("error-ping-skipped", logger.Fields{{Key: "agent", Value: agentName}, {Key: "error", Value: err.Error()}})
+		return
+	}
+	defer slot.release()
 	prompt := providers.TextPrompt("Respond with OK.")
-	_, err := s.Invoke(ctx, agentName, InvokeOptions{
+	_, err = s.Invoke(ctx, agentName, InvokeOptions{
 		SystemPrompt: &prompt, UserMessage: "ping", Context: "ping",
 		SkipRateLimit: true, SkipCostLimit: true,
 	})
+	if errors.Is(err, providers.ErrBusy) {
+		s.logVA("error-ping-skipped", logger.Fields{{Key: "agent", Value: agentName}, {Key: "error", Value: err.Error()}})
+		return
+	}
 	if err == nil {
 		err = s.setAgentStatus(ctx, agentName, "available")
 	}

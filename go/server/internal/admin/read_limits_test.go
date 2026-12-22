@@ -205,3 +205,176 @@ func TestNotesListReadsARepeatedNamespaceOnce(t *testing.T) {
 	check(t, "repeated", rec, 200, `{"results":[{"namespace":"alpha","notes":[]},{"namespace":"beta","notes":[]}]}`)
 	testutil.WaitMet(t, mock)
 }
+
+// discussionAnswer is the discussion list's answer. Truncated is nil when
+// the answer has no such key.
+type discussionAnswer struct {
+	Discussions []struct {
+		ID string `json:"id"`
+	} `json:"discussions"`
+	Truncated *bool `json:"truncated"`
+}
+
+// askDiscussions runs the discussion list for a caller who sees everyone,
+// over a database that answers with one discussion per topic. The statement
+// must end in its own LIMIT, one row past the maximum.
+func askDiscussions(t *testing.T, body string, args []any, topics []string) (discussionAnswer, string) {
+	t.Helper()
+	routes, mock, _ := newRoutes(t, nil)
+	grants(mock, 2, "*", "*")
+	rows := pgxmock.NewRows([]string{"id", "topic"})
+	for i, topic := range topics {
+		rows.AddRow(fmt.Sprint(i+1), topic)
+	}
+	mock.ExpectQuery(`(?s)FROM discussions d.* ORDER BY d\.created_at DESC LIMIT 501$`).WithArgs(args...).WillReturnRows(rows)
+	rec := httptest.NewRecorder()
+	if err := (&ContentRoutes{Common: routes.Common}).discussionsList(rec, request(body)); err != nil {
+		t.Fatalf("%s: %.200s", body, err)
+	}
+	var got discussionAnswer
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	return got, rec.Body.String()
+}
+
+// The discussion list holds at most 500 discussions, with and without the
+// status filter, and says when it left some out (LLM-1442).
+func TestDiscussionListCapsTheRows(t *testing.T) {
+	for _, c := range []struct {
+		body string
+		args []any
+	}{{`{}`, nil}, {`{"status":"active"}`, []any{"active"}}} {
+		got, _ := askDiscussions(t, c.body, c.args, make([]string, 501))
+		if len(got.Discussions) != 500 || got.Discussions[0].ID != "1" || got.Truncated == nil || !*got.Truncated {
+			t.Errorf("%s: %d discussions, truncated %v", c.body, len(got.Discussions), got.Truncated)
+		}
+	}
+}
+
+// A full answer has the shape it always had: no truncated key.
+func TestDiscussionListLeavesAFullAnswerAsItWas(t *testing.T) {
+	got, body := askDiscussions(t, `{}`, nil, make([]string, 500))
+	if len(got.Discussions) != 500 || strings.Contains(body, "truncated") {
+		t.Errorf("%d discussions, truncated %v", len(got.Discussions), got.Truncated)
+	}
+	if _, body = askDiscussions(t, `{}`, nil, []string{"herons"}); body != `{"discussions":[{"id":"1","topic":"herons"}]}` {
+		t.Error(body)
+	}
+	if _, body = askDiscussions(t, `{}`, nil, nil); body != `{"discussions":[]}` {
+		t.Error(body)
+	}
+}
+
+// A topic has no maximum length, so the rows alone do not bound the list.
+func TestDiscussionListStopsAtTheByteBudget(t *testing.T) {
+	const budget = 2 << 20
+	quarter := strings.Repeat("x", budget/4)
+	got, body := askDiscussions(t, `{}`, nil, []string{quarter, quarter, quarter, quarter, "small"})
+	if len(got.Discussions) != 3 || got.Truncated == nil || !*got.Truncated || len(body) > budget {
+		t.Errorf("%d discussions in %d bytes, truncated %v", len(got.Discussions), len(body), got.Truncated)
+	}
+	// The first discussion is returned whatever its size. The answer is cut
+	// only when there is another one behind it.
+	over := strings.Repeat("x", budget+1)
+	if got, _ = askDiscussions(t, `{}`, nil, []string{over, "small"}); len(got.Discussions) != 1 || got.Truncated == nil || !*got.Truncated {
+		t.Errorf("a topic over the budget and one more: %d discussions, truncated %v", len(got.Discussions), got.Truncated)
+	}
+	if got, body = askDiscussions(t, `{}`, nil, []string{over}); len(got.Discussions) != 1 || strings.Contains(body, "truncated") {
+		t.Errorf("a topic over the budget alone: %d discussions, truncated %v", len(got.Discussions), got.Truncated)
+	}
+	// HTML characters stay one byte each, as JSON.stringify writes them.
+	if _, body = askDiscussions(t, `{}`, nil, []string{"<&>"}); body != `{"discussions":[{"id":"1","topic":"<&>"}]}` {
+		t.Error(body)
+	}
+}
+
+// askDashboard runs the dashboard for a caller who sees everyone, over a
+// database with one mail per body and one discussion per topic.
+func askDashboard(t *testing.T, bodies, topics []string) (map[string]json.RawMessage, string) {
+	t.Helper()
+	h, mock := newContentWith(t, nil)
+	grants(mock, 1, "*", "*")
+	mock.ExpectQuery(`FROM agent_status`).WillReturnRows(pgxmock.NewRows([]string{"agent"}).AddRow("alpha"))
+	discussions := pgxmock.NewRows([]string{"id", "topic"})
+	for i, topic := range topics {
+		discussions.AddRow(fmt.Sprint(i+1), topic)
+	}
+	mock.ExpectQuery(`(?s)FROM discussions d.* LIMIT 10$`).WillReturnRows(discussions)
+	mail := pgxmock.NewRows([]string{"id", "body"})
+	for i, body := range bodies {
+		mail.AddRow(fmt.Sprint(i+1), body)
+	}
+	mock.ExpectQuery(`(?s)m\.body.*FROM mail m.* LIMIT 15$`).WillReturnRows(mail)
+	mock.ExpectQuery(`FROM documents`).WillReturnRows(pgxmock.NewRows([]string{"namespace", "count"}).AddRow("alpha", int64(3)))
+	mock.ExpectQuery(`FROM namespace_permissions`).WithArgs(1).
+		WillReturnRows(pgxmock.NewRows([]string{"namespace", "can_read", "can_write", "can_delete"}).AddRow("/", true, true, true))
+	mock.ExpectQuery(`FROM error_log`).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int64(2)))
+	rec := serve(h, asUser(1, "/v1/admin/dashboard", `{}`))
+	if rec.Code != 200 {
+		t.Fatalf("%d %.200s", rec.Code, rec.Body)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	return got, rec.Body.String()
+}
+
+// rowIDs is the ids of the rows in one list of an answer.
+func rowIDs(t *testing.T, list json.RawMessage) string {
+	t.Helper()
+	var rows []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(list, &rows); err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, len(rows))
+	for i, r := range rows {
+		ids[i] = r.ID
+	}
+	return strings.Join(ids, " ")
+}
+
+// A dashboard whose rows all fit has the keys it always had, with the mail
+// bodies whole: its mail dialog shows the body from this answer.
+func TestDashboardLeavesAFullAnswerAsItWas(t *testing.T) {
+	long := strings.Repeat("x", 1<<20)
+	_, body := askDashboard(t, []string{long, "hi"}, []string{"herons"})
+	want := `{"agents":[{"agent":"alpha"}],"discussions":[{"id":"1","topic":"herons"}],"mail":[{"id":"1","body":"` + long +
+		`"},{"id":"2","body":"hi"}],"notes":{"total":3,"namespaces":1},"error_count_24h":2}`
+	if body != want {
+		t.Errorf("%d bytes, want %d: %.300s", len(body), len(want), body)
+	}
+}
+
+// Fifteen mails of the largest size are 15 MiB. The dashboard keeps the
+// first ones within the mail list's budget, says so, and still answers with
+// everything else (LLM-1442).
+func TestDashboardMailStopsAtTheByteBudget(t *testing.T) {
+	bodies := make([]string, 15)
+	for i := range bodies {
+		bodies[i] = strings.Repeat("x", 1<<20)
+	}
+	got, body := askDashboard(t, bodies, []string{"herons"})
+	// Eight bodies plus the ids are just over the budget.
+	if ids := rowIDs(t, got["mail"]); ids != "1 2 3 4 5 6 7" || string(got["mail_truncated"]) != "true" || len(body) > 8<<20 {
+		t.Errorf("mail %s in %d bytes, truncated %s", ids, len(body), got["mail_truncated"])
+	}
+	if _, cut := got["discussions_truncated"]; cut || rowIDs(t, got["discussions"]) != "1" || string(got["error_count_24h"]) != "2" {
+		t.Errorf("the rest of the answer: %s, %s", got["discussions"], got["error_count_24h"])
+	}
+}
+
+// The dashboard's ten discussions have the discussion list's budget.
+func TestDashboardDiscussionsStopAtTheByteBudget(t *testing.T) {
+	half := strings.Repeat("x", 1<<20)
+	got, _ := askDashboard(t, []string{"hi"}, []string{half, half, "small"})
+	if ids := rowIDs(t, got["discussions"]); ids != "1" || string(got["discussions_truncated"]) != "true" {
+		t.Errorf("discussions %s, truncated %s", ids, got["discussions_truncated"])
+	}
+	if _, cut := got["mail_truncated"]; cut || rowIDs(t, got["mail"]) != "1" {
+		t.Errorf("mail %s", got["mail"])
+	}
+}

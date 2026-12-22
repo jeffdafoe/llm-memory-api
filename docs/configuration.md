@@ -594,6 +594,12 @@ Default: `5,15,60`
 
 Comma-separated backoff delays in seconds for deterministic 4xx client-error retries (LLM-237)
 
+### `virtual_agent_shared_max_in_flight`
+
+Default: `24`
+
+Max provider calls the virtual agents of all accounts may run at once, together (LLM-1443). The server runs 32 calls at once, and the rest stay free for agents created by the system actor or by a superadmin, which have no such limit. With 32 or more, none stay free.
+
 ## OpenRouter host ranking
 
 For virtual agents on OpenRouter whose configuration sets `"auto_rank": true` in its `provider` object: the server orders the hosts for each call by health and price.

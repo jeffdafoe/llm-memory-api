@@ -20,12 +20,17 @@ type noteTotals struct {
 	Namespaces int `json:"namespaces"`
 }
 
+// dashboard is the answer of dashboardSummary. The two truncated keys are
+// set when a byte budget left out rows that the row limit (10 discussions,
+// 15 mails) allows; a full answer has neither key.
 type dashboard struct {
-	Agents        []pgjson.Row `json:"agents"`
-	Discussions   []pgjson.Row `json:"discussions"`
-	Mail          []pgjson.Row `json:"mail"`
-	Notes         noteTotals   `json:"notes"`
-	ErrorCount24h int          `json:"error_count_24h"`
+	Agents               []pgjson.Row `json:"agents"`
+	Discussions          []pgjson.Row `json:"discussions"`
+	DiscussionsTruncated bool         `json:"discussions_truncated,omitempty"`
+	Mail                 []pgjson.Row `json:"mail"`
+	MailTruncated        bool         `json:"mail_truncated,omitempty"`
+	Notes                noteTotals   `json:"notes"`
+	ErrorCount24h        int          `json:"error_count_24h"`
 }
 
 // dashboardSummary is POST /admin/dashboard: the agents, recent
@@ -66,11 +71,14 @@ func (rt *ContentRoutes) dashboardSummary(w http.ResponseWriter, r *http.Request
 	discussionsSQL += ` GROUP BY d.id, ac.name
          ORDER BY CASE d.status WHEN 'active' THEN 0 ELSE 1 END, d.created_at DESC
          LIMIT 10`
-	discussions, err := pgjson.Query(r.Context(), rt.DB, discussionsSQL, visible...)
+	discussions, discussionsCut, err := pgjson.QueryLimited(r.Context(), rt.DB, pgjson.Limits{Bytes: discussionListByteBudget}, discussionsSQL, visible...)
 	if err != nil {
 		return err
 	}
 
+	// The bodies are whole because the page's mail dialog shows the body from
+	// this answer. Fifteen of the largest are 15 MiB, so they have the mail
+	// list's byte budget.
 	mailSQL := `SELECT m.id, fa.name AS from_agent, ta.name AS to_agent, m.subject, m.body, m.sent_at, m.acked_at
          FROM mail m
          JOIN actors fa ON fa.id = m.from_actor_id
@@ -80,7 +88,7 @@ func (rt *ContentRoutes) dashboardSummary(w http.ResponseWriter, r *http.Request
 		mailSQL += " AND (m.from_actor_id = ANY($1) OR m.to_actor_id = ANY($1))"
 	}
 	mailSQL += ` ORDER BY CASE WHEN m.acked_at IS NULL THEN 0 ELSE 1 END, m.sent_at DESC LIMIT 15`
-	mail, err := pgjson.Query(r.Context(), rt.DB, mailSQL, visible...)
+	mail, mailCut, err := pgjson.QueryLimited(r.Context(), rt.DB, pgjson.Limits{Bytes: mailListByteBudget}, mailSQL, visible...)
 	if err != nil {
 		return err
 	}
@@ -133,7 +141,8 @@ func (rt *ContentRoutes) dashboardSummary(w http.ResponseWriter, r *http.Request
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, dashboard{
-		Agents: agents, Discussions: discussions, Mail: mail, Notes: totals, ErrorCount24h: int(errorCount),
+		Agents: agents, Discussions: discussions, DiscussionsTruncated: discussionsCut,
+		Mail: mail, MailTruncated: mailCut, Notes: totals, ErrorCount24h: int(errorCount),
 	})
 }
 
