@@ -318,11 +318,13 @@ func askDashboard(t *testing.T, bodies, topics []string) (map[string]json.RawMes
 		discussions.AddRow(fmt.Sprint(i+1), topic)
 	}
 	mock.ExpectQuery(`(?s)FROM discussions d.* LIMIT 10$`).WillReturnRows(discussions)
+	mock.ExpectQuery(`(?s)COUNT.*FROM discussions d`).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int64(12)))
 	mail := pgxmock.NewRows([]string{"id", "body"})
 	for i, body := range bodies {
 		mail.AddRow(fmt.Sprint(i+1), body)
 	}
 	mock.ExpectQuery(`(?s)m\.body.*FROM mail m.* LIMIT 15$`).WillReturnRows(mail)
+	mock.ExpectQuery(`(?s)COUNT.*FROM mail m`).WillReturnRows(pgxmock.NewRows([]string{"unread", "total"}).AddRow(int64(40), int64(300)))
 	mock.ExpectQuery(`FROM documents`).WillReturnRows(pgxmock.NewRows([]string{"namespace", "count"}).AddRow("alpha", int64(3)))
 	mock.ExpectQuery(`FROM namespace_permissions`).WithArgs(1).
 		WillReturnRows(pgxmock.NewRows([]string{"namespace", "can_read", "can_write", "can_delete"}).AddRow("/", true, true, true))
@@ -354,13 +356,14 @@ func rowIDs(t *testing.T, list json.RawMessage) string {
 	return strings.Join(ids, " ")
 }
 
-// A dashboard whose rows all fit has the keys it always had, with the mail
-// bodies whole: its mail dialog shows the body from this answer.
+// A dashboard whose rows all fit has no truncated keys, and has the mail
+// bodies whole: its mail dialog shows the body from this answer. The counts
+// come from the database, not from the rows in the lists (LLM-1461).
 func TestDashboardLeavesAFullAnswerAsItWas(t *testing.T) {
 	long := strings.Repeat("x", 1<<20)
 	_, body := askDashboard(t, []string{long, "hi"}, []string{"herons"})
-	want := `{"agents":[{"agent":"alpha"}],"discussions":[{"id":"1","topic":"herons"}],"mail":[{"id":"1","body":"` + long +
-		`"},{"id":"2","body":"hi"}],"notes":{"total":3,"namespaces":1},"error_count_24h":2}`
+	want := `{"agents":[{"agent":"alpha"}],"discussions":[{"id":"1","topic":"herons"}],"active_discussion_count":12,"mail":[{"id":"1","body":"` + long +
+		`"},{"id":"2","body":"hi"}],"unread_mail_count":40,"total_mail_count":300,"notes":{"total":3,"namespaces":1},"error_count_24h":2}`
 	if body != want {
 		t.Errorf("%d bytes, want %d: %.300s", len(body), len(want), body)
 	}

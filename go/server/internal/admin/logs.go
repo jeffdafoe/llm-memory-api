@@ -22,13 +22,18 @@ type noteTotals struct {
 
 // dashboard is the answer of dashboardSummary. The two truncated keys are
 // set when a byte budget left out rows that the row limit (10 discussions,
-// 15 mails) allows; a full answer has neither key.
+// 15 mails) allows; a full answer has neither key. ActiveDiscussions,
+// UnreadMail and TotalMail count every row the caller can see, not only those
+// in the two lists.
 type dashboard struct {
 	Agents               []pgjson.Row `json:"agents"`
 	Discussions          []pgjson.Row `json:"discussions"`
 	DiscussionsTruncated bool         `json:"discussions_truncated,omitempty"`
+	ActiveDiscussions    int64        `json:"active_discussion_count"`
 	Mail                 []pgjson.Row `json:"mail"`
 	MailTruncated        bool         `json:"mail_truncated,omitempty"`
+	UnreadMail           int64        `json:"unread_mail_count"`
+	TotalMail            int64        `json:"total_mail_count"`
 	Notes                noteTotals   `json:"notes"`
 	ErrorCount24h        int          `json:"error_count_24h"`
 }
@@ -57,25 +62,36 @@ func (rt *ContentRoutes) dashboardSummary(w http.ResponseWriter, r *http.Request
 		return err
 	}
 
+	// The list and the count below share this filter, so that they agree on
+	// which discussions the caller can see. The mail has the same pair.
+	discussionVisible := "TRUE"
+	if filter {
+		discussionVisible = `NOT EXISTS (
+            SELECT 1 FROM discussion_participants dp2
+            WHERE dp2.discussion_id = d.id AND dp2.actor_id != ALL($1))`
+	}
 	discussionsSQL := `
         SELECT d.id, d.topic, d.status, d.outcome, ac.name AS created_by, d.created_at,
                 COUNT(dp.actor_id) AS participant_count
          FROM discussions d
          LEFT JOIN actors ac ON ac.id = d.created_by_actor_id
-         LEFT JOIN discussion_participants dp ON dp.discussion_id = d.id`
-	if filter {
-		discussionsSQL += ` WHERE NOT EXISTS (
-            SELECT 1 FROM discussion_participants dp2
-            WHERE dp2.discussion_id = d.id AND dp2.actor_id != ALL($1))`
-	}
-	discussionsSQL += ` GROUP BY d.id, ac.name
+         LEFT JOIN discussion_participants dp ON dp.discussion_id = d.id
+         WHERE ` + discussionVisible + ` GROUP BY d.id, ac.name
          ORDER BY CASE d.status WHEN 'active' THEN 0 ELSE 1 END, d.created_at DESC
          LIMIT 10`
 	discussions, discussionsCut, err := pgjson.QueryLimited(r.Context(), rt.DB, pgjson.Limits{Bytes: discussionListByteBudget}, discussionsSQL, visible...)
 	if err != nil {
 		return err
 	}
+	var activeDiscussions int64
+	if err := rt.DB.QueryRow(r.Context(), "SELECT COUNT(*) FROM discussions d WHERE d.status = 'active' AND "+discussionVisible, visible...).Scan(&activeDiscussions); err != nil {
+		return err
+	}
 
+	mailVisible := "m.deleted_at IS NULL"
+	if filter {
+		mailVisible += " AND (m.from_actor_id = ANY($1) OR m.to_actor_id = ANY($1))"
+	}
 	// The bodies are whole because the page's mail dialog shows the body from
 	// this answer. Fifteen of the largest are 15 MiB, so they have the mail
 	// list's byte budget.
@@ -83,13 +99,18 @@ func (rt *ContentRoutes) dashboardSummary(w http.ResponseWriter, r *http.Request
          FROM mail m
          JOIN actors fa ON fa.id = m.from_actor_id
          JOIN actors ta ON ta.id = m.to_actor_id
-         WHERE m.deleted_at IS NULL`
-	if filter {
-		mailSQL += " AND (m.from_actor_id = ANY($1) OR m.to_actor_id = ANY($1))"
-	}
-	mailSQL += ` ORDER BY CASE WHEN m.acked_at IS NULL THEN 0 ELSE 1 END, m.sent_at DESC LIMIT 15`
+         WHERE ` + mailVisible + ` ORDER BY CASE WHEN m.acked_at IS NULL THEN 0 ELSE 1 END, m.sent_at DESC LIMIT 15`
 	mail, mailCut, err := pgjson.QueryLimited(r.Context(), rt.DB, pgjson.Limits{Bytes: mailListByteBudget}, mailSQL, visible...)
 	if err != nil {
+		return err
+	}
+	// The page asks for this every 30 seconds. The count costs less than the
+	// list above, which also reads every visible mail to sort it. The column
+	// from_actor_id can be NULL, and the list's join leaves such a mail out.
+	var unreadMail, totalMail int64
+	if err := rt.DB.QueryRow(r.Context(), `SELECT COUNT(*) FILTER (WHERE m.acked_at IS NULL), COUNT(*)
+         FROM mail m
+         WHERE m.from_actor_id IS NOT NULL AND `+mailVisible, visible...).Scan(&unreadMail, &totalMail); err != nil {
 		return err
 	}
 
@@ -141,8 +162,9 @@ func (rt *ContentRoutes) dashboardSummary(w http.ResponseWriter, r *http.Request
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, dashboard{
-		Agents: agents, Discussions: discussions, DiscussionsTruncated: discussionsCut,
-		Mail: mail, MailTruncated: mailCut, Notes: totals, ErrorCount24h: int(errorCount),
+		Agents: agents, Discussions: discussions, DiscussionsTruncated: discussionsCut, ActiveDiscussions: activeDiscussions,
+		Mail: mail, MailTruncated: mailCut, UnreadMail: unreadMail, TotalMail: totalMail,
+		Notes: totals, ErrorCount24h: int(errorCount),
 	})
 }
 
