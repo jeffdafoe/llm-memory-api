@@ -124,8 +124,12 @@ jobs:
           go build -trimpath -ldflags "-X main.version=$GITHUB_SHA" -o "$RUNNER_TEMP/memory-api" ./cmd/memory-api
           test "$("$RUNNER_TEMP/memory-api" --version)" = "$GITHUB_SHA"
 
+      # Go stops a package's tests after 10 minutes unless -timeout says
+      # otherwise. The admin package has taken 366 to 601 seconds here, by the
+      # speed of the runner, so the default failed PRs that broke nothing
+      # (LLM-1468). The job itself has no limit below GitHub's 6 hours.
       - name: Test
-        run: go test -race ./...
+        run: go test -race -timeout 20m ./...
 
       # See the go-client job: a reachable vulnerability in the toolchain or a
       # module fails the build.
