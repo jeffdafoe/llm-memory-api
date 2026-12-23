@@ -220,7 +220,9 @@ func (rt *Routes) create(w http.ResponseWriter, r *http.Request) error {
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
-			if err == nil && now != "waiting" && now != "active" {
+			// A discussion that is gone has no status, and is no conflict.
+			existingStatus = now
+			if now != "waiting" && now != "active" {
 				s.log("conflict_cleared", logger.Fields{field("discussion_id", existingID), field("new_status", now), field("agent", createdBy)})
 				cleared = true
 			}
@@ -716,7 +718,7 @@ func (rt *Routes) join(w http.ResponseWriter, r *http.Request) error {
 	if err := s.DB.QueryRow(ctx, "SELECT status FROM discussions WHERE id = $1", id.Param()).Scan(&status); err != nil {
 		return err
 	}
-	if status != "waiting" && status != "active" {
+	if !acceptsJoins(status) {
 		return httpapi.BadRequest(w, "Discussion is "+status+" and not accepting joins")
 	}
 	if current == "joined" {
@@ -730,9 +732,7 @@ func (rt *Routes) join(w http.ResponseWriter, r *http.Request) error {
 		return noAgentAccess(agent)
 	}
 	// timed_out, deferred and left participants may join again.
-	if _, err := s.DB.Exec(ctx,
-		"UPDATE discussion_participants SET status = $1, joined_at = NOW() WHERE discussion_id = $2 AND actor_id = $3",
-		"joined", id.Param(), actor.ID); err != nil {
+	if err := s.markJoined(ctx, id, actor.ID); err != nil {
 		return err
 	}
 	s.log("join", logger.Fields{field("discussion_id", id), field("agent", agent)})
@@ -746,6 +746,10 @@ func (rt *Routes) join(w http.ResponseWriter, r *http.Request) error {
 	}
 	if err := s.DB.QueryRow(ctx, "SELECT status FROM discussions WHERE id = $1", id.Param()).Scan(&status); err != nil {
 		return err
+	}
+	// Cancelled or timed out since: the agent is not in it any more.
+	if !acceptsJoins(status) {
+		return joinsClosed(status)
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, joinResult{DiscussionID: id, Agent: agent, Status: "joined", DiscussionStatus: status})
 }

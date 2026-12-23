@@ -96,6 +96,49 @@ func sanitizeNarration(v any) (string, error) {
 	return collapse(s), nil
 }
 
+// noteMarks, with sanitizeSpeech after it, keeps a written text on one line inside
+// one pair of plain double quote marks: a double quote mark, plain or curly,
+// becomes a single one, and a control character or the "next line" character
+// becomes a space (collapse handles the other line breaks). It guards the shape of
+// the line only. What the words say is still the player's, true or not. The
+// engine's QuoteWords (salem engine/sim/text.go) has the same rule for the same
+// note in a villager's other prompts.
+func noteMarks(r rune) rune {
+	switch r {
+	case '"', '“', '”', '„', '‟', '＂':
+		return '\''
+	case 0x7f, 0x85:
+		return ' '
+	}
+	if r < 0x20 {
+		return ' '
+	}
+	return r
+}
+
+// readNoteStart opens the line of a door note that the villager read.
+const readNoteStart = "(read a note from "
+
+// noteFromNobody stands for the name when the row has none.
+const noteFromNobody = "someone"
+
+// ReadNoteAuthor reports whether line is the narration of a read_note row, and the
+// display name of the note's author ("" when the row had none). The words of a
+// note are the author's claim, and a reader of the day note that takes a line in
+// parentheses for a fact must know the difference. SanitizeLabel leaves no double
+// quote mark in the name, so the first `: "` is always the end of it.
+func ReadNoteAuthor(line string) (string, bool) {
+	rest, ok := strings.CutPrefix(line, readNoteStart)
+	if !ok {
+		return "", false
+	}
+	author, _, ok := strings.Cut(rest, `: "`)
+	if !ok || author == noteFromNobody {
+		return "", ok
+	}
+	return author, true
+}
+
 func number(v any) (float64, error) { return jsutil.ValueNumber(v) }
 
 // formatCoins is "1 coin" or "<n> coins", n the floor of a positive
@@ -190,6 +233,61 @@ func formatLaborReward(p any) (string, error) {
 	return formatTender(goodsParts(prop(p, "reward_items")), prop(p, "amount"))
 }
 
+// laborStart says when a job begins that was agreed for later, as the end of its
+// line: ", to start the next day at 9 in the morning". "" for a job that begins at
+// once, whose row has no "starts" (salem LLM-1352).
+//
+// The engine's words count from the day of the row ("tomorrow at 9 in the morning").
+// The line is read later, and one log holds the evening of the day before too, so a
+// reader could count "tomorrow" from the wrong day. "The next day" counts from the
+// weekday at the head of the line. The engine's CourtJobStart does the same for the
+// court record.
+func laborStart(p any) string {
+	// Only a real text: text() gives an error for some objects, and an error from
+	// NarrateEvent stops the note of the whole day.
+	starts, _ := prop(p, "starts").(string)
+	starts, err := SanitizeLabel(starts)
+	if err != nil || starts == "" {
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(starts, "tomorrow "); ok {
+		starts = "the next day " + rest
+	} else if rest, ok := strings.CutPrefix(starts, "today "); ok {
+		starts = "the same day " + rest
+	}
+	return ", to start " + starts
+}
+
+// townCoin is the line of a "collected" row for coin that the villager had from the town
+// chest for himself: the constable's wage (salem LLM-653) or the bounty for mending a
+// public thing (LLM-654). "" for any other row. Like goodsParts it reads the real JSON
+// types and gives no error, so that a bad row cannot stop the note of the whole day.
+func townCoin(p any) string {
+	amount, isNumber := jsutil.AsFloat(prop(p, "amount"))
+	if !isNumber || amount < 1 || amount != math.Trunc(amount) || math.IsInf(amount, 0) {
+		return ""
+	}
+	coins, err := formatCoins(amount)
+	if err != nil {
+		return ""
+	}
+	if prop(p, "town_wage") == true {
+		// Not the row's "for" ("your wage as constable"): nobody is "you" here.
+		return "(received " + coins + " from the town, a day's wage as constable)"
+	}
+	if prop(p, "public_works") == true {
+		// "mending the Well by the Mill at the town's charge"
+		work, _ := prop(p, "for").(string)
+		work, err := SanitizeLabel(work)
+		work = strings.TrimSuffix(work, " at the town's charge")
+		if err != nil || work == "" {
+			work = "public work"
+		}
+		return "(received " + coins + " from the town for " + work + ")"
+	}
+	return ""
+}
+
 // serviceDone is what the seller of a service did, from the service key of a delivered row
 // (sim.ServiceKind in the engine). coins is "" or " for 4 coins".
 func serviceDone(service, item, recipient, coins string, p any) string {
@@ -275,8 +373,17 @@ func (u *UnmappedKinds) note(kind string) {
 
 // NarrateEvent is narrateEvent: the transcript text of one engine event
 // (speech in quotes, actions in parentheses), or "" for an event with no
-// narrative (look_around, done, enter_huddle, an empty speech, and any
-// action type without a mapping, which is logged once per kind).
+// narrative (an empty speech, a kind that is left out on purpose, and any
+// kind it does not know, which is logged once per kind).
+//
+// The kinds are the ActionType constants of the salem engine
+// (engine/sim/action_log.go, and actionTypeEnterHuddle in court_room.go), and
+// their fields are the Payload of each DurableActionLogRow there. The two
+// repositories share no code. engineKinds in kinds_test.go is this side's copy of
+// the list, kept by hand, and its test fails for a kind in it that has neither a
+// line nor a place among those left out. A new kind that is not in the copy shows
+// in the server log ("unmapped-kind"). move_to, chore, pay, object_refresh, speak, act,
+// look_around and done are from the first engine.
 func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error) {
 	p := or(event.Value("payload"), jsutil.NewObject())
 	kind, _ := event.Value("kind").(string)
@@ -446,7 +553,7 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 		if kind == "labored" {
 			return "(earned " + reward + " working for " + employer + ")", nil
 		}
-		return "(offered to work for " + employer + " for " + reward + ")", nil
+		return "(offered to work for " + employer + " for " + reward + laborStart(p) + ")", nil
 	case "offered_work", "hired":
 		worker, err := SanitizeLabel(or(prop(p, "worker"), prop(p, "recipient"), ""))
 		if err != nil {
@@ -460,9 +567,9 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 			return "", err
 		}
 		if kind == "offered_work" {
-			return "(offered " + worker + " a job for " + reward + ")", nil
+			return "(offered " + worker + " a job for " + reward + laborStart(p) + ")", nil
 		}
-		return "(hired " + worker + " for " + reward + ")", nil
+		return "(hired " + worker + " for " + reward + laborStart(p) + ")", nil
 	case "brought_case":
 		complaint, err := sanitizeNarration(or(prop(p, "complaint"), ""))
 		if err != nil {
@@ -503,7 +610,10 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 	// booking_lapsed (salem LLM-1013): a room booking that was never taken up
 	// and lapsed, one row per party (the guest, the keeper), with the refund or
 	// kept deposit, pre-rendered from that party's view by the engine.
-	case "ruled", "placed_ward", "order_lapsed", "farm_tools_worn", "settled", "labor_unpaid", "booking_lapsed":
+	// labor_lapsed (salem LLM-1352): a job agreed for the next opening that never
+	// began, one row per party (the worker, the employer), pre-rendered from that
+	// party's view by the engine.
+	case "ruled", "placed_ward", "order_lapsed", "farm_tools_worn", "settled", "labor_unpaid", "booking_lapsed", "labor_lapsed":
 		s, err := sanitizeNarration(or(prop(p, "text"), ""))
 		if err != nil || s == "" {
 			return "", err
@@ -522,7 +632,61 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 			s += ", at " + subject + "'s"
 		}
 		return "(" + s + ")", nil
+	case "read_note":
+		// A note that a player left at the villager's door (salem LLM-19). The words
+		// are the player's own, so they stand in quote marks that they cannot end.
+		words, err := text(prop(p, "text"))
+		if err != nil {
+			return "", err
+		}
+		words, err = sanitizeSpeech(strings.Map(noteMarks, words))
+		if err != nil || words == "" {
+			return "", err
+		}
+		from, err := SanitizeLabel(prop(p, "from"))
+		if err != nil {
+			return "", err
+		}
+		if from == "" {
+			from = noteFromNobody
+		}
+		return readNoteStart + from + `: "` + words + `")`, nil
+	case "collected":
+		// The estate rate that the constable takes from a keeper is left out on
+		// purpose. The coin is the town's and never his own, and the keeper has a
+		// "paid" row for it. A line about a levy also does harm: read as a payment for
+		// which nothing came back, it became a standing grievance in a villager's
+		// memory, and the constable paid the coin back (LLM-607).
+		if prop(p, "estate_rate") == true {
+			return "", nil
+		}
+		if line := townCoin(p); line != "" {
+			return line, nil
+		}
+		// A use that this build does not know, or no usable amount: no line, but the
+		// log below tells of it.
+
+	// The kinds below are left out on purpose, and so is one use of "collected" above.
+
+	// Nothing happened that is worth a memory. An enter_huddle row only marks who
+	// sat and listened, so that the engine sends what he heard.
 	case "enter_huddle", "look_around", "done":
+		return "", nil
+	// Steps of a haggle (salem LLM-283): the deal itself has a line, and an offer
+	// that came to nothing must not read as one.
+	case "offered", "declined", "countered":
+		return "", nil
+	// The daily round of a post, too frequent and too plain to remember (LLM-283
+	// for the first two): gathering stock, staying open late, mending a worn
+	// shop, closing up early.
+	case "gathered", "stayed_open", "repairing", "closed_early":
+		return "", nil
+	// The seller's refund for an order that lapsed: his order_lapsed or
+	// booking_lapsed row tells it in words.
+	case "refunded":
+		return "", nil
+	// Rows of a player's own character, and players do not dream.
+	case "left_note", "pc_slept", "pc_woke", "pc_room_changed":
 		return "", nil
 	}
 	unmapped.note(kind)

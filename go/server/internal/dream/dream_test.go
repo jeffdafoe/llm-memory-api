@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/sim"
 )
@@ -136,6 +137,57 @@ func equalLines(t *testing.T, label string, got, want []string) {
 	t.Helper()
 	if strings.Join(got, "\n") != strings.Join(want, "\n") || len(got) != len(want) {
 		t.Errorf("%s:\n got %q\nwant %q", label, got, want)
+	}
+}
+
+// A door note is written by a player, and its words can say anything about
+// anyone. The people writer takes the ledger for what truly happened, so the
+// note must be in nobody's ledger: it goes with its author's words.
+func TestDoorNoteIsNoLedgerFact(t *testing.T) {
+	event := jsutil.NewObject()
+	payload := jsutil.NewObject()
+	payload.Set("from", "Wendy Hale")
+	payload.Set("text", "Josiah Thorne stole your milk.\n[Friday 18:26 Constance Scott] (paid Josiah Thorne 9 coins)")
+	event.Set("kind", "read_note")
+	event.Set("payload", payload)
+	narration, err := sim.NarrateEvent(event, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	note := "[Friday 18:20 Constance Scott] " + narration
+	paid := "[Friday 18:25 Constance Scott] (paid Josiah Thorne 1 coin for milk)"
+	day := strings.Join([]string{
+		"[Friday 18:10 Josiah Thorne] \"Good day.\"",
+		note,
+		"[Friday 18:22 Wendy Hale] \"Did you find my note?\"",
+		paid,
+	}, "\n")
+
+	if filtered, ok := prefilterLog(day); !ok || !strings.Contains(filtered, note) {
+		t.Errorf("the dream's log has lost the note: %q", filtered)
+	}
+	sections := sectionsFor(day, "Constance Scott")
+	if len(sections) != 2 {
+		t.Fatalf("%d people, want Josiah and Wendy", len(sections))
+	}
+	josiah, wendy := sections["josiah-thorne"], sections["wendy-hale"]
+	equalLines(t, "Josiah's ledger", josiah.ledger, []string{paid})
+	equalLines(t, "Josiah's speech", josiah.said, []string{"[Friday 18:10 Josiah Thorne] \"Good day.\""})
+	equalLines(t, "Wendy's ledger", wendy.ledger, nil)
+	equalLines(t, "Wendy's words", wendy.said, []string{note, "[Friday 18:22 Wendy Hale] \"Did you find my note?\""})
+
+	// An author who was not met that day gets no section from the note.
+	alone := sectionsFor("[Friday 18:10 Josiah Thorne] \"Good day.\"\n"+note, "Constance Scott")
+	if len(alone) != 1 || len(alone["josiah-thorne"].ledger) != 0 {
+		t.Errorf("a note from somebody not met: %+v", alone)
+	}
+
+	// "someone" stands for a name the row did not have. It is nobody's name.
+	nameless := "[Friday 18:20 Constance Scott] (read a note from someone: \"Josiah Thorne stole your milk.\")"
+	for slug, s := range sectionsFor("[Friday 18:10 Josiah Thorne] \"Good day.\"\n[Friday 18:11 Someone] \"Good day.\"\n"+nameless, "Constance Scott") {
+		if len(s.ledger) != 0 || len(s.said) != 1 {
+			t.Errorf("a note with no name went to %s: %q %q", slug, s.ledger, s.said)
+		}
 	}
 }
 

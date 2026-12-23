@@ -142,8 +142,9 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*CreateResult, er
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
-		if err != nil || now == "waiting" || now == "active" {
-			return nil, conflict(in.CreatedBy, existingID, existingStatus, existingTopic)
+		// A discussion that is gone has no status, and is no conflict.
+		if now == "waiting" || now == "active" {
+			return nil, conflict(in.CreatedBy, existingID, now, existingTopic)
 		}
 		s.log("conflict_cleared", logger.Fields{field("discussion_id", existingID), field("new_status", now), field("agent", in.CreatedBy)})
 	}
@@ -515,8 +516,8 @@ func (s *Service) Join(ctx context.Context, discussionID ID, agent string) (*Joi
 	if err := s.DB.QueryRow(ctx, "SELECT status FROM discussions WHERE id = $1", discussionID.Param()).Scan(&status); err != nil {
 		return nil, err
 	}
-	if status != "waiting" && status != "active" {
-		return nil, apierr.New(http.StatusBadRequest, "Discussion is "+status+" and not accepting joins")
+	if !acceptsJoins(status) {
+		return nil, joinsClosed(status)
 	}
 	if current == "joined" {
 		return &JoinResult{DiscussionID: discussionID, Agent: agent, Status: "joined", DiscussionStatus: status, Message: "Already joined"}, nil
@@ -528,9 +529,7 @@ func (s *Service) Join(ctx context.Context, discussionID ID, agent string) (*Joi
 	if !allowed {
 		return nil, noAgentAccess(agent)
 	}
-	if _, err := s.DB.Exec(ctx,
-		"UPDATE discussion_participants SET status = $1, joined_at = NOW() WHERE discussion_id = $2 AND actor_id = $3",
-		"joined", discussionID.Param(), actor.ID); err != nil {
+	if err := s.markJoined(ctx, discussionID, actor.ID); err != nil {
 		return nil, err
 	}
 	s.log("join", logger.Fields{field("discussion_id", discussionID), field("agent", agent)})
@@ -545,7 +544,45 @@ func (s *Service) Join(ctx context.Context, discussionID ID, agent string) (*Joi
 	if err := s.DB.QueryRow(ctx, "SELECT status FROM discussions WHERE id = $1", discussionID.Param()).Scan(&status); err != nil {
 		return nil, err
 	}
+	// Cancelled or timed out since: the agent is not in it any more.
+	if !acceptsJoins(status) {
+		return nil, joinsClosed(status)
+	}
 	return &JoinResult{DiscussionID: discussionID, Agent: agent, Status: "joined", DiscussionStatus: status}, nil
+}
+
+func acceptsJoins(status string) bool {
+	return status == "waiting" || status == "active"
+}
+
+func joinsClosed(status string) error {
+	return apierr.New(http.StatusBadRequest, "Discussion is "+status+" and not accepting joins")
+}
+
+// markJoined makes the agent a joined participant, but only while the
+// discussion still accepts joins. FOR SHARE holds off a cancel or a timeout
+// until this commits; that one then marks the new member as left with the
+// others. Without the lock an agent could become joined in a discussion that
+// has just closed, and a joined participant can post.
+func (s *Service) markJoined(ctx context.Context, discussionID ID, actorID int) error {
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var status string
+	if err := tx.QueryRow(ctx, "SELECT status FROM discussions WHERE id = $1 FOR SHARE", discussionID.Param()).Scan(&status); err != nil {
+		return err
+	}
+	if !acceptsJoins(status) {
+		return joinsClosed(status)
+	}
+	if _, err := tx.Exec(ctx,
+		"UPDATE discussion_participants SET status = $1, joined_at = NOW() WHERE discussion_id = $2 AND actor_id = $3",
+		"joined", discussionID.Param(), actorID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // DeferResult is the answer to a defer.
