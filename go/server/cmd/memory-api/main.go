@@ -7,8 +7,9 @@
 //
 // `memory-api staleness-check <recipient>` instead runs the weekly staleness
 // check once (staleness.go), `memory-api create-user <username>
-// [<password>]` creates an admin web user (createuser.go), and
-// `memory-api --version` prints the version.
+// [<password>]` creates an admin web user (createuser.go), `memory-api
+// create-agents <set.json>` creates the accounts an application needs
+// (createagents.go), and `memory-api --version` prints the version.
 package main
 
 import (
@@ -70,6 +71,9 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "recount-usage" {
 		os.Exit(recountUsageCommand(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "create-agents" {
+		os.Exit(createAgentsCommand(os.Args[2:]))
 	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "memory-api:", err)
