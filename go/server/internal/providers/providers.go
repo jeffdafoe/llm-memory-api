@@ -164,11 +164,11 @@ func FlattenPrompt(p SystemPrompt) string {
 //
 // KeepCache is ours, not Node's: the call only reads the cached prompt, so
 // that the provider keeps it longer, and asks for no answer. It is refused
-// for an agent for which KeepsCache is false, and after KeepBefore, when it
-// could come too late (ErrTooLate).
+// for an agent for which KeepsCache is false. KeepWanted is asked right before
+// the request is sent; when it says no, none is (ErrTooLate).
 type RawOpts struct {
 	KeepCache   bool
-	KeepBefore  time.Time
+	KeepWanted  func() bool
 	Cache       any
 	Stop        any
 	Tools       any
@@ -475,8 +475,8 @@ func KeepsCache(provider, model string, configuration any) bool {
 	return err == nil && a != nil && a.keepsCache != nil && a.keepsCache(model, or(configuration, obj()))
 }
 
-// ErrTooLate is the refusal of a KeepCache call after its KeepBefore. No
-// request was sent.
+// ErrTooLate is the refusal of a KeepCache call that is not wanted any more.
+// No request was sent.
 var ErrTooLate = errors.New("it is too late to keep the prompt cache")
 
 // Call is a provider call bound to one agent's provider, model, key and
@@ -533,7 +533,7 @@ func (p *Providers) CreateProvider(provider, model, apiKey string, configuration
 		}
 		defer release()
 		// Here, right before the request, because the wait for a slot counts too.
-		if opts != nil && opts.KeepCache && !p.now().Before(raw.KeepBefore) {
+		if opts != nil && opts.KeepCache && (raw.KeepWanted == nil || !raw.KeepWanted()) {
 			return nil, ErrTooLate
 		}
 		return withTimeout(ctx, seconds, provider, model, func(ctx context.Context) (*Result, error) {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/chat"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
@@ -30,10 +29,11 @@ const keepCacheContext = "keep-cache"
 // Kept is false, with the reason, when the call was not made because it could
 // not work, and when it was made and the cache was gone already.
 //
-// After before no request is sent any more: the cache can be gone, and the
-// engine has stopped waiting, so its next turn can be under way.
-func (s *Service) KeepCache(ctx context.Context, in chat.DirectChat, before time.Time) (chat.CacheKept, error) {
-	kept, err := s.keepCache(ctx, in, before)
+// wanted is asked right before the request is sent, and none is sent when it
+// says no: the cache can be gone by then, or the engine has stopped waiting, so
+// its next turn can be under way.
+func (s *Service) KeepCache(ctx context.Context, in chat.DirectChat, wanted func() bool) (chat.CacheKept, error) {
+	kept, err := s.keepCache(ctx, in, wanted)
 	var limited *chat.RateLimitedError
 	var over *chat.OverBudgetError
 	// A refusal by a limit is no failure.
@@ -45,7 +45,7 @@ func (s *Service) KeepCache(ctx context.Context, in chat.DirectChat, before time
 	return kept, err
 }
 
-func (s *Service) keepCache(ctx context.Context, in chat.DirectChat, before time.Time) (chat.CacheKept, error) {
+func (s *Service) keepCache(ctx context.Context, in chat.DirectChat, wanted func() bool) (chat.CacheKept, error) {
 	d := directChat{DirectChat: in, stableContext: deref(in.StableContext)}
 	tools, err := jsutil.Parse(in.ToolsOffered)
 	if err != nil {
@@ -75,10 +75,11 @@ func (s *Service) keepCache(ctx context.Context, in chat.DirectChat, before time
 		return chat.CacheKept{}, err
 	}
 
-	// The last turn's request ended before the agent's answer to it. One row
-	// more than a turn loads, because that answer takes a place in the window.
+	// The last turn's request ended before the agent's answer to it. That
+	// answer, and the tool results of one round that can stand after it, take
+	// places in the window, so that many rows more than a turn loads.
 	historyCap := historyCapFor(agent.Name)
-	history, err := s.loadHistory(ctx, agent, &d, historyCap+1)
+	history, err := s.loadHistory(ctx, agent, &d, historyCap+1+chat.MaxToolCallResults)
 	if err != nil {
 		return chat.CacheKept{}, err
 	}
@@ -122,7 +123,7 @@ func (s *Service) keepCache(ctx context.Context, in chat.DirectChat, before time
 	// not part of what is kept.
 	start := s.now()
 	result, err := call(ctx, prompt.system, "", &providers.RawOpts{
-		KeepCache: true, KeepBefore: before, Cache: true, Tools: d.toolsOffered, Messages: objects(prompt.messages),
+		KeepCache: true, KeepWanted: wanted, Cache: true, Tools: d.toolsOffered, Messages: objects(prompt.messages),
 	})
 	row := CallLog{
 		ActorID: agent.ActorID, AgentName: agent.Name, Context: keepCacheContext,
@@ -158,8 +159,9 @@ func (s *Service) keepCache(ctx context.Context, in chat.DirectChat, before time
 	out := chat.CacheKept{ReadTokens: tokenCount(usage.CacheReadInputTokens), WrittenTokens: tokenCount(usage.CacheCreationInputTokens) + tokenCount(usage.InputTokens)}
 	// All but a few tokens must have come from the cache. The system prompt
 	// alone can still be cached (it has a mark of its own) when the history is
-	// gone.
-	out.Kept = out.ReadTokens > 0 && out.WrittenTokens <= out.ReadTokens/10
+	// gone. A written token costs about 25 times a read one, so more than a
+	// hundredth would make this much dearer than the engine counts on.
+	out.Kept = out.ReadTokens > 0 && out.WrittenTokens <= out.ReadTokens/100
 	if !out.Kept {
 		out.Reason = chat.NotKeptGone
 	}

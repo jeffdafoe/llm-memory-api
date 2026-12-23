@@ -69,7 +69,7 @@ type VirtualAgents interface {
 	UnanswerableNotice(agentName, reason string, missing []string) string
 	HandleDirectChat(ctx context.Context, in DirectChat) (json.RawMessage, error)
 	// KeepCache keeps the provider's prompt cache of a scene (keep_cache.go).
-	KeepCache(ctx context.Context, in DirectChat, before time.Time) (CacheKept, error)
+	KeepCache(ctx context.Context, in DirectChat, wanted func() bool) (CacheKept, error)
 }
 
 // RateLimitedError is the reply failure a wait=true caller gets as 429

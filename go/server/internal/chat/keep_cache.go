@@ -36,7 +36,7 @@ const (
 // KeepCache keeps the provider's cached prompt of a scene between a village
 // agent and salem-engine, without a turn (LLM-1507). The sender must be
 // allowed to use the agent, as for a message.
-func (s *Service) KeepCache(ctx context.Context, in DirectChat, before time.Time) (CacheKept, error) {
+func (s *Service) KeepCache(ctx context.Context, in DirectChat, wanted func() bool) (CacheKept, error) {
 	from, err := s.Actors.RequireByName(ctx, in.FromAgent)
 	if err != nil {
 		return CacheKept{}, err
@@ -53,7 +53,7 @@ func (s *Service) KeepCache(ctx context.Context, in DirectChat, before time.Time
 		return CacheKept{}, apierr.WithCode(http.StatusForbidden, "FORBIDDEN", "No access to "+in.VirtualAgent)
 	}
 	in.VirtualAgent, in.FromActorID = va.Name, from.ID
-	return s.Agents.KeepCache(ctx, in, before)
+	return s.Agents.KeepCache(ctx, in, wanted)
 }
 
 // maxKeepWithinMs bounds within_ms. A cache lives five minutes, so a longer
@@ -112,9 +112,12 @@ func (rt *Routes) keepCache(w http.ResponseWriter, r *http.Request) error {
 	if in.SimActorName, msg = trimmedOptional(f, "sim_actor_name", 100, false, "sim_actor_name must be a string up to 100 chars"); msg != "" {
 		return httpapi.BadRequest(w, msg)
 	}
-	// The call goes on if the engine hangs up: it may be paid for by then, and
-	// its cost must be recorded.
-	kept, err := rt.Service.KeepCache(context.WithoutCancel(r.Context()), in, arrived.Add(time.Duration(*within)*time.Millisecond))
+	// No model call is made after the time is over or when the engine has hung
+	// up. One that is made goes on all the same, because it is paid for and its
+	// cost must be recorded.
+	before := arrived.Add(time.Duration(*within) * time.Millisecond)
+	wanted := func() bool { return r.Context().Err() == nil && time.Now().Before(before) }
+	kept, err := rt.Service.KeepCache(context.WithoutCancel(r.Context()), in, wanted)
 	if err != nil {
 		// An error with a status of its own, such as an unknown agent.
 		var refused *apierr.Error

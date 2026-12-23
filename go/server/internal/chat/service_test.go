@@ -36,14 +36,14 @@ type fakeAgents struct {
 	called chan struct{}
 	// keeps are the keep-cache calls, which answer kept.
 	keeps  []DirectChat
-	before time.Time
+	wanted func() bool
 	kept   CacheKept
 }
 
-func (f *fakeAgents) KeepCache(ctx context.Context, in DirectChat, before time.Time) (CacheKept, error) {
+func (f *fakeAgents) KeepCache(ctx context.Context, in DirectChat, wanted func() bool) (CacheKept, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.keeps, f.before = append(f.keeps, in), before
+	f.keeps, f.wanted = append(f.keeps, in), wanted
 	return f.kept, f.err
 }
 

@@ -107,6 +107,8 @@ func keepInput() chat.DirectChat {
 		StableContext: &matter, SimActorName: &name, ToolsOffered: json.RawMessage(keepTools)}
 }
 
+func always() bool { return true }
+
 // waitForCall waits for the call row, which is written in the background.
 func waitForCall(t *testing.T, r *recorder) queryRec {
 	t.Helper()
@@ -143,7 +145,7 @@ func TestKeepCacheSendsTheLastTurnAgain(t *testing.T) {
 			waitForCall(t, r)
 			chatRows := len(queriesOf(r, "chat-send"))
 
-			kept, err := s.KeepCache(context.Background(), keepInput(), time.Now().Add(time.Minute))
+			kept, err := s.KeepCache(context.Background(), keepInput(), always)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -203,19 +205,15 @@ func TestKeepCacheThatKeepsNothing(t *testing.T) {
 		{name: "budget spent", conf: p.conf(), spent: "10.01", history: keepRows, err: new(*chat.OverBudgetError)},
 		{name: "cache gone", conf: p.conf(), spent: "0", history: keepRows, answer: p.kept(0, 343655), reason: "gone", requests: 1, usage: 1},
 		{name: "only the system prompt cached", conf: p.conf(), spent: "0", history: keepRows, answer: p.kept(5000, 338655), reason: "gone", requests: 1, usage: 1},
-		{name: "a large part written again", conf: p.conf(), spent: "0", history: keepRows, answer: p.kept(200000, 143655), reason: "gone", requests: 1, usage: 1},
-		{name: "the time is over", conf: p.conf(), spent: "0", history: keepRows, late: true, tooLate: true},
+		{name: "a large part written again", conf: p.conf(), spent: "0", history: keepRows, answer: p.kept(330000, 13655), reason: "gone", requests: 1, usage: 1},
+		{name: "not wanted any more", conf: p.conf(), spent: "0", history: keepRows, late: true, tooLate: true},
 		{name: "no answer yet", conf: p.conf(), spent: "0", history: notAnswered, reason: "no_history"},
 		{name: "provider error", conf: p.conf(), spent: "0", history: keepRows, answer: `{"error":{"message":"overloaded"}}`, status: 529, err: new(*providers.APIError), requests: 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			u := &keepUpstream{answers: []string{c.answer}, status: c.status}
 			s, r := newKeepService(t, p, c.conf, u, c.spent, c.history)
-			before := time.Now().Add(time.Minute)
-			if c.late {
-				before = time.Now()
-			}
-			kept, err := s.KeepCache(context.Background(), keepInput(), before)
+			kept, err := s.KeepCache(context.Background(), keepInput(), func() bool { return !c.late })
 			if c.tooLate {
 				if !errors.Is(err, providers.ErrTooLate) {
 					t.Errorf("error %v, want ErrTooLate", err)
@@ -267,7 +265,7 @@ func TestKeepCacheReplaysTheAnsweredTurn(t *testing.T) {
 	list := func(rows []json.RawMessage) string { b, _ := json.Marshal(rows); return string(b) }
 	trailing := json.RawMessage(`{"from_agent":"salem-engine","to_agent":"salem-magistrate","message":"Not sent yet.","sent_at":"2026-11-06T18:33:30.000Z","tool_calls":null,"tool_call_id":"c3"}`)
 	long := append([]json.RawMessage(nil), rows...)
-	for i := len(long); i < cap+20; i += 2 {
+	for i := len(long); i < cap+24; i += 2 {
 		at := time.Date(2026, 11, 6, 18, 33, 0, 0, time.UTC).Add(-time.Duration(i) * time.Second)
 		stamp := func(d time.Duration) string { return at.Add(d).Format("2006-01-02T15:04:05.000Z") }
 		long = append(long,
@@ -280,7 +278,8 @@ func TestKeepCacheReplaysTheAnsweredTurn(t *testing.T) {
 		turn, keep []json.RawMessage
 	}{
 		{"a result that was not sent", rows[1:], append([]json.RawMessage{trailing}, rows...)},
-		{"at the row cap", long[1 : cap+1], long[:cap+1]},
+		{"at the row cap", long[1 : cap+1], long[:cap+20]},
+		{"both", long[1 : cap+1], append([]json.RawMessage{trailing}, long[:cap+19]...)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			u := &keepUpstream{answers: []string{p.turn, p.kept(343655, 0)}}
@@ -288,13 +287,13 @@ func TestKeepCacheReplaysTheAnsweredTurn(t *testing.T) {
 			if _, err := s.HandleDirectChat(context.Background(), keepInput()); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.KeepCache(context.Background(), keepInput(), time.Now().Add(time.Minute)); err != nil {
+			if _, err := s.KeepCache(context.Background(), keepInput(), always); err != nil {
 				t.Fatal(err)
 			}
 			if len(u.bodies) != 2 || !reflect.DeepEqual(u.bodies[0]["messages"], u.bodies[1]["messages"]) {
 				t.Errorf("%d requests, and the messages differ", len(u.bodies))
 			}
-			if q := queriesOf(r, "chat-history"); *q[0].Params[3] != fmt.Sprint(cap) || *q[1].Params[3] != fmt.Sprint(cap+1) || *q[1].Params[4] != keepScene {
+			if q := queriesOf(r, "chat-history"); *q[0].Params[3] != fmt.Sprint(cap) || *q[1].Params[3] != fmt.Sprint(cap+1+chat.MaxToolCallResults) || *q[1].Params[4] != keepScene {
 				t.Errorf("history queries %v", q)
 			}
 		})

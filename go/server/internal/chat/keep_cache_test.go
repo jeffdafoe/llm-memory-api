@@ -1,11 +1,11 @@
 package chat
 
 import (
+	"context"
 	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 const keepScene = `"scene_id":"11111111-2222-3333-4444-555555555555","within_ms":10000`
@@ -80,8 +80,8 @@ func TestKeepCacheRoute(t *testing.T) {
 			if len(agents.keeps) != 1 {
 				t.Fatalf("%d calls", len(agents.keeps))
 			}
-			if left := time.Until(agents.before); left <= 0 || left > 10*time.Second {
-				t.Errorf("the model call may be made for %s more, want the 10 seconds of the request", left)
+			if !agents.wanted() {
+				t.Error("the model call is refused within its time")
 			}
 			in := agents.keeps[0]
 			if in.VirtualAgent != "salem-magistrate" || in.FromAgent != "salem-engine" || in.FromActorID != 10 || *in.HistoryScope != "scene" ||
@@ -89,5 +89,36 @@ func TestKeepCacheRoute(t *testing.T) {
 				t.Errorf("asked with %+v", in)
 			}
 		})
+	}
+}
+
+// The model call is wanted until the time in the request is over, and only
+// while the engine still waits for the answer.
+func TestKeepCacheIsWanted(t *testing.T) {
+	for _, c := range []struct {
+		name, within string
+		hangUp       bool
+		want         bool
+	}{
+		{"in time", "60000", false, true},
+		{"the time is over", "0", false, false},
+		{"the engine hung up", "60000", true, false},
+	} {
+		s, mock, agents, _ := newService(t)
+		expectActor(mock, "salem-engine", 10)
+		expectActor(mock, "salem-magistrate", 11)
+		expectAccess(mock, 10, 11, true)
+		r := request(`{"to_agent":"salem-magistrate","scene_id":"11111111-2222-3333-4444-555555555555","within_ms":`+c.within+`,"tools_offered":[{"name":"say"}]}`, "salem-engine")
+		ctx, hangUp := context.WithCancel(r.Context())
+		if err := (&Routes{Service: s}).keepCache(httptest.NewRecorder(), r.WithContext(ctx)); err != nil {
+			t.Fatal(err)
+		}
+		if c.hangUp {
+			hangUp()
+		}
+		if got := agents.wanted(); got != c.want {
+			t.Errorf("%s: wanted %v, want %v", c.name, got, c.want)
+		}
+		hangUp()
 	}
 }

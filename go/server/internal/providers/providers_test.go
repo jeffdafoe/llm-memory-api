@@ -1195,7 +1195,7 @@ func TestCostOfAModelSetByAPIID(t *testing.T) {
 // cached, since it would pay for the whole prompt and keep nothing.
 func TestKeepCacheCall(t *testing.T) {
 	keep := func(provider, model, conf string, system SystemPrompt) captured {
-		return run(t, newProviders(), provider, model, conf, system, "", &RawOpts{KeepCache: true, KeepBefore: time.Now().Add(time.Minute), Cache: true, Messages: messagesOpt(t, historyAfterRounds(2))},
+		return run(t, newProviders(), provider, model, conf, system, "", &RawOpts{KeepCache: true, KeepWanted: func() bool { return true }, Cache: true, Messages: messagesOpt(t, historyAfterRounds(2))},
 			reply(`{"content":[],"stop_reason":"max_tokens","usage":{"input_tokens":3,"output_tokens":0,"cache_read_input_tokens":900}}`))
 	}
 	for _, model := range []string{"claude-opus-5-6", "claude-opus-5", "claude-haiku-4-5"} {
@@ -1218,9 +1218,9 @@ func TestKeepCacheCall(t *testing.T) {
 			t.Errorf("%s: answer %+v", model, c.result)
 		}
 	}
-	late := run(t, newProviders(), "anthropic", "claude-opus-5-6", `{"cache_prompts":true}`, cachedSystem, "", &RawOpts{KeepCache: true, KeepBefore: time.Now(), Cache: true, Messages: messagesOpt(t, historyAfterRounds(2))}, reply(anthropicOK))
+	late := run(t, newProviders(), "anthropic", "claude-opus-5-6", `{"cache_prompts":true}`, cachedSystem, "", &RawOpts{KeepCache: true, KeepWanted: func() bool { return false }, Cache: true, Messages: messagesOpt(t, historyAfterRounds(2))}, reply(anthropicOK))
 	if !errors.Is(late.err, ErrTooLate) || len(late.requests) != 0 {
-		t.Errorf("after its time: %v, %d requests", late.err, len(late.requests))
+		t.Errorf("not wanted any more: %v, %d requests", late.err, len(late.requests))
 	}
 	for _, c := range []struct{ provider, model, conf string }{
 		{"anthropic", "claude-opus-5-6", `{}`},
