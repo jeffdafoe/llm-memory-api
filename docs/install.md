@@ -88,7 +88,7 @@ systemctl restart memory-api-go
 - `MEMORY_API_PROVIDER_KEY` is your key for the model provider of the agents. All the agents in a file use one provider. It is stored encrypted.
 - `-owner` names a dashboard user who also gets the application's realm.
 
-The command creates everything or nothing. If you run it again, it adds what is missing, the service account's access among it, and leaves an agent that exists as you set it. An agent that you deleted comes back. To store a new provider key on all the agents, add `-replace-provider-key`. An agent that you moved to another provider keeps its own key. The command stops if an account with one of the names exists and the command did not make it.
+The command creates everything or nothing. If you run it again, it adds what is missing, the service account's access among it, and leaves an agent that exists as you set it. An agent that you deleted comes back. To store a new provider key on all the agents, add `-replace-provider-key`. An agent that you moved to another provider keeps its own key. The command stops if an account with one of the names exists and does not belong to the `system` account.
 
 The accounts belong to the built-in `system` account. They have no limit on model calls at the same time, and they stay when you delete a user. Their cost limits apply as usual.
 

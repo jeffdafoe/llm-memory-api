@@ -47,6 +47,8 @@ type setFixture struct {
 	pool *pgxpool.Pool
 	set  *agentSet
 	opts createAgentsOptions
+	// errOut is what the runs wrote to stderr.
+	errOut bytes.Buffer
 }
 
 func newSetFixture(t *testing.T) *setFixture {
@@ -113,7 +115,7 @@ func (fx *setFixture) expect(want, sql string, args ...any) {
 func (fx *setFixture) run() string {
 	fx.t.Helper()
 	var out bytes.Buffer
-	if err := createAgents(context.Background(), fx.pool, fx.set, fx.opts, &out); err != nil {
+	if err := createAgents(context.Background(), fx.pool, fx.set, fx.opts, &out, &fx.errOut); err != nil {
 		fx.t.Fatal(err)
 	}
 	return out.String()
@@ -125,7 +127,7 @@ func (fx *setFixture) refused(text string) {
 	fx.t.Helper()
 	before := fx.state()
 	var out bytes.Buffer
-	err := createAgents(context.Background(), fx.pool, fx.set, fx.opts, &out)
+	err := createAgents(context.Background(), fx.pool, fx.set, fx.opts, &out, &fx.errOut)
 	if err == nil || !strings.Contains(err.Error(), text) {
 		fx.t.Fatalf("error = %v, want one with %q", err, text)
 	}
@@ -297,9 +299,14 @@ func TestCreateAgentsKeepsTheKeyFromAnotherProvider(t *testing.T) {
 			fx := newSetFixture(t)
 			fx.run()
 			fx.exec("UPDATE agent_configuration SET provider = 'anthropic', api_key = $1 WHERE actor_id = $2", key, fx.actorID("farm-cow"))
-			fx.run()
+			if fx.run(); fx.errOut.Len() != 0 {
+				t.Errorf("a plain run warned: %s", fx.errOut.String())
+			}
 			fx.opts.replaceKey = true
 			fx.run()
+			if got := fx.errOut.String(); got != "farm-cow: provider key not stored, its provider is now anthropic\n" {
+				t.Errorf("stderr = %q", got)
+			}
 			var stored any
 			if err := fx.pool.QueryRow(context.Background(), "SELECT api_key"+agentColumn, "farm-cow").Scan(&stored); err != nil {
 				t.Fatal(err)

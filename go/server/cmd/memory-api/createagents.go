@@ -156,12 +156,12 @@ func createAgentsCommand(args []string) int {
 			serviceKey:  strings.TrimSpace(os.Getenv(serviceKeyEnv)),
 			providerKey: strings.TrimSpace(os.Getenv(providerKeyEnv)),
 			replaceKey:  *replaceKey,
-		}, os.Stdout)
+		}, os.Stdout, os.Stderr)
 	}()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Failed:", err.Error())
 		if errors.Is(err, errCommit) {
-			fmt.Fprintln(os.Stderr, "It is not known if the changes were saved. Run the command again.")
+			fmt.Fprintln(os.Stderr, "It is not known if the changes were saved. Run the command again, and then restart the server, also if it reports no changes.")
 		} else {
 			fmt.Fprintln(os.Stderr, "Nothing was changed.")
 		}
@@ -282,6 +282,9 @@ type agentCreator struct {
 	keys     *providers.Providers
 	systemID int
 	report   []string
+	// skipped is what the run was asked to do and did not. It is not a
+	// change, so it is printed apart from the report.
+	skipped []string
 }
 
 func (c *agentCreator) changed(format string, args ...any) {
@@ -290,7 +293,7 @@ func (c *agentCreator) changed(format string, args ...any) {
 
 // createAgents creates what is missing of set and prints what it changed. On
 // an error the database is as it was.
-func createAgents(ctx context.Context, pool db.DB, set *agentSet, opts createAgentsOptions, out io.Writer) error {
+func createAgents(ctx context.Context, pool db.DB, set *agentSet, opts createAgentsOptions, out, errOut io.Writer) error {
 	if !auth.LooksLikeAPIKey(opts.serviceKey) {
 		return fmt.Errorf("%s must be 64 hexadecimal characters", serviceKeyEnv)
 	}
@@ -317,6 +320,9 @@ func createAgents(ctx context.Context, pool db.DB, set *agentSet, opts createAge
 		return fmt.Errorf("%w: %w", errCommit, err)
 	}
 
+	for _, line := range c.skipped {
+		fmt.Fprintln(errOut, line)
+	}
 	if len(c.report) == 0 {
 		fmt.Fprintln(out, noChanges)
 		return nil
@@ -381,18 +387,12 @@ type existing struct {
 	provider string
 }
 
-// find returns the account with that name, or nil. An account that this
-// command did not make is an error: on a server where people can sign up,
+// find returns the account with that name, or nil. An account that does not
+// belong to the system actor, or is of another kind or realm, is an error: on a server where people can sign up,
 // anybody could have taken the name, and would get the set's access with it.
 func (c *agentCreator) find(ctx context.Context, name string, virtual bool) (*existing, error) {
 	var e existing
 	var ours bool
-	// Locked first, so that the dashboard cannot change the provider between
-	// this check and the write of the key.
-	if _, err := c.tx.Exec(ctx,
-		"SELECT 1 FROM agent_configuration WHERE actor_id = (SELECT id FROM actors WHERE name = $1) FOR UPDATE", name); err != nil {
-		return nil, err
-	}
 	err := c.tx.QueryRow(ctx,
 		`SELECT a.id, ac.api_key IS NOT NULL, COALESCE(ac.provider, ''),
                 COALESCE(a.created_by = $2 AND ac.virtual = $3 AND $4 = ANY(a.realms), false)
@@ -405,7 +405,7 @@ func (c *agentCreator) find(ctx context.Context, name string, virtual bool) (*ex
 		return nil, err
 	}
 	if !ours {
-		return nil, fmt.Errorf("an account named %s exists, and this command did not make it", name)
+		return nil, fmt.Errorf("an account named %s exists, and it is not one that this command makes", name)
 	}
 	return &e, nil
 }
@@ -479,12 +479,22 @@ func (c *agentCreator) agent(ctx context.Context, a *agentSpec, serviceID int) e
 		if err != nil {
 			return err
 		}
-		if _, err := c.tx.Exec(ctx, "UPDATE agent_configuration SET api_key = $1 WHERE actor_id = $2", encrypted, found.id); err != nil {
+		// The provider is in the WHERE too, because the dashboard can change it
+		// after find read it.
+		stored, err := c.tx.Exec(ctx, "UPDATE agent_configuration SET api_key = $1 WHERE actor_id = $2 AND provider = $3",
+			encrypted, found.id, a.Provider)
+		if err != nil {
 			return err
+		}
+		if stored.RowsAffected() == 0 {
+			return errors.New("its provider changed during this run")
 		}
 		if !created {
 			c.changed("%s: provider key stored", a.Name)
 		}
+	}
+	if found.provider != a.Provider && c.opts.replaceKey {
+		c.skipped = append(c.skipped, fmt.Sprintf("%s: provider key not stored, its provider is now %s", a.Name, found.provider))
 	}
 	if !a.UsedByService {
 		return nil
