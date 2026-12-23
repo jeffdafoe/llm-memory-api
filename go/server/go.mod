@@ -10,7 +10,7 @@ require (
 	github.com/pashagolub/pgxmock/v6 v6.0.0
 	github.com/pgvector/pgvector-go/pgx v0.4.1
 	github.com/yuin/goldmark v1.8.7
-	golang.org/x/text v0.44.0
+	golang.org/x/text v0.45.0
 	golang.org/x/tools v0.54.0
 )
 
