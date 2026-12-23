@@ -150,6 +150,11 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
             type: 'number', label: 'Max Output Tokens',
             description: 'Maximum number of tokens the model will generate in its response.',
             default: 4096, min: 1, max: 32768
+        },
+        cache_prompts: {
+            type: 'boolean', label: 'Prompt Caching',
+            description: 'Claude models only; other models ignore it. Caches the static system prompt and, on tool-use calls, the conversation history across calls. 5-minute TTL, 25% write premium, about 90% read discount.',
+            default: false
         }
     };
 
