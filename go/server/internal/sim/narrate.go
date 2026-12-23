@@ -233,6 +233,61 @@ func formatLaborReward(p any) (string, error) {
 	return formatTender(goodsParts(prop(p, "reward_items")), prop(p, "amount"))
 }
 
+// laborStart says when a job begins that was agreed for later, as the end of its
+// line: ", to start the next day at 9 in the morning". "" for a job that begins at
+// once, whose row has no "starts" (salem LLM-1352).
+//
+// The engine's words count from the day of the row ("tomorrow at 9 in the morning").
+// The line is read later, and one log holds the evening of the day before too, so a
+// reader could count "tomorrow" from the wrong day. "The next day" counts from the
+// weekday at the head of the line. The engine's CourtJobStart does the same for the
+// court record.
+func laborStart(p any) string {
+	// Only a real text: text() gives an error for some objects, and an error from
+	// NarrateEvent stops the note of the whole day.
+	starts, _ := prop(p, "starts").(string)
+	starts, err := SanitizeLabel(starts)
+	if err != nil || starts == "" {
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(starts, "tomorrow "); ok {
+		starts = "the next day " + rest
+	} else if rest, ok := strings.CutPrefix(starts, "today "); ok {
+		starts = "the same day " + rest
+	}
+	return ", to start " + starts
+}
+
+// townCoin is the line of a "collected" row for coin that the villager had from the town
+// chest for himself: the constable's wage (salem LLM-653) or the bounty for mending a
+// public thing (LLM-654). "" for any other row. Like goodsParts it reads the real JSON
+// types and gives no error, so that a bad row cannot stop the note of the whole day.
+func townCoin(p any) string {
+	amount, isNumber := jsutil.AsFloat(prop(p, "amount"))
+	if !isNumber || amount < 1 || amount != math.Trunc(amount) || math.IsInf(amount, 0) {
+		return ""
+	}
+	coins, err := formatCoins(amount)
+	if err != nil {
+		return ""
+	}
+	if prop(p, "town_wage") == true {
+		// Not the row's "for" ("your wage as constable"): nobody is "you" here.
+		return "(received " + coins + " from the town, a day's wage as constable)"
+	}
+	if prop(p, "public_works") == true {
+		// "mending the Well by the Mill at the town's charge"
+		work, _ := prop(p, "for").(string)
+		work, err := SanitizeLabel(work)
+		work = strings.TrimSuffix(work, " at the town's charge")
+		if err != nil || work == "" {
+			work = "public work"
+		}
+		return "(received " + coins + " from the town for " + work + ")"
+	}
+	return ""
+}
+
 // serviceDone is what the seller of a service did, from the service key of a delivered row
 // (sim.ServiceKind in the engine). coins is "" or " for 4 coins".
 func serviceDone(service, item, recipient, coins string, p any) string {
@@ -498,7 +553,7 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 		if kind == "labored" {
 			return "(earned " + reward + " working for " + employer + ")", nil
 		}
-		return "(offered to work for " + employer + " for " + reward + ")", nil
+		return "(offered to work for " + employer + " for " + reward + laborStart(p) + ")", nil
 	case "offered_work", "hired":
 		worker, err := SanitizeLabel(or(prop(p, "worker"), prop(p, "recipient"), ""))
 		if err != nil {
@@ -512,9 +567,9 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 			return "", err
 		}
 		if kind == "offered_work" {
-			return "(offered " + worker + " a job for " + reward + ")", nil
+			return "(offered " + worker + " a job for " + reward + laborStart(p) + ")", nil
 		}
-		return "(hired " + worker + " for " + reward + ")", nil
+		return "(hired " + worker + " for " + reward + laborStart(p) + ")", nil
 	case "brought_case":
 		complaint, err := sanitizeNarration(or(prop(p, "complaint"), ""))
 		if err != nil {
@@ -596,8 +651,22 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 			from = noteFromNobody
 		}
 		return readNoteStart + from + `: "` + words + `")`, nil
+	case "collected":
+		// The estate rate that the constable takes from a keeper is left out on
+		// purpose. The coin is the town's and never his own, and the keeper has a
+		// "paid" row for it. A line about a levy also does harm: read as a payment for
+		// which nothing came back, it became a standing grievance in a villager's
+		// memory, and the constable paid the coin back (LLM-607).
+		if prop(p, "estate_rate") == true {
+			return "", nil
+		}
+		if line := townCoin(p); line != "" {
+			return line, nil
+		}
+		// A use that this build does not know, or no usable amount: no line, but the
+		// log below tells of it.
 
-	// The kinds below are left out on purpose.
+	// The kinds below are left out on purpose, and so is one use of "collected" above.
 
 	// Nothing happened that is worth a memory. An enter_huddle row only marks who
 	// sat and listened, so that the engine sends what he heard.
@@ -615,10 +684,6 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 	// The seller's refund for an order that lapsed: his order_lapsed or
 	// booking_lapsed row tells it in words.
 	case "refunded":
-		return "", nil
-	// Coin of the town: the estate rate the constable takes, his wage, a bounty for
-	// public works. LLM-1487 decides which of them get a line.
-	case "collected":
 		return "", nil
 	// Rows of a player's own character, and players do not dream.
 	case "left_note", "pc_slept", "pc_woke", "pc_room_changed":
