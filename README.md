@@ -251,7 +251,7 @@ The client tools trust two Ed25519 keys, built in from [`go/client/internal/self
 | Key | File | Fingerprint |
 |---|---|---|
 | Signing key: signs every release | `release-ed25519.pub` | `K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc=` |
-| Backup key: signs only when the signing key is lost or stolen | `release-ed25519-backup.pub` | not made yet |
+| Backup key: signs only when the signing key is lost or stolen | `release-ed25519-backup.pub` | `ewkcNYKazqLkemunSTVSHL5ESd857a2zEesBQeS+nRM=` |
 
 A release signed with either key is accepted. [devsync](https://github.com/jeffdafoe/devsync) has the same two keys. The maintainer keeps the private half of the backup key apart from the machine that holds the signing key. GitHub has neither.
 

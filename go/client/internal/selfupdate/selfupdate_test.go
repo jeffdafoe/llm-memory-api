@@ -643,7 +643,7 @@ func TestCheckRejectsWhenNoKeyIsUsable(t *testing.T) {
 // Take its fingerprint from the maintainer, not from the key file.
 const (
     signingKeyFingerprint = "K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc="
-    backupKeyFingerprint  = "" // not made yet (LLM-1406)
+    backupKeyFingerprint  = "ewkcNYKazqLkemunSTVSHL5ESd857a2zEesBQeS+nRM="
 )
 
 // This is the release check: CI and release.yml run it, so nothing merges

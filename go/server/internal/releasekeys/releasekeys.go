@@ -32,7 +32,7 @@ type key struct {
 // two.
 var keys = []key{
 	{"Signing key", "release-ed25519.pub", "K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc="},
-	{"Backup key", "release-ed25519-backup.pub", ""}, // not made yet (LLM-1406)
+	{"Backup key", "release-ed25519-backup.pub", "ewkcNYKazqLkemunSTVSHL5ESd857a2zEesBQeS+nRM="},
 }
 
 // Register adds GET /release-keys (and HEAD, which the mux answers with GET).
