@@ -29,9 +29,9 @@ func TestRankSeedReadsBilledRowsOnly(t *testing.T) {
 			cs = costSource
 		}
 		if _, err := pool.Exec(ctx, `
-            INSERT INTO virtual_agent_calls (actor_id, provider, model, status, input_tokens, cache_read_tokens,
+            INSERT INTO virtual_agent_calls (actor_id, provider, model, status, input_tokens, cache_write_tokens, cache_read_tokens,
                                              output_tokens, cost, served_by, cost_source, created_at)
-            VALUES ($1, 'openrouter', $2, $3, 1000, 500, 20, $4, $5, $6, NOW() - make_interval(secs => $7))`,
+            VALUES ($1, 'openrouter', $2, $3, 700, 300, 500, 20, $4, $5, $6, NOW() - make_interval(secs => $7))`,
 			actorID, model, status, cost, sb, cs, age.Seconds()); err != nil {
 			t.Fatal(err)
 		}
@@ -54,7 +54,7 @@ func TestRankSeedReadsBilledRowsOnly(t *testing.T) {
 	if len(samples) != 2 {
 		t.Fatalf("samples: %+v", samples)
 	}
-	// Oldest first.
+	// Oldest first. The input counts the tokens written to the cache too.
 	if s := samples[0]; s.ServedBy != "Sail Research" || s.Cost != 0.00002 || s.Input != 1000 || s.CacheRead != 500 || s.Output != 20 {
 		t.Fatalf("first: %+v", s)
 	}

@@ -17,7 +17,7 @@ import (
 func rankSeed(conn db.DB) func(ctx context.Context, model string, before time.Time) ([]providers.RankSample, error) {
 	return func(ctx context.Context, model string, before time.Time) ([]providers.RankSample, error) {
 		rows, err := conn.Query(ctx, `
-            SELECT created_at, served_by, COALESCE(input_tokens, 0), COALESCE(cache_read_tokens, 0),
+            SELECT created_at, served_by, COALESCE(input_tokens, 0) + COALESCE(cache_write_tokens, 0), COALESCE(cache_read_tokens, 0),
                    COALESCE(output_tokens, 0), cost
               FROM virtual_agent_calls
              WHERE provider = 'openrouter' AND model = $1
