@@ -96,6 +96,49 @@ func sanitizeNarration(v any) (string, error) {
 	return collapse(s), nil
 }
 
+// noteMarks, with sanitizeSpeech after it, keeps a written text on one line inside
+// one pair of plain double quote marks: a double quote mark, plain or curly,
+// becomes a single one, and a control character or the "next line" character
+// becomes a space (collapse handles the other line breaks). It guards the shape of
+// the line only. What the words say is still the player's, true or not. The
+// engine's QuoteWords (salem engine/sim/text.go) has the same rule for the same
+// note in a villager's other prompts.
+func noteMarks(r rune) rune {
+	switch r {
+	case '"', '“', '”', '„', '‟', '＂':
+		return '\''
+	case 0x7f, 0x85:
+		return ' '
+	}
+	if r < 0x20 {
+		return ' '
+	}
+	return r
+}
+
+// readNoteStart opens the line of a door note that the villager read.
+const readNoteStart = "(read a note from "
+
+// noteFromNobody stands for the name when the row has none.
+const noteFromNobody = "someone"
+
+// ReadNoteAuthor reports whether line is the narration of a read_note row, and the
+// display name of the note's author ("" when the row had none). The words of a
+// note are the author's claim, and a reader of the day note that takes a line in
+// parentheses for a fact must know the difference. SanitizeLabel leaves no double
+// quote mark in the name, so the first `: "` is always the end of it.
+func ReadNoteAuthor(line string) (string, bool) {
+	rest, ok := strings.CutPrefix(line, readNoteStart)
+	if !ok {
+		return "", false
+	}
+	author, _, ok := strings.Cut(rest, `: "`)
+	if !ok || author == noteFromNobody {
+		return "", ok
+	}
+	return author, true
+}
+
 func number(v any) (float64, error) { return jsutil.ValueNumber(v) }
 
 // formatCoins is "1 coin" or "<n> coins", n the floor of a positive
@@ -275,8 +318,17 @@ func (u *UnmappedKinds) note(kind string) {
 
 // NarrateEvent is narrateEvent: the transcript text of one engine event
 // (speech in quotes, actions in parentheses), or "" for an event with no
-// narrative (look_around, done, enter_huddle, an empty speech, and any
-// action type without a mapping, which is logged once per kind).
+// narrative (an empty speech, a kind that is left out on purpose, and any
+// kind it does not know, which is logged once per kind).
+//
+// The kinds are the ActionType constants of the salem engine
+// (engine/sim/action_log.go, and actionTypeEnterHuddle in court_room.go), and
+// their fields are the Payload of each DurableActionLogRow there. The two
+// repositories share no code. engineKinds in kinds_test.go is this side's copy of
+// the list, kept by hand, and its test fails for a kind in it that has neither a
+// line nor a place among those left out. A new kind that is not in the copy shows
+// in the server log ("unmapped-kind"). move_to, chore, pay, object_refresh, speak, act,
+// look_around and done are from the first engine.
 func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error) {
 	p := or(event.Value("payload"), jsutil.NewObject())
 	kind, _ := event.Value("kind").(string)
@@ -503,7 +555,10 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 	// booking_lapsed (salem LLM-1013): a room booking that was never taken up
 	// and lapsed, one row per party (the guest, the keeper), with the refund or
 	// kept deposit, pre-rendered from that party's view by the engine.
-	case "ruled", "placed_ward", "order_lapsed", "farm_tools_worn", "settled", "labor_unpaid", "booking_lapsed":
+	// labor_lapsed (salem LLM-1352): a job agreed for the next opening that never
+	// began, one row per party (the worker, the employer), pre-rendered from that
+	// party's view by the engine.
+	case "ruled", "placed_ward", "order_lapsed", "farm_tools_worn", "settled", "labor_unpaid", "booking_lapsed", "labor_lapsed":
 		s, err := sanitizeNarration(or(prop(p, "text"), ""))
 		if err != nil || s == "" {
 			return "", err
@@ -522,7 +577,51 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 			s += ", at " + subject + "'s"
 		}
 		return "(" + s + ")", nil
+	case "read_note":
+		// A note that a player left at the villager's door (salem LLM-19). The words
+		// are the player's own, so they stand in quote marks that they cannot end.
+		words, err := text(prop(p, "text"))
+		if err != nil {
+			return "", err
+		}
+		words, err = sanitizeSpeech(strings.Map(noteMarks, words))
+		if err != nil || words == "" {
+			return "", err
+		}
+		from, err := SanitizeLabel(prop(p, "from"))
+		if err != nil {
+			return "", err
+		}
+		if from == "" {
+			from = noteFromNobody
+		}
+		return readNoteStart + from + `: "` + words + `")`, nil
+
+	// The kinds below are left out on purpose.
+
+	// Nothing happened that is worth a memory. An enter_huddle row only marks who
+	// sat and listened, so that the engine sends what he heard.
 	case "enter_huddle", "look_around", "done":
+		return "", nil
+	// Steps of a haggle (salem LLM-283): the deal itself has a line, and an offer
+	// that came to nothing must not read as one.
+	case "offered", "declined", "countered":
+		return "", nil
+	// The daily round of a post, too frequent and too plain to remember (LLM-283
+	// for the first two): gathering stock, staying open late, mending a worn
+	// shop, closing up early.
+	case "gathered", "stayed_open", "repairing", "closed_early":
+		return "", nil
+	// The seller's refund for an order that lapsed: his order_lapsed or
+	// booking_lapsed row tells it in words.
+	case "refunded":
+		return "", nil
+	// Coin of the town: the estate rate the constable takes, his wage, a bounty for
+	// public works. LLM-1487 decides which of them get a line.
+	case "collected":
+		return "", nil
+	// Rows of a player's own character, and players do not dream.
+	case "left_note", "pc_slept", "pc_woke", "pc_room_changed":
 		return "", nil
 	}
 	unmapped.note(kind)

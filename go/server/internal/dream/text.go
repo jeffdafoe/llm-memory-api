@@ -775,10 +775,23 @@ type person struct {
 	first         *nameMatcher
 }
 
+// noteAuthor reports whether a ledger line tells of a door note, and its author's
+// display name, "" when the note had none.
+func noteAuthor(line string) (string, bool) {
+	_, narration, ok := strings.Cut(line, "]")
+	if !ok {
+		return "", false
+	}
+	return sim.ReadNoteAuthor(jsutil.Trim(narration))
+}
+
 // buildPersonExcerptSections splits each person's day into ledger and
 // speech for the people writer. The villager's own ledger lines, which
 // extractSpeakers drops, are filed under each person they name; a ledger
-// line with another speaker's header is filed under that speaker. Speech
+// line with another speaker's header is filed under that speaker. A door
+// note the villager read is the exception: its words are its author's claim,
+// so it goes with what the author said, and not to the ledger of the author
+// or of anyone its words name (LLM-1473). Speech
 // that names another of the day's people (by full name, or by a first name
 // no one else shares) and not the villager is marked as overheard.
 func buildPersonExcerptSections(filtered, selfName string, sp *speakers) []*personSection {
@@ -840,6 +853,13 @@ func buildPersonExcerptSections(filtered, selfName string, sp *speakers) []*pers
 
 	for _, line := range strings.Split(filtered, "\n") {
 		if !ledgerLine(line) {
+			continue
+		}
+		if author, ok := noteAuthor(line); ok {
+			if s := bySlug[peopleslug.Slug(author)]; s != nil {
+				s.said = append(s.said, line)
+				s.lines = append(s.lines, line)
+			}
 			continue
 		}
 		speakerSlug := peopleslug.Slug(ledgerLineSpeaker(line))
