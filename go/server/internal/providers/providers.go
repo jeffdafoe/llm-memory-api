@@ -478,6 +478,10 @@ func KeepsCache(provider, model string, configuration any) bool {
 	return err == nil && a != nil && a.keepsCache != nil && a.keepsCache(model, or(configuration, obj()))
 }
 
+// errNotCached is the refusal of a KeepCache call whose prompt has no cache
+// mark: the provider would read all of it at the full price.
+var errNotCached = errors.New("this prompt is not cached, so there is nothing to keep")
+
 // ErrTooLate is the refusal of a KeepCache call that is not wanted any more.
 // No request was sent.
 var ErrTooLate = errors.New("it is too late to keep the prompt cache")

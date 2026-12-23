@@ -1242,11 +1242,19 @@ func TestKeepCacheCall(t *testing.T) {
 	if !errors.Is(late.err, ErrTooLate) || len(late.requests) != 0 {
 		t.Errorf("not wanted any more: %v, %d requests", late.err, len(late.requests))
 	}
+	// Caching is on, but this prompt has no part that can carry a mark.
+	for provider, model := range map[string]string{"anthropic": "claude-opus-5-6", "openrouter": "anthropic/claude-opus-5.6"} {
+		if got := keep(provider, model, `{"cache_prompts":true}`, TextPrompt("plain")); !errors.Is(got.err, errNotCached) || len(got.requests) != 0 {
+			t.Errorf("%s with a plain prompt: %v, %d requests", provider, got.err, len(got.requests))
+		}
+	}
 	for _, c := range []struct{ provider, model, conf string }{
 		{"anthropic", "claude-opus-5-6", `{}`},
 		{"anthropic", "claude-opus-5-6", `{"cache_prompts":false}`},
 		{"openai", "gpt-5.5", `{"cache_prompts":true}`},
 		{"openrouter", "deepseek/deepseek-v4-flash", `{"cache_prompts":true}`},
+		{"openrouter", "anthropic/claude-opus-5.6", `{}`},
+		{"openrouter", "anthropic/claude-opus-5.6", `{"cache_prompts":"false"}`},
 	} {
 		if got := keep(c.provider, c.model, c.conf, cachedSystem); got.err == nil || len(got.requests) != 0 {
 			t.Errorf("%s %s %s: err %v, %d requests; want a refusal and none", c.provider, c.model, c.conf, got.err, len(got.requests))

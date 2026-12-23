@@ -319,6 +319,9 @@ func anthropicCreateCall(p *Providers, model, apiKey string, configuration any) 
 	conf := or(configuration, obj())
 	return func(ctx context.Context, system SystemPrompt, userMessage string, opts *Opts) (*Result, error) {
 		useCache := anthropicCaches(conf) && opts != nil && opts.Cache && system.structured
+		if opts != nil && opts.KeepCache && !useCache {
+			return nil, errNotCached
+		}
 		effort := member(conf, "thinking_effort")
 		useThinking := truthy(effort) && !isStr(effort, "off")
 

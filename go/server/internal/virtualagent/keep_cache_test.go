@@ -35,6 +35,11 @@ var keepProviders = []keepProvider{
 		func(read, written int) string {
 			return fmt.Sprintf(`{"content":[],"stop_reason":"max_tokens","usage":{"input_tokens":2,"output_tokens":0,"cache_creation_input_tokens":%d,"cache_read_input_tokens":%d}}`, written, read)
 		}},
+	{"openrouter", "anthropic/claude-opus-5.6", "0", "OPENROUTER_API_BASE", 1,
+		`{"choices":[{"message":{"content":"","tool_calls":[{"id":"c3","type":"function","function":{"name":"summon","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":9,"cost":0.01}}`,
+		func(read, written int) string {
+			return fmt.Sprintf(`{"choices":[{"message":{"content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":%d,"completion_tokens":1,"cost":0.07,"prompt_tokens_details":{"cached_tokens":%d,"cache_write_tokens":%d}}}`, read+written+2, read, written)
+		}},
 }
 
 // The scene's rows as the reading of a case leaves them, newest first: two
@@ -178,7 +183,7 @@ func TestKeepCacheSendsTheLastTurnAgain(t *testing.T) {
 			}
 			usage := queriesOf(r, "usage-insert")
 			last := usage[len(usage)-1].Params
-			if len(usage) != 2 || *last[6] != "343655" || *last[4] != "0" || *last[8] != "keep-cache" || *last[9] != "success" || *last[7] == "0" {
+			if len(usage) != 2 || *last[6] != "343655" || *last[4] != fmt.Sprint(p.limit) || *last[8] != "keep-cache" || *last[9] != "success" || *last[7] == "0" {
 				t.Errorf("usage rows %v", usage)
 			}
 		})
