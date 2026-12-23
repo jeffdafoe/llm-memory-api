@@ -184,6 +184,7 @@ func TestDeleteForgetsTokens(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows([]string{"name"}).AddRow("agent-x"))
 	mock.ExpectQuery("WHERE a.created_by = \\$1 AND ac.virtual = true\\s+FOR UPDATE OF a").WithArgs(5).
 		WillReturnRows(pgxmock.NewRows([]string{"id", "name"}).AddRow(6, "x-va"))
+	mock.ExpectExec(regexp.QuoteMeta(lockActorDiscussions)).WithArgs([]int{5, 6}).WillReturnResult(pgxmock.NewResult("SELECT", 0))
 	for _, id := range []int{5, 6} {
 		for _, sql := range actorDeleteSteps {
 			mock.ExpectExec(regexp.QuoteMeta(sql)).WithArgs(id).WillReturnResult(pgxmock.NewResult("DELETE", 0))

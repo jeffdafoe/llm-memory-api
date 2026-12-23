@@ -54,6 +54,7 @@ func (fx *accountFixture) tool(agent, name, args string) string {
 		st.MCPPermissions = []string{
 			"mcp_chat_send", "mcp_discussion_create", "mcp_discussion_list", "mcp_discussion_status", "mcp_discussion_join",
 			"mcp_discussion_vote_propose", "mcp_discussion_vote_cast", "mcp_discussion_vote_status", "mcp_discussion_pending",
+			"mcp_discussion_conclude", "mcp_discussion_leave",
 		}
 		fx.s.MCP.ServeHTTP(w, r)
 	}))).ServeHTTP(w, r)
