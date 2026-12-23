@@ -165,6 +165,7 @@ var anthropicAdapter = &adapter{
 	// The call places the turn context itself, after the history cache
 	// breakpoint, so CreateProvider must not merge it.
 	acceptsTurnContext: true,
+	keepsCache:         func(_ string, conf any) bool { return anthropicCaches(conf) },
 	createCall:         anthropicCreateCall,
 }
 
@@ -308,10 +309,19 @@ func appendTurnContext(messages []*object, turnContext string) []*object {
 	return append(messages, obj("role", "user", "content", []any{block}))
 }
 
+// anthropicCaches reports whether the agent's configuration turns prompt
+// caching on.
+func anthropicCaches(conf any) bool {
+	return truthy(member(conf, "cache_prompts"))
+}
+
 func anthropicCreateCall(p *Providers, model, apiKey string, configuration any) callFunc {
 	conf := or(configuration, obj())
 	return func(ctx context.Context, system SystemPrompt, userMessage string, opts *Opts) (*Result, error) {
-		useCache := truthy(member(conf, "cache_prompts")) && opts != nil && opts.Cache && system.structured
+		useCache := anthropicCaches(conf) && opts != nil && opts.Cache && system.structured
+		if opts != nil && opts.KeepCache && !useCache {
+			return nil, errNotCached
+		}
 		effort := member(conf, "thinking_effort")
 		useThinking := truthy(effort) && !isStr(effort, "off")
 
@@ -367,6 +377,13 @@ func anthropicCreateCall(p *Providers, model, apiKey string, configuration any) 
 		}
 		if !ok || maxTokens == 0 {
 			maxTokens = 4096
+		}
+		// 0 is Anthropic's own way to say "read the prompt and answer nothing"
+		// (prompt caching, "Pre-warming the cache"). Everything else in the
+		// request must be as in the agent's other calls: tools, thinking and
+		// effort are part of what the cache is found by, max_tokens is not.
+		if opts != nil && opts.KeepCache {
+			maxTokens = 0
 		}
 		msgs := make([]any, len(messages))
 		for i, m := range messages {

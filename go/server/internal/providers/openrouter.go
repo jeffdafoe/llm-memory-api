@@ -259,6 +259,7 @@ var openrouterAdapter = &adapter{
 	// The call places the turn context itself: a cached call puts it after
 	// the cache mark, so CreateProvider must not merge it.
 	acceptsTurnContext: true,
+	keepsCache:         openrouterCaches,
 	createCall:         openrouterCreateCall,
 	formatPricing:      openrouterFormatPricing,
 }
@@ -268,6 +269,13 @@ var openrouterAdapter = &adapter{
 // "~anthropic/" begins its names for "the latest Claude of this family".
 func takesCacheMarks(model string) bool {
 	return strings.HasPrefix(strings.TrimPrefix(model, "~"), "anthropic/")
+}
+
+// openrouterCaches reports whether this model's prompts are cached with this
+// configuration. Only a real true turns caching on: a stored "false" text
+// must not.
+func openrouterCaches(model string, conf any) bool {
+	return takesCacheMarks(model) && member(conf, "cache_prompts") == true
 }
 
 // markedText is a text part that ends a cached prefix: everything in the
@@ -385,7 +393,7 @@ func openrouterCreateCall(p *Providers, model, apiKey string, configuration any)
 	conf := or(configuration, obj())
 	return func(ctx context.Context, system SystemPrompt, userMessage string, opts *Opts) (*Result, error) {
 		// Only a real true turns caching on: a stored "false" text must not.
-		useCache := takesCacheMarks(model) && member(conf, "cache_prompts") == true && opts != nil && opts.Cache && system.structured
+		useCache := openrouterCaches(model, conf) && opts != nil && opts.Cache && system.structured
 		var messages []*object
 		if useCache {
 			messages = openrouterCachedMessages(system, userMessage, opts)
@@ -407,6 +415,17 @@ func openrouterCreateCall(p *Providers, model, apiKey string, configuration any)
 		maxTokens, ok, err := asNumber(member(conf, "max_tokens"))
 		if err != nil {
 			return nil, err
+		}
+		// The smallest answer that OpenRouter documents; Anthropic's own way to
+		// ask for none is 0. The request must reach the host that has the
+		// cache, and OpenRouter sends the requests of one conversation to the
+		// same host. Measured 2026-12-23: with one such request after 4 minutes,
+		// a call after 8 read the whole prompt from the cache.
+		if opts != nil && opts.KeepCache {
+			if !useCache {
+				return nil, errNotCached
+			}
+			maxTokens, ok = 1, true
 		}
 		if ok {
 			body.Set("max_tokens", maxTokens)

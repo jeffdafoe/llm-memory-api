@@ -14,6 +14,9 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/providers"
 )
 
+// simEngine is the account of the salem village engine.
+const simEngine = "salem-engine"
+
 // ChatSender sends a chat message (chat.Service.Send).
 type ChatSender interface {
 	Send(ctx context.Context, in chat.SendInput) (*chat.Sent, chat.PendingReply, error)
@@ -197,6 +200,102 @@ func (s *Service) loadHistory(ctx context.Context, agent *Agent, d *directChat, 
 	return s.loadDirectChatHistory(ctx, d.VirtualAgent, d.FromAgent, sceneFilter, historyCap)
 }
 
+// turnPrompt is what a turn sends to the model.
+type turnPrompt struct {
+	system providers.SystemPrompt
+	// messages is the replayed history of a tool-use turn; nil on another.
+	messages []*jsutil.Object
+	// turnContext goes to the provider beside the messages.
+	turnContext string
+}
+
+// buildTurnPrompt builds the prompt of a turn from its history. KeepCache
+// builds with it too: the provider finds a cached prompt only by the same
+// text, so there must be one place that writes it.
+func (s *Service) buildTurnPrompt(ctx context.Context, agent *Agent, d *directChat, history []chatRow, historyCap int) (p turnPrompt, err error) {
+	// A sim turn comes from the salem village engine. It skips RAG (the
+	// replayed history is its recall; a search on a perception finds
+	// noise), and its Impressions are of the people the engine names as
+	// nearby, not of the sender.
+	isSimChat := d.FromAgent == simEngine
+	isSimNpc := isSimChat
+	var ragContext, peopleContext string
+	if isSimNpc {
+		// The engine sends the names as data. They were once read out of the
+		// perception's text, and a change of its wording left every NPC
+		// without its Impressions for months, unnoticed (LLM-1324).
+		peopleContext = s.loadPeopleContext(ctx, agent.Name, d.NearbyPeople)
+	} else {
+		if d.Message == nil {
+			return p, typeError("Cannot read properties of undefined (reading 'trim')")
+		}
+		ragQuery := *d.Message
+		if len(jsutil.SplitSpace(jsutil.Trim(*d.Message))) < 5 && len(history) >= 2 {
+			ragQuery = history[len(history)-2].messageText() + " " + *d.Message
+		}
+		ragContext = s.loadRAGContext(ctx, agent.Name, actorCounterpart(d.FromActorID), ragQuery)
+		peopleContext = s.loadPeopleContext(ctx, agent.Name, []string{d.FromAgent})
+	}
+	soul := s.loadSoul(ctx, agent)
+
+	switch {
+	case isSimNpc && simCourtAgents[agent.Name]:
+		p.system = buildSimCourtSystemPrompt(agent, d.stableContext)
+	case isSimNpc && d.isToolUse:
+		// The system prompt is the provider-cached prefix of every request,
+		// and a changed byte in it re-bills the whole replayed history
+		// (LLM-501). So it holds only content stable within the day: the
+		// Impressions, which change as people come and go, move to the
+		// current turn, and the engine's daily stable_context goes here.
+		p.system, err = s.buildSimChatSystemPrompt(agent, ragContext, soul, "")
+		if err != nil {
+			return p, err
+		}
+		if d.stableContext != "" {
+			p.system.Static += "\n\n" + wrapBlock("Standing", "standing-context", directiveStanding, d.stableContext)
+		}
+	case isSimNpc:
+		p.system, err = s.buildSimReflectionSystemPrompt(agent, ragContext, soul, peopleContext)
+	default:
+		p.system, err = s.buildDirectChatSystemPrompt(agent, ragContext, soul, peopleContext)
+	}
+	if err != nil {
+		return p, err
+	}
+
+	if d.isToolUse {
+		toolUseHistory := history
+		if isSimChat {
+			// The head is quantized before the prune so the cap check sees
+			// the fetched row count; both steps depend only on the rows, so
+			// the replayed prefix stays the same between head jumps.
+			toolUseHistory = pruneSimHistory(stabilizeHistoryWindow(history, historyCap))
+		}
+		p.messages, err = buildToolUseMessages(toolUseHistory, d.VirtualAgent)
+		if err != nil {
+			return p, err
+		}
+		p.messages = trimHeadToUserMessage(p.messages)
+		if len(p.messages) == 0 {
+			// Anthropic refuses an empty conversation, so the inbound
+			// message seeds it.
+			seed := jsutil.NewObject()
+			seed.Set("role", "user")
+			if d.Message != nil && *d.Message != "" {
+				seed.Set("content", *d.Message)
+			} else {
+				seed.Set("content", "Continue.")
+			}
+			p.messages = []*jsutil.Object{seed}
+		}
+		// The volatile context goes to the provider apart from the history
+		// (LLM-816), so Anthropic can put its cache breakpoint on the last
+		// history block; other providers merge it into the messages.
+		p.turnContext = buildCurrentTurnContext(isSimNpc, peopleContext, d.ephemeralContext)
+	}
+	return p, nil
+}
+
 // directChatTurn is the body of Node's try block.
 func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directChat) (json.RawMessage, error) {
 	if err := checkPrice(agent); err != nil {
@@ -217,89 +316,12 @@ func (s *Service) directChatTurn(ctx context.Context, agent *Agent, d *directCha
 		return nil, err
 	}
 
-	// A sim turn comes from the salem village engine. It skips RAG (the
-	// replayed history is its recall; a search on a perception finds
-	// noise), and its Impressions are of the people the engine names as
-	// nearby, not of the sender.
-	isSimChat := d.FromAgent == "salem-engine"
-	isSimNpc := isSimChat
-	var ragContext, peopleContext string
-	if isSimNpc {
-		// The engine sends the names as data. They were once read out of the
-		// perception's text, and a change of its wording left every NPC
-		// without its Impressions for months, unnoticed (LLM-1324).
-		peopleContext = s.loadPeopleContext(ctx, agent.Name, d.NearbyPeople)
-	} else {
-		if d.Message == nil {
-			return nil, typeError("Cannot read properties of undefined (reading 'trim')")
-		}
-		ragQuery := *d.Message
-		if len(jsutil.SplitSpace(jsutil.Trim(*d.Message))) < 5 && len(history) >= 2 {
-			ragQuery = history[len(history)-2].messageText() + " " + *d.Message
-		}
-		ragContext = s.loadRAGContext(ctx, agent.Name, actorCounterpart(d.FromActorID), ragQuery)
-		peopleContext = s.loadPeopleContext(ctx, agent.Name, []string{d.FromAgent})
-	}
-	soul := s.loadSoul(ctx, agent)
-
-	var systemPrompt providers.SystemPrompt
-	switch {
-	case isSimNpc && simCourtAgents[agent.Name]:
-		systemPrompt = buildSimCourtSystemPrompt(agent, d.stableContext)
-	case isSimNpc && d.isToolUse:
-		// The system prompt is the provider-cached prefix of every request,
-		// and a changed byte in it re-bills the whole replayed history
-		// (LLM-501). So it holds only content stable within the day: the
-		// Impressions, which change as people come and go, move to the
-		// current turn, and the engine's daily stable_context goes here.
-		systemPrompt, err = s.buildSimChatSystemPrompt(agent, ragContext, soul, "")
-		if err != nil {
-			return nil, err
-		}
-		if d.stableContext != "" {
-			systemPrompt.Static += "\n\n" + wrapBlock("Standing", "standing-context", directiveStanding, d.stableContext)
-		}
-	case isSimNpc:
-		systemPrompt, err = s.buildSimReflectionSystemPrompt(agent, ragContext, soul, peopleContext)
-	default:
-		systemPrompt, err = s.buildDirectChatSystemPrompt(agent, ragContext, soul, peopleContext)
-	}
+	prompt, err := s.buildTurnPrompt(ctx, agent, d, history, historyCap)
 	if err != nil {
 		return nil, err
 	}
-
-	var toolUseMessages []*jsutil.Object
-	currentTurnContext := ""
-	if d.isToolUse {
-		toolUseHistory := history
-		if isSimChat {
-			// The head is quantized before the prune so the cap check sees
-			// the fetched row count; both steps depend only on the rows, so
-			// the replayed prefix stays the same between head jumps.
-			toolUseHistory = pruneSimHistory(stabilizeHistoryWindow(history, historyCap))
-		}
-		toolUseMessages, err = buildToolUseMessages(toolUseHistory, d.VirtualAgent)
-		if err != nil {
-			return nil, err
-		}
-		toolUseMessages = trimHeadToUserMessage(toolUseMessages)
-		if len(toolUseMessages) == 0 {
-			// Anthropic refuses an empty conversation, so the inbound
-			// message seeds it.
-			seed := jsutil.NewObject()
-			seed.Set("role", "user")
-			if d.Message != nil && *d.Message != "" {
-				seed.Set("content", *d.Message)
-			} else {
-				seed.Set("content", "Continue.")
-			}
-			toolUseMessages = []*jsutil.Object{seed}
-		}
-		// The volatile context goes to the provider apart from the history
-		// (LLM-816), so Anthropic can put its cache breakpoint on the last
-		// history block; other providers merge it into the messages.
-		currentTurnContext = buildCurrentTurnContext(isSimNpc, peopleContext, d.ephemeralContext)
-	}
+	systemPrompt, toolUseMessages, currentTurnContext := prompt.system, prompt.messages, prompt.turnContext
+	isSimChat := d.FromAgent == simEngine
 	userMessage := ""
 	if !d.isToolUse {
 		userMessage = s.buildDirectChatUserMessage(history, d.FromAgent, jsText(d.Message))
