@@ -396,6 +396,9 @@ jobs:
       - name: read_days
         run: bash node/api/scripts/test-read-days.sh
 
+      - name: dependabot-queue
+        run: bash .github/scripts/test-dependabot-queue.sh
+
   build-admin-ui:
     name: Build Admin UI
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

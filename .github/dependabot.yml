@@ -12,23 +12,27 @@ updates:
     cooldown:
       default-days: 7
 
+  # Both Go modules in one entry, so that a week's updates are one PR
+  # (LLM-1500). They were up to five, and one often contained another: the
+  # modules share golang.org/x packages. A major update stays out of the
+  # group, because it waits for a person and would hold the rest.
   - package-ecosystem: gomod
-    directory: /go/client
+    directories:
+      - /go/client
+      - /go/server
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
     # The same 7-day wait as npm above.
     cooldown:
       default-days: 7
-
-  - package-ecosystem: gomod
-    directory: /go/server
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    # The same 7-day wait as npm above.
-    cooldown:
-      default-days: 7
+    groups:
+      go:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: github-actions
     directory: /
