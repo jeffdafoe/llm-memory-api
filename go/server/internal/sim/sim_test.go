@@ -107,6 +107,10 @@ func TestNarrateEvent(t *testing.T) {
 		{`{"kind":"booking_lapsed","payload":{"order_id":9,"amount":4,"refunded":2,"text":"The room Ezekiel Crane booked with you was never taken up, so the booking lapsed. You had already spent the 4 coins they paid, so you could give back only the 2 coins you had left."}}`,
 			"(The room Ezekiel Crane booked with you was never taken up, so the booking lapsed. You had already spent the 4 coins they paid, so you could give back only the 2 coins you had left.)"},
 		{`{"kind":"booking_lapsed","payload":{"order_id":9}}`, ""},
+		// The text is the engine's (BookingLapse.LineFor in salem labor_lapse.go).
+		{`{"kind":"labor_lapsed","payload":{"labor_id":3,"role":"employer","counterparty":"Lewis Walker","amount":4,"outcome":"hand_absent","place":"the General Store","text":"Lewis Walker had promised to work for you at the General Store, but Lewis Walker did not come. The work never began, and nothing is owed for it."}}`,
+			"(Lewis Walker had promised to work for you at the General Store, but Lewis Walker did not come. The work never began, and nothing is owed for it.)"},
+		{`{"kind":"labor_lapsed","payload":{"labor_id":3,"role":"worker"}}`, ""},
 	}
 	for _, c := range cases {
 		if got := narrate(t, c.event); got != c.want {
@@ -218,13 +222,13 @@ func TestNarrateServiceDone_EngineRow(t *testing.T) {
 func TestUnmappedKindLoggedOnce(t *testing.T) {
 	var logged []string
 	u := &UnmappedKinds{Log: func(kind string) { logged = append(logged, kind) }}
-	for _, kind := range []string{"gathered", "gathered", "stayed_open"} {
+	for _, kind := range []string{"some_future_beat", "some_future_beat", "another_beat"} {
 		v, _ := jsutil.Parse([]byte(`{"kind":"` + kind + `","payload":{}}`))
 		if got, err := NarrateEvent(v.(*jsutil.Object), u); got != "" || err != nil {
 			t.Errorf("%s: %q %v", kind, got, err)
 		}
 	}
-	if strings.Join(logged, ",") != "gathered,stayed_open" {
+	if strings.Join(logged, ",") != "some_future_beat,another_beat" {
 		t.Errorf("logged %v", logged)
 	}
 }
