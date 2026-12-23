@@ -76,6 +76,22 @@ func TestPrivacyPageIsPublic(t *testing.T) {
 	testutil.WaitMet(t, mock)
 }
 
+// /release-keys is wired into the assembled handler: no auth, and logged
+// like any other request.
+func TestReleaseKeysPageIsPublic(t *testing.T) {
+	h, mock := newHandler(t)
+	mock.ExpectExec("INSERT INTO request_log").WithArgs(
+		"GET", "/release-keys", 200, pgxmock.AnyArg(), (*int)(nil), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
+	).WillReturnResult(pgxmock.NewResult("INSERT", 1))
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/release-keys", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<h1>Release Keys</h1>") {
+		t.Fatalf("got %d %s", rec.Code, rec.Body.String())
+	}
+	testutil.WaitMet(t, mock)
+}
+
 func TestV1RequiresAuth(t *testing.T) {
 	h, mock := newHandler(t)
 	mock.ExpectExec("INSERT INTO request_log").WithArgs(
