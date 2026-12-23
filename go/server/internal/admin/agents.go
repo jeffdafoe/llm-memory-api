@@ -28,9 +28,10 @@ import (
 // not parse (50 MB).
 const defaultStorageQuota = 52428800
 
-// The dream modes and sources an agent may have.
+// The dream modes and sources an agent may have. DreamModes is exported for
+// `memory-api create-agents`.
 var (
-	dreamModes   = []string{"none", "companion", "technical", "sim", "sim-shared"}
+	DreamModes   = []string{"none", "companion", "technical", "sim", "sim-shared"}
 	dreamSources = []string{"conversation", "notes"}
 )
 
@@ -741,7 +742,7 @@ func (rt *Routes) agentsUpdate(w http.ResponseWriter, r *http.Request) error {
 	}
 	if present("dream_mode") {
 		mode, isString := f.String("dream_mode")
-		if !isString || !contains(dreamModes, mode) {
+		if !isString || !contains(DreamModes, mode) {
 			return httpapi.BadRequest(w, "dream_mode must be none, companion, technical, sim, or sim-shared")
 		}
 		set("dream_mode", mode)

@@ -50,6 +50,11 @@ var sqlReads = map[string]string{
 	"admin.configList": "SELECT key, value, description FROM config ORDER BY key",
 	// Reads the keys in agentConfigKeys ($1), which this test checks.
 	"agent.agentConfig": "SELECT key, value FROM config WHERE key = ANY($1)",
+	// `memory-api create-agents` locks a row and changes it in its own
+	// transaction. The first is the seeded key hosted_realms. The second reads
+	// the keys that the application's file names; one with no row is an error.
+	"main.hostRealm": "SELECT value FROM config WHERE key = 'hosted_realms' FOR UPDATE",
+	"main.settings":  "SELECT value FROM config WHERE key = $1 FOR UPDATE",
 }
 
 // sqlRef is one constant string that holds SQL on the config table.

@@ -71,6 +71,38 @@ The server does not start unless `BASE_URL` is the server's public https origin,
 3. **Read the [configuration reference](configuration.md).** The defaults are good for a start. You can turn on dreams (`dream_processing_enabled`, `dream_cron_schedule`) and open registration (`open_registration`) there.
 4. **Connect a client.** Your MCP endpoint is `https://<your host>/mcp`. The [Get Started](../README.md#get-started) steps in the README work for your server too: use your host name in place of `llm-memory.net`.
 
+## Accounts for an application
+
+An application such as a game can need many accounts: a service account that logs in with an API key, and the virtual agents that it calls. `memory-api create-agents` creates them from a file. The application supplies the file, and usually a script that runs the command.
+
+Run it in a root shell (`sudo -i`). `read -rs` asks for a key without showing it. Do not put a key on a `sudo` command line, because any user on the server can read that.
+
+```bash
+read -rs MEMORY_API_SERVICE_KEY && export MEMORY_API_SERVICE_KEY
+read -rs MEMORY_API_PROVIDER_KEY && export MEMORY_API_PROVIDER_KEY
+memory-api create-agents -owner admin agents.json
+systemctl restart memory-api-go
+```
+
+- `MEMORY_API_SERVICE_KEY` is the API key of the service account. You make it: 64 hexadecimal characters, for example from `openssl rand -hex 32`. Give the same key to the application. A new key replaces the old one.
+- `MEMORY_API_PROVIDER_KEY` is your key for the model provider of the agents. All the agents in a file use one provider. It is stored encrypted.
+- `-owner` names a dashboard user who also gets the application's realm.
+
+The command creates everything or nothing. If you run it again, it adds what is missing, the service account's access among it, and leaves an agent that exists as you set it. An agent that you deleted comes back. To store a new provider key on all the agents, add `-replace-provider-key`. An agent that you moved to another provider keeps its own key. The command stops if an account with one of the names exists and does not belong to the `system` account.
+
+The accounts belong to the built-in `system` account. They have no limit on model calls at the same time, and they stay when you delete a user. Their cost limits apply as usual.
+
+The file is JSON:
+
+| Field | Meaning |
+|---|---|
+| `realm` | The realm of the accounts. |
+| `service.name` | The service account. |
+| `agents[]` | `name`, `provider`, `model`, `personality`, `expertise`, `dream_mode`, `learning_enabled`, `cost_budget_daily`, `cost_budget_monthly` and `configuration`, as in the dashboard. |
+| `agents[].instructions_file` | A text file with the agent's instructions, relative to the JSON file. |
+| `agents[].used_by_service` | `true` lets the service account call the agent, and read and write its notes. |
+| `settings[]` | `key`, `from` and `to`: changes a setting, but only in the run that creates the service account, and only if its value is `from`. |
+
 ## Deploy, upgrade and reinstall
 
 | To | Run |

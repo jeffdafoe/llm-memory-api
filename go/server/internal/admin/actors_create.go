@@ -201,7 +201,7 @@ func (rt *Routes) actorsCreate(w http.ResponseWriter, r *http.Request) error {
 		configuration = conf
 	}
 	dreamMode := "none"
-	if s, ok := f.String("dream_mode"); ok && contains(dreamModes, s) {
+	if s, ok := f.String("dream_mode"); ok && contains(DreamModes, s) {
 		dreamMode = s
 	}
 	dreamSource := "conversation"
