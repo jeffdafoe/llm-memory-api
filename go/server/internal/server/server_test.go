@@ -20,6 +20,15 @@ func newHandler(t *testing.T) (http.Handler, pgxmock.PgxPoolIface) {
 	return Handler(NewServices(mock, config.NewStore(), "", Build{})), mock
 }
 
+// OpenRouter calls name this server's own address (LLM-1509).
+func TestProvidersKnowTheServersAddress(t *testing.T) {
+	t.Setenv("BASE_URL", "https://memory.example.com")
+	s := NewServices(testutil.NewMock(t), config.NewStore(), "", Build{})
+	if got := s.Providers.BaseURL; got != "https://memory.example.com" {
+		t.Errorf("Providers.BaseURL = %q", got)
+	}
+}
+
 func TestHealth(t *testing.T) {
 	h, mock := newHandler(t)
 	for _, method := range []string{"GET", "HEAD"} {

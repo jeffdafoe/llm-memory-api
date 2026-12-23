@@ -88,7 +88,7 @@ func NewServices(conn db.DB, store *config.Store, logDir string, build Build) *S
 	sessions := &auth.Sessions{DB: conn}
 	keys := &auth.APIKeys{DB: conn}
 	mem := &memory.Service{DB: conn, Config: store, Embedder: &memory.OpenAI{}, Errors: recorder, Log: log}
-	llm := &providers.Providers{Config: store, Log: log}
+	llm := &providers.Providers{Config: store, Log: log, BaseURL: os.Getenv("BASE_URL")}
 	notesService := &notes.Service{
 		DB: conn, Config: store, Actors: actorCache, Memory: mem, Errors: recorder, Events: bc,
 	}

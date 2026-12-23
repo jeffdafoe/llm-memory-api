@@ -264,7 +264,8 @@ func TestCallsMatchNode(t *testing.T) {
 			for _, r := range c.Responses {
 				fake.queue = append(fake.queue, fakeReply{status: r.Status, delay: time.Duration(r.Delay) * time.Millisecond, body: r.Body})
 			}
-			p := &Providers{Config: config, Client: &http.Client{Transport: fake}}
+			// BaseURL is the address in the goldens' HTTP-Referer.
+			p := &Providers{Config: config, Client: &http.Client{Transport: fake}, BaseURL: "https://memory.jeffdafoe.com"}
 
 			var conf any
 			if c.HasConf {
