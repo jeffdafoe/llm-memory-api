@@ -5,9 +5,9 @@
 # release.yml builds each v* tag into a DRAFT release and cannot publish it.
 # This script, run on Jeff's machine with the release signing key, is how a
 # draft becomes public. The clients' self-update installs only a release
-# whose checksums.txt.sig verifies with the public key built into them
-# (go/client/internal/selfupdate/release-ed25519.pub), so a release nobody
-# signed here never reaches a client.
+# whose checksums.txt.sig verifies with one of the public keys built into them
+# (go/client/internal/selfupdate/release-ed25519*.pub: the signing key and the
+# backup key), so a release nobody signed here never reaches a client.
 #
 # The signature must not vouch for whatever CI produced: a compromised
 # workflow or CI dependency could build altered binaries and a checksums.txt
@@ -20,7 +20,7 @@
 # dependency updates cover that.
 #
 # The script works on one release, by its ID, from start to end. Steps, in
-# order; any failure stops it before step 8:
+# order; any failure stops it before step 9:
 #   1. The tag has exactly one draft release and no published one, and the
 #      tag names the commit the maintainer approved for this release (the
 #      second argument), which is on main. The approved commit comes from
@@ -28,26 +28,33 @@
 #      main, with a matching draft built from it, is refused.
 #   2. checksums.txt lists exactly the draft's other files, each with the
 #      SHA-256 that GitHub reports for the stored file.
-#   3. The draft has exactly the archives goreleaser's matrix makes (every
+#   3. The private key is one of the approved commit's release keys, and
+#      the clients of the latest published release trust it too. Without
+#      the second check, a release could go out that no installed client
+#      accepts. Every key file of the commit must hold a real key, and
+#      there must be two or more, so that a release always has a backup.
+#   4. The draft has exactly the archives goreleaser's matrix makes (every
 #      tool for every OS and architecture), each archive holds only what
 #      goreleaser puts in it (scripts/release-archive), and each binary is
 #      byte-identical to a local build of the commit (a clean, temporary
 #      git worktree; the toolchain from go/client/go.mod).
-#   4. Sign the exact bytes of checksums.txt (Ed25519, OpenSSL).
-#   5. Verify the signature with the committed public key.
-#   6. Upload checksums.txt.sig to the draft, download both files back and
+#   5. Sign the exact bytes of checksums.txt (Ed25519, OpenSSL).
+#   6. Verify the signature with that key's committed public key.
+#   7. Upload checksums.txt.sig to the draft, download both files back and
 #      check they are the ones signed and verified.
-#   7. Check again that the release is the same draft, with the same files
-#      and digests, and that the tag still names the same commit.
-#   8. Publish the release as latest. A tag with a pre-release suffix
+#   8. Check again that the release is the same draft, with the same files
+#      and digests, that the tag still names the same commit, and that the
+#      latest published release is still the one of step 3.
+#   9. Publish the release as latest. A tag with a pre-release suffix
 #      (v1.7.0-rc1) is published as a pre-release, never as latest.
 #
 # Usage:
 #   RELEASE_SIGNING_KEY="C:/path/to/release-ed25519.key" scripts/sign-release.sh [-R owner/repo] vX.Y.Z <commit>
 #
 # <commit> is the full 40-character ID of the commit approved for release.
-# RELEASE_SIGNING_KEY is the path of the PKCS#8 PEM private key. The script
-# only passes the path to openssl; it never prints or copies the key.
+# RELEASE_SIGNING_KEY is the path of the PKCS#8 PEM private key: the signing
+# key or the backup key. The script says which one it is. It only passes the
+# path to openssl; it never prints or copies the key.
 # -R picks another repository, for a test against a scratch repository. The
 # default is jeffdafoe/llm-memory-api.
 #
@@ -95,8 +102,8 @@ key=${RELEASE_SIGNING_KEY:-}
 [ -f "$key" ] || die "RELEASE_SIGNING_KEY names no file: $key"
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-public_key=$script_dir/../go/client/internal/selfupdate/release-ed25519.pub
-[ -f "$public_key" ] || die "no public key at $public_key"
+# Where the release keys are in a commit of this repository.
+keys_dir=go/client/internal/selfupdate
 
 for tool in git go gh openssl sha256sum; do
     command -v "$tool" >/dev/null || die "$tool is not installed"
@@ -138,6 +145,47 @@ release_state() {
 # download_asset writes the stored bytes of asset ID $1 to file $2.
 download_asset() {
     gh api -H "Accept: application/octet-stream" "repos/$repo/releases/assets/$1" >"$2"
+}
+
+# fingerprint prints the fingerprint of an Ed25519 key: its raw 32-byte
+# public key in base64, the form the README and /release-keys use. The
+# arguments name the key for `openssl pkey`. Standard input and error stay
+# connected, so openssl can ask for a passphrase and say what is wrong. The base64 of the DER public key
+# is a fixed 16 characters (they say "Ed25519") and then the fingerprint.
+# Anything else, such as an RSA key or a file that is not a key, fails.
+fingerprint() {
+    local der
+    der=$(openssl pkey "$@" -pubout -outform DER | base64 | tr -d '\r\n') || return 1
+    [[ $der =~ ^MCowBQYDK2VwAyEA([A-Za-z0-9+/]{43}=)$ ]] || return 1
+    echo "${BASH_REMATCH[1]}"
+}
+
+# release_keys copies the release key files of commit $1 into directory $2
+# and prints "<fingerprint> <file name>" for each; "unusable <file name>" is
+# a file that holds no Ed25519 public key.
+release_keys() {
+    local path name print
+    mkdir "$2" || return 1
+    git -C "$repo_root" ls-tree --name-only "$1" "$keys_dir/" >"$2/list" || return 1
+    while read -r path; do
+        name=${path##*/}
+        [[ $name == release-ed25519*.pub ]] || continue
+        git -C "$repo_root" show "$1:$path" >"$2/$name" </dev/null || return 1
+        print=$(fingerprint -pubin -in "$2/$name" </dev/null 2>/dev/null) || print=unusable
+        echo "$print $name"
+    done <"$2/list"
+}
+
+# latest_release prints the tag of the latest published release, or nothing
+# when there is none.
+latest_release() {
+    local latest
+    if latest=$(gh api "repos/$repo/releases/latest" --jq .tag_name 2>"$work/latest.err"); then
+        echo "$latest"
+    elif ! grep -q 'HTTP 404' "$work/latest.err"; then
+        cat "$work/latest.err" >&2
+        return 1
+    fi
 }
 
 # --- 1. One draft, for a commit on main ---
@@ -194,14 +242,55 @@ if [ "$stored" != "$listed" ]; then
 fi
 echo "  checksums.txt lists the draft's $(wc -l <<<"$listed") files with their stored digests"
 
-# --- 3. CI's binaries are byte-identical to a local build ---
+# --- 3. The private key is one that the clients trust ---
+
+# The tagged commit is fetched by its ID from the repository the draft is in.
+git -C "$repo_root" fetch --quiet --no-tags "https://github.com/$repo.git" "$commit" </dev/null || die "could not fetch $commit from $repo"
+
+trusted=$(release_keys "$commit" "$work/keys") || die "could not read the release keys of $commit"
+[ -n "$trusted" ] || die "$commit has no release keys in $keys_dir"
+echo "  release keys built into $tag:"
+sed 's/^/    /' <<<"$trusted"
+if grep -q '^unusable ' <<<"$trusted"; then
+    die "a release key file of $commit does not hold an Ed25519 public key; clients built from it would miss that key"
+fi
+[ "$(cut -d' ' -f1 <<<"$trusted" | sort -u | wc -l)" -ge 2 ] || die "$commit has fewer than two different release keys; a lost key could then not be replaced"
+
+signer=$(fingerprint -in "$key") || die "RELEASE_SIGNING_KEY does not hold an Ed25519 private key that openssl can read: $key"
+signer_file=$(awk -v f="$signer" '$1 == f { print $2; exit }' <<<"$trusted")
+[ -n "$signer_file" ] || die "RELEASE_SIGNING_KEY is not a release key of $commit; its fingerprint is $signer"
+echo "  signing with $signer_file, fingerprint $signer"
+
+# The clients that will read this release run an earlier one, and trust the
+# keys built into that. (A pre-release has to pass too, although no client
+# updates to it.) HAND_INSTALL_RELEASE=<tag> lets this one tag through when no
+# key those clients trust is left, and each of them needs an install by hand
+# (README, "Both keys are lost").
+latest_tag=$(latest_release) || die "could not read the latest release of $repo"
+if [ -z "$latest_tag" ]; then
+    echo "  $repo has no published release, so there is no client to compare the key with"
+else
+    latest_commit=$(gh api "repos/$repo/commits/refs/tags/$latest_tag" --jq .sha) || die "could not read the commit of $latest_tag, the latest release"
+    git -C "$repo_root" fetch --quiet --no-tags "https://github.com/$repo.git" "$latest_commit" </dev/null || die "could not fetch $latest_commit ($latest_tag) from $repo"
+    installed=$(release_keys "$latest_commit" "$work/latest-keys") || die "could not read the release keys of $latest_tag"
+    if [ -z "$installed" ]; then
+        echo "  $latest_tag, the latest release, has no release keys, so its clients check no signature"
+    elif grep -q -F "$signer " <<<"$installed"; then
+        echo "  clients on $latest_tag, the latest release, trust this key"
+    else
+        echo "  release keys built into $latest_tag, the latest release:" >&2
+        sed 's/^/    /' <<<"$installed" >&2
+        [ "${HAND_INSTALL_RELEASE:-}" = "$tag" ] || die "clients on $latest_tag do not trust $signer_file, so they would refuse this release; sign it with a key they have"
+        echo "  WARNING: clients on $latest_tag do not trust $signer_file. They refuse $tag, and need an install by hand." >&2
+    fi
+fi
+
+# --- 4. CI's binaries are byte-identical to a local build ---
 
 version=${tag#v}
-# The tagged commit is fetched by its ID from the repository the draft is
-# in, then checked out in a temporary worktree: a clean tree, so the
+# The commit is checked out in a temporary worktree: a clean tree, so the
 # version control facts go build records (vcs.revision, vcs.modified) are
 # CI's.
-git -C "$repo_root" fetch --quiet --no-tags "https://github.com/$repo.git" "$commit" </dev/null || die "could not fetch $commit from $repo"
 src=$work/src
 git -C "$repo_root" worktree add --quiet --detach "$src" "$commit" </dev/null || die "could not check out $commit"
 [ "$(git -C "$src" rev-parse HEAD)" = "$commit" ] || die "the worktree is not at $commit"
@@ -294,7 +383,7 @@ done 3< <(sed '1d' <<<"$state")
 [ ${#mismatched[@]} -eq 0 ] || die "CI's binary differs from the local build in: ${mismatched[*]}"
 echo "  all $compared binaries are byte-identical to the local build"
 
-# --- 4. Sign ---
+# --- 5. Sign ---
 
 signature=$work/checksums.txt.sig
 # -rawin: pure Ed25519 over the file's bytes, which is what the clients'
@@ -303,13 +392,14 @@ openssl pkeyutl -sign -inkey "$key" -rawin -in "$checksums" -out "$signature" ||
 size=$(wc -c <"$signature" | tr -d ' ')
 [ "$size" -eq 64 ] || die "the signature is $size bytes; an Ed25519 signature is 64"
 
-# --- 5. Verify with the key the clients have ---
+# --- 6. Verify with the key the clients have ---
 
+public_key=$work/keys/$signer_file
 openssl pkeyutl -verify -pubin -inkey "$public_key" -rawin -in "$checksums" -sigfile "$signature" >/dev/null \
-    || die "the signature does not verify with $public_key: RELEASE_SIGNING_KEY is not the release signing key"
-echo "  signed checksums.txt; the signature verifies with release-ed25519.pub"
+    || die "the signature does not verify with $signer_file"
+echo "  signed checksums.txt; the signature verifies with $signer_file"
 
-# --- 6. Upload, and check what the draft now holds ---
+# --- 7. Upload, and check what the draft now holds ---
 
 # A checksums.txt.sig from an earlier, interrupted run is replaced.
 old_signatures=$(gh api "repos/$repo/releases/$release_id" --jq '.assets[] | select(.name == "checksums.txt.sig") | .id') \
@@ -328,7 +418,7 @@ openssl pkeyutl -verify -pubin -inkey "$public_key" -rawin -in "$work/checksums.
     || die "the files in the draft do not verify"
 echo "  uploaded checksums.txt.sig; the draft's files verify"
 
-# --- 7. Same draft, same files, same commit ---
+# --- 8. Same draft, same files, same commit ---
 
 # This narrows the window between the checks and the publish; it cannot
 # close it. A file swapped after this point no longer matches the signed
@@ -338,8 +428,11 @@ signature_now=$(gh api "repos/$repo/releases/$release_id" --jq '[.assets[] | sel
     || die "could not read release $release_id"
 [ "$signature_now" = "$signature_id $(sha256sum <"$signature" | cut -d' ' -f1)" ] || die "checksums.txt.sig in the draft changed after the upload"
 [ "$(tag_commit)" = "$commit" ] || die "tag $tag moved while the release was signed"
+# Step 3 compared the key with the latest release of that moment.
+latest_now=$(latest_release) || die "could not read the latest release of $repo again"
+[ "$latest_now" = "$latest_tag" ] || die "another release was published while this one was signed; run the script again"
 
-# --- 8. Publish ---
+# --- 9. Publish ---
 
 # Both flags are set here rather than trusting the draft's: a draft whose
 # pre-release flag is off would otherwise become latest.
@@ -358,4 +451,4 @@ if [ "$published" != "draft=false tag=$tag prerelease=$prerelease" ]; then
     echo "sign-release: GitHub accepted the publish, but release $release_id reads as: $published; check it on GitHub" >&2
     exit 1
 fi
-echo "Published $tag (release $release_id)."
+echo "Published $tag (release $release_id), signed with $signer_file, fingerprint $signer."
