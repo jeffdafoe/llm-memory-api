@@ -324,6 +324,20 @@ var actorDeleteSteps = []string{
 	"UPDATE documents SET created_by_actor_id = NULL WHERE created_by_actor_id = $1",
 }
 
+// lockActorDiscussions locks the discussions of the actors, those they
+// created and those they take part in, before the steps above remove rows of
+// them. A transaction that opens or closes a discussion locks that row first
+// and then its votes and participants (discussion.Service.changeStatus). The
+// steps go the other way round, from the ballots up, so without this each
+// could wait for the other. NO KEY UPDATE is the lock such a transaction
+// takes. It does not hold off a new message or participant, whose foreign-key
+// check can already hold up this delete at the end (retryLateDependent).
+const lockActorDiscussions = `SELECT id FROM discussions
+         WHERE created_by_actor_id = ANY($1::int[])
+            OR id IN (SELECT discussion_id FROM discussion_participants WHERE actor_id = ANY($1::int[]))
+         ORDER BY id
+           FOR NO KEY UPDATE`
+
 // actorNamespaceDeleteSteps are the rows keyed by the actor's namespace (its
 // name) rather than its id, so no foreign key reaches them (GDPR Art. 17,
 // LLM-1022). The grants matter beyond tidiness: a grant left on the namespace
@@ -771,6 +785,9 @@ func (rt *Routes) deleteActorOnce(ctx context.Context, actorID int) (res actorDe
 		}
 	}
 
+	if _, err := tx.Exec(ctx, lockActorDiscussions, ids); err != nil {
+		return res, false, false, err
+	}
 	for _, id := range ids {
 		for _, sql := range actorDeleteSteps {
 			if _, err := tx.Exec(ctx, sql, id); err != nil {

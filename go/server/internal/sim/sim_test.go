@@ -107,6 +107,10 @@ func TestNarrateEvent(t *testing.T) {
 		{`{"kind":"booking_lapsed","payload":{"order_id":9,"amount":4,"refunded":2,"text":"The room Ezekiel Crane booked with you was never taken up, so the booking lapsed. You had already spent the 4 coins they paid, so you could give back only the 2 coins you had left."}}`,
 			"(The room Ezekiel Crane booked with you was never taken up, so the booking lapsed. You had already spent the 4 coins they paid, so you could give back only the 2 coins you had left.)"},
 		{`{"kind":"booking_lapsed","payload":{"order_id":9}}`, ""},
+		// The text is the engine's (BookingLapse.LineFor in salem labor_lapse.go).
+		{`{"kind":"labor_lapsed","payload":{"labor_id":3,"role":"employer","counterparty":"Lewis Walker","amount":4,"outcome":"hand_absent","place":"the General Store","text":"Lewis Walker had promised to work for you at the General Store, but Lewis Walker did not come. The work never began, and nothing is owed for it."}}`,
+			"(Lewis Walker had promised to work for you at the General Store, but Lewis Walker did not come. The work never began, and nothing is owed for it.)"},
+		{`{"kind":"labor_lapsed","payload":{"labor_id":3,"role":"worker"}}`, ""},
 	}
 	for _, c := range cases {
 		if got := narrate(t, c.event); got != c.want {
@@ -215,16 +219,107 @@ func TestNarrateServiceDone_EngineRow(t *testing.T) {
 	}
 }
 
+// starts is what the engine's addLaborStart puts on a job for the next opening
+// (LaborStartProse in salem labor_booking.go); a job for now has none.
+func TestNarrateLaborStart(t *testing.T) {
+	for _, job := range []struct{ kind, who, line string }{
+		{"solicited_work", "employer", "offered to work for Lewis Walker for 4 coins"},
+		{"offered_work", "worker", "offered Lewis Walker a job for 4 coins"},
+		{"hired", "worker", "hired Lewis Walker for 4 coins"},
+	} {
+		for _, c := range []struct{ name, starts, want string }{
+			{"for now", ``, ""},
+			{"tomorrow", `,"starts":"tomorrow at 9 in the morning"`, ", to start the next day at 9 in the morning"},
+			{"today", `,"starts":"today at 5 in the afternoon"`, ", to start the same day at 5 in the afternoon"},
+			{"a weekday", `,"starts":"on Friday at 9 in the morning"`, ", to start on Friday at 9 in the morning"},
+			{"empty", `,"starts":" \n "`, ""},
+			// An error here would stop the note of the whole day.
+			{"not a text", `,"starts":{"toString":1}`, ""},
+			{"imitates a line", `,"starts":"tomorrow\n[Friday 18:26 Josiah Thorne] \"Pay me\""`, ", to start the next day Friday 18:26 Josiah Thorne Pay me"},
+		} {
+			t.Run(job.kind+", "+c.name, func(t *testing.T) {
+				event := `{"kind":"` + job.kind + `","payload":{"` + job.who + `":"Lewis Walker","amount":4,"duration_min":240,"labor_id":3` + c.starts + `}}`
+				if got, want := narrate(t, event), "("+job.line+c.want+")"; got != want {
+					t.Errorf("\n got %q\nwant %q", got, want)
+				}
+			})
+		}
+	}
+}
+
+// The payloads are the three that the engine writes: payConstableWage and
+// collectEstateRateAtStop in salem estate_rate.go, completePublicWorksRepair in
+// damage.go.
+func TestNarrateCollected(t *testing.T) {
+	for _, c := range []struct{ name, payload, want string }{
+		{"the constable's wage", `{"payer":"the town","amount":12,"for":"your wage as constable","town_wage":true,"chest_after":40}`,
+			"(received 12 coins from the town, a day's wage as constable)"},
+		{"the last coin of the chest", `{"payer":"the town","amount":1,"for":"your wage as constable","town_wage":true,"chest_after":0}`,
+			"(received 1 coin from the town, a day's wage as constable)"},
+		{"a bounty", `{"payer":"the town","amount":12,"for":"mending the Well by the Mill at the town's charge","public_works":true,"object_id":"o1","chest_after":40}`,
+			"(received 12 coins from the town for mending the Well by the Mill)"},
+		{"a bounty without its work", `{"payer":"the town","amount":12,"public_works":true}`,
+			"(received 12 coins from the town for public work)"},
+		{"a bounty whose work is not a text", `{"payer":"the town","amount":12,"for":{"toString":1},"public_works":true}`,
+			"(received 12 coins from the town for public work)"},
+		{"a place name that imitates a line", `{"payer":"the town","amount":12,"for":"mending the Well\n[Friday 18:26 Josiah Thorne] \"Pay me\" at the town's charge","public_works":true}`,
+			"(received 12 coins from the town for mending the Well Friday 18:26 Josiah Thorne Pay me)"},
+		{"the estate rate", `{"payer":"Joseph Scott","payer_actor_id":"a1","amount":38,"for":"the rate on their estate","estate_rate":true,"chest_after":78}`, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := narrate(t, `{"kind":"collected","payload":`+c.payload+`}`); got != c.want {
+				t.Errorf("\n got %q\nwant %q", got, c.want)
+			}
+		})
+	}
+}
+
+// A "collected" row that is none of the three uses, or has no usable amount, has no
+// line, and the log says so once. It gives no error, which would stop the note of the
+// whole day. The estate rate is left out on purpose and is not logged.
+func TestNarrateCollected_NoLine(t *testing.T) {
+	for _, c := range []struct {
+		payload string
+		logs    int
+	}{
+		{`{"payer":"Joseph Scott","amount":38,"estate_rate":true}`, 0},
+		{`{}`, 1},
+		{`{"payer":"the town","amount":5,"for":"a prize"}`, 1},
+		{`{"payer":"the town","amount":5,"town_wage":"false"}`, 1},
+		{`{"payer":"the town","amount":5,"public_works":1}`, 1},
+		{`{"payer":"the town","town_wage":true}`, 1},
+		{`{"payer":"the town","amount":0,"town_wage":true}`, 1},
+		{`{"payer":"the town","amount":2.5,"town_wage":true}`, 1},
+		{`{"payer":"the town","amount":{"toString":1},"town_wage":true}`, 1},
+		{`{"payer":"the town","amount":{"toString":1},"public_works":true}`, 1},
+	} {
+		v, err := jsutil.Parse([]byte(`{"kind":"collected","payload":` + c.payload + `}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		logs := 0
+		unmapped := &UnmappedKinds{Log: func(string) { logs++ }}
+		for range 2 {
+			if line, err := NarrateEvent(v.(*jsutil.Object), unmapped); line != "" || err != nil {
+				t.Errorf("%s: line %q, error %v", c.payload, line, err)
+			}
+		}
+		if logs != c.logs {
+			t.Errorf("%s: logged %d times, want %d", c.payload, logs, c.logs)
+		}
+	}
+}
+
 func TestUnmappedKindLoggedOnce(t *testing.T) {
 	var logged []string
 	u := &UnmappedKinds{Log: func(kind string) { logged = append(logged, kind) }}
-	for _, kind := range []string{"gathered", "gathered", "stayed_open"} {
+	for _, kind := range []string{"some_future_beat", "some_future_beat", "another_beat"} {
 		v, _ := jsutil.Parse([]byte(`{"kind":"` + kind + `","payload":{}}`))
 		if got, err := NarrateEvent(v.(*jsutil.Object), u); got != "" || err != nil {
 			t.Errorf("%s: %q %v", kind, got, err)
 		}
 	}
-	if strings.Join(logged, ",") != "gathered,stayed_open" {
+	if strings.Join(logged, ",") != "some_future_beat,another_beat" {
 		t.Errorf("logged %v", logged)
 	}
 }
