@@ -17,13 +17,10 @@ import (
 // its ballots, votes, participants and chat. One that is waiting or active
 // is never deleted, however old it is.
 //
-// concluded_at is when it closed. A timeout does not set it, and an old
-// cancelled row can lack it too: for those the date is the deadline that
-// passed, timeout_at. That is only right for one that closed near its
-// deadline, because a waiting discussion is timed out when somebody next
-// looks at it, which can be much later (LLM-1469 is to set concluded_at
-// there). A closed discussion with neither date stays: nothing says when it
-// closed.
+// concluded_at is when it closed. A row that was cancelled or timed out
+// before those set it has only its deadline, timeout_at, and that is the
+// date for it. A closed discussion with neither date stays: nothing says
+// when it closed.
 
 // expiredDiscussion is true for a discussions row that closed more than $1
 // days ago.

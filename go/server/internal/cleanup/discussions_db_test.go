@@ -75,7 +75,7 @@ func TestPurgeDiscussionsRulesDB(t *testing.T) {
 	discussionRow(t, pool, "concluded-89", "concluded", closedDates{"300 days", "89 days", "299 days"})
 	discussionRow(t, pool, "cancelled-91", "cancelled", closedDates{"300 days", "91 days", "299 days"})
 	discussionRow(t, pool, "cancelled-89", "cancelled", closedDates{"300 days", "89 days", "299 days"})
-	// The timeout path leaves concluded_at empty: the deadline dates it.
+	// An old timed-out row has no concluded_at: the deadline dates it.
 	discussionRow(t, pool, "timed-out-91", "timed_out", closedDates{"300 days", "", "91 days"})
 	discussionRow(t, pool, "timed-out-89", "timed_out", closedDates{"300 days", "", "89 days"})
 	// With concluded_at that is the date, however old the deadline is.
