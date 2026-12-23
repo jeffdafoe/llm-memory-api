@@ -161,7 +161,12 @@ func FlattenPrompt(p SystemPrompt) string {
 //	Messages     the whole conversation in OpenAI shape; replaces the single
 //	             user message.
 //	TurnContext  volatile context for this call only; needs Messages.
+//
+// KeepCache is ours, not Node's: the call only reads the cached prompt, so
+// that the provider keeps it longer, and asks for no answer. It is refused
+// for an agent for which KeepsCache is false.
 type RawOpts struct {
+	KeepCache   bool
 	Cache       any
 	Stop        any
 	Tools       any
@@ -171,6 +176,7 @@ type RawOpts struct {
 
 // Opts is RawOpts narrowed to the documented contract (SanitizeOpts).
 type Opts struct {
+	KeepCache   bool
 	Cache       bool
 	Stop        []string
 	Tools       []*jsutil.Object
@@ -186,8 +192,8 @@ func SanitizeOpts(raw *RawOpts) *Opts {
 	if raw == nil {
 		return nil
 	}
-	out := &Opts{}
-	kept := false
+	out := &Opts{KeepCache: raw.KeepCache}
+	kept := raw.KeepCache
 	if raw.Cache == true {
 		out.Cache = true
 		kept = true
@@ -410,6 +416,9 @@ type adapter struct {
 	// billsInAnswer: the provider reports each call's cost in its answer, so a
 	// model needs no price in the registry (see CheckPrice).
 	billsInAnswer bool
+	// keepsCache reports whether a KeepCache call does its work for this model
+	// and configuration; nil is never. See KeepsCache.
+	keepsCache    func(model string, conf any) bool
 	createCall    func(p *Providers, model, apiKey string, conf any) callFunc
 	formatPricing func(p *Providers, modelID string, conf any) string
 }
@@ -455,6 +464,15 @@ func lookupModel(name, modelID string) (*adapter, *Model, error) {
 	return a, a.models.Get(modelID), nil
 }
 
+// KeepsCache reports whether RawOpts.KeepCache can be used with an agent's
+// provider, model and configuration. It is false when the prompt is not
+// cached at all: the call would then pay the full price for the whole prompt
+// and keep nothing.
+func KeepsCache(provider, model string, configuration any) bool {
+	a, err := resolveProvider(provider)
+	return err == nil && a != nil && a.keepsCache != nil && a.keepsCache(model, or(configuration, obj()))
+}
+
 // Call is a provider call bound to one agent's provider, model, key and
 // configuration.
 type Call func(ctx context.Context, system SystemPrompt, userMessage string, opts *RawOpts) (*Result, error)
@@ -488,6 +506,9 @@ func (p *Providers) CreateProvider(provider, model, apiKey string, configuration
 			seconds = 120
 		}
 		opts := SanitizeOpts(raw)
+		if opts != nil && opts.KeepCache && !KeepsCache(provider, model, configuration) {
+			return nil, fmt.Errorf("%s/%s has no prompt cache to keep", provider, model)
+		}
 		if opts != nil && opts.TurnContext != "" && !mod.acceptsTurnContext {
 			merged, err := AttachTurnContext(opts.Messages, opts.TurnContext)
 			if err != nil {

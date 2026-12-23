@@ -1189,3 +1189,43 @@ func TestCostOfAModelSetByAPIID(t *testing.T) {
 		t.Errorf("got %v %v, want 1", got, err)
 	}
 }
+
+// A KeepCache call is the agent's request with no room for an answer
+// (LLM-1507); its empty answer is no error. It is refused where nothing is
+// cached, since it would pay for the whole prompt and keep nothing.
+func TestKeepCacheCall(t *testing.T) {
+	keep := func(provider, model, conf string, system SystemPrompt) captured {
+		return run(t, newProviders(), provider, model, conf, system, "", &RawOpts{KeepCache: true, Cache: true, Messages: messagesOpt(t, historyAfterRounds(2))},
+			reply(`{"content":[],"stop_reason":"max_tokens","usage":{"input_tokens":3,"output_tokens":0,"cache_read_input_tokens":900}}`))
+	}
+	for _, model := range []string{"claude-opus-5-6", "claude-opus-5", "claude-haiku-4-5"} {
+		conf := `{"cache_prompts":true,"max_tokens":8192,"thinking_effort":"medium"}`
+		c := keep("anthropic", model, conf, cachedSystem)
+		if c.err != nil {
+			t.Fatalf("%s: %v", model, c.err)
+		}
+		turn := run(t, newProviders(), "anthropic", model, conf, cachedSystem, "", &RawOpts{Cache: true, Messages: messagesOpt(t, historyAfterRounds(2))}, reply(anthropicOK)).body(t, 0)
+		body := c.body(t, 0)
+		if body["max_tokens"] != 0.0 {
+			t.Errorf("%s: max_tokens %v", model, body["max_tokens"])
+		}
+		delete(body, "max_tokens")
+		delete(turn, "max_tokens")
+		if jsonText(body) != jsonText(turn) {
+			t.Errorf("%s: not the turn's request:\n %s\n %s", model, jsonText(body), jsonText(turn))
+		}
+		if c.result.Text != "" || len(c.result.ToolCalls) != 0 {
+			t.Errorf("%s: answer %+v", model, c.result)
+		}
+	}
+	for _, c := range []struct{ provider, model, conf string }{
+		{"anthropic", "claude-opus-5-6", `{}`},
+		{"anthropic", "claude-opus-5-6", `{"cache_prompts":false}`},
+		{"openai", "gpt-5.5", `{"cache_prompts":true}`},
+		{"openrouter", "deepseek/deepseek-v4-flash", `{"cache_prompts":true}`},
+	} {
+		if got := keep(c.provider, c.model, c.conf, cachedSystem); got.err == nil || len(got.requests) != 0 {
+			t.Errorf("%s %s %s: err %v, %d requests; want a refusal and none", c.provider, c.model, c.conf, got.err, len(got.requests))
+		}
+	}
+}

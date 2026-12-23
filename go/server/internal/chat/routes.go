@@ -28,6 +28,7 @@ func (rt *Routes) Register(mux *httpapi.RawMux) {
 		mux.Handle(http.MethodPost, "/chat/"+name, rt.Router.Route("chat", name, fn))
 	}
 	route("send", rt.send)
+	route("keep-cache", rt.keepCache)
 	route("receive", rt.receive)
 	route("ack", rt.ack)
 	route("status", rt.status)

@@ -34,6 +34,16 @@ type fakeAgents struct {
 	reply  json.RawMessage
 	err    error
 	called chan struct{}
+	// keeps are the keep-cache calls, which answer kept.
+	keeps []DirectChat
+	kept  CacheKept
+}
+
+func (f *fakeAgents) KeepCache(ctx context.Context, in DirectChat) (CacheKept, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.keeps = append(f.keeps, in)
+	return f.kept, f.err
 }
 
 func (f *fakeAgents) UnanswerableNotice(agentName, reason string, missing []string) string {
