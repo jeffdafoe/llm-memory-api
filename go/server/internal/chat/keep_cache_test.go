@@ -5,9 +5,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
-const keepScene = `"scene_id":"11111111-2222-3333-4444-555555555555"`
+const keepScene = `"scene_id":"11111111-2222-3333-4444-555555555555","within_ms":10000`
 
 func TestKeepCacheValidation(t *testing.T) {
 	rt := &Routes{}
@@ -17,11 +18,13 @@ func TestKeepCacheValidation(t *testing.T) {
 		status      int
 		msg         string
 	}{
-		{``, "salem-engine", 400, "Required fields: to_agent, scene_id, tools_offered"},
+		{``, "salem-engine", 400, "Required fields: to_agent, scene_id, within_ms, tools_offered"},
 		{`{"to_agent":"va",` + keepScene + `,` + tools + `}`, "agent-a", 403, "keep-cache is only supported for sim engine chat"},
 		{`{"from_agent":"salem-engine","to_agent":"va",` + keepScene + `,` + tools + `}`, "agent-a", 403, "from_agent does not match authenticated agent"},
 		{`{` + keepScene + `,` + tools + `}`, "salem-engine", 400, "Required field: to_agent"},
 		{`{"to_agent":"va",` + tools + `}`, "salem-engine", 400, "scene_id must be a UUID string"},
+		{`{"to_agent":"va","scene_id":"11111111-2222-3333-4444-555555555555",` + tools + `}`, "salem-engine", 400, "within_ms must be an integer from 0 to 300000"},
+		{`{"to_agent":"va","scene_id":"11111111-2222-3333-4444-555555555555","within_ms":300001,` + tools + `}`, "salem-engine", 400, "within_ms must be an integer from 0 to 300000"},
 		{`{"to_agent":"va",` + keepScene + `}`, "salem-engine", 400, "tools_offered must be a non-empty array"},
 		{`{"to_agent":"va",` + keepScene + `,"tools_offered":[]}`, "salem-engine", 400, "tools_offered must be a non-empty array"},
 		{`{"to_agent":"va",` + keepScene + `,` + tools + `,"stable_context":5}`, "salem-engine", 400, "stable_context must be a string"},
@@ -76,6 +79,9 @@ func TestKeepCacheRoute(t *testing.T) {
 			}
 			if len(agents.keeps) != 1 {
 				t.Fatalf("%d calls", len(agents.keeps))
+			}
+			if left := time.Until(agents.before); left <= 0 || left > 10*time.Second {
+				t.Errorf("the model call may be made for %s more, want the 10 seconds of the request", left)
 			}
 			in := agents.keeps[0]
 			if in.VirtualAgent != "salem-magistrate" || in.FromAgent != "salem-engine" || in.FromActorID != 10 || *in.HistoryScope != "scene" ||

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/chat"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
@@ -28,8 +29,11 @@ const keepCacheContext = "keep-cache"
 //
 // Kept is false, with the reason, when the call was not made because it could
 // not work, and when it was made and the cache was gone already.
-func (s *Service) KeepCache(ctx context.Context, in chat.DirectChat) (chat.CacheKept, error) {
-	kept, err := s.keepCache(ctx, in)
+//
+// After before no request is sent any more: the cache can be gone, and the
+// engine has stopped waiting, so its next turn can be under way.
+func (s *Service) KeepCache(ctx context.Context, in chat.DirectChat, before time.Time) (chat.CacheKept, error) {
+	kept, err := s.keepCache(ctx, in, before)
 	var limited *chat.RateLimitedError
 	var over *chat.OverBudgetError
 	// A refusal by a limit is no failure.
@@ -41,7 +45,7 @@ func (s *Service) KeepCache(ctx context.Context, in chat.DirectChat) (chat.Cache
 	return kept, err
 }
 
-func (s *Service) keepCache(ctx context.Context, in chat.DirectChat) (chat.CacheKept, error) {
+func (s *Service) keepCache(ctx context.Context, in chat.DirectChat, before time.Time) (chat.CacheKept, error) {
 	d := directChat{DirectChat: in, stableContext: deref(in.StableContext)}
 	tools, err := jsutil.Parse(in.ToolsOffered)
 	if err != nil {
@@ -118,7 +122,7 @@ func (s *Service) keepCache(ctx context.Context, in chat.DirectChat) (chat.Cache
 	// not part of what is kept.
 	start := s.now()
 	result, err := call(ctx, prompt.system, "", &providers.RawOpts{
-		KeepCache: true, Cache: true, Tools: d.toolsOffered, Messages: objects(prompt.messages),
+		KeepCache: true, KeepBefore: before, Cache: true, Tools: d.toolsOffered, Messages: objects(prompt.messages),
 	})
 	row := CallLog{
 		ActorID: agent.ActorID, AgentName: agent.Name, Context: keepCacheContext,
@@ -129,6 +133,11 @@ func (s *Service) keepCache(ctx context.Context, in chat.DirectChat) (chat.Cache
 		Duration:    s.now().Sub(start), Err: err,
 		SceneID: deref(d.SceneID), SimActorID: deref(d.SimActorID), SimActorName: deref(d.SimActorName),
 		ToolNames: offeredToolNames(d.toolsOffered),
+	}
+	// No request was sent, so there is no call to log. The engine can ask
+	// again while the cache is still there.
+	if errors.Is(err, providers.ErrTooLate) {
+		return chat.CacheKept{}, err
 	}
 	if errors.Is(err, providers.ErrBusy) {
 		return chat.CacheKept{}, &chat.RateLimitedError{Message: err.Error()}
@@ -147,11 +156,12 @@ func (s *Service) keepCache(ctx context.Context, in chat.DirectChat) (chat.Cache
 	s.goLogCall(row)
 
 	out := chat.CacheKept{ReadTokens: tokenCount(usage.CacheReadInputTokens), WrittenTokens: tokenCount(usage.CacheCreationInputTokens) + tokenCount(usage.InputTokens)}
-	// Most of the prompt must have come from the cache. The system prompt alone
-	// can still be cached (it has a mark of its own) when the history is gone.
-	out.Kept = out.ReadTokens > out.WrittenTokens
+	// All but a few tokens must have come from the cache. The system prompt
+	// alone can still be cached (it has a mark of its own) when the history is
+	// gone.
+	out.Kept = out.ReadTokens > 0 && out.WrittenTokens <= out.ReadTokens/10
 	if !out.Kept {
-		out.Reason = chat.NotKeptTooLate
+		out.Reason = chat.NotKeptGone
 	}
 	s.logVA("keep-cache", logger.Fields{
 		{Key: "agent", Value: agent.Name}, {Key: "kept", Value: out.Kept},
@@ -160,13 +170,18 @@ func (s *Service) keepCache(ctx context.Context, in chat.DirectChat) (chat.Cache
 	return out, nil
 }
 
-// beforeLastAnswer cuts the agent's own rows off the end of the history.
+// beforeLastAnswer is the history as the agent's last answered turn sent it:
+// the rows before that answer. Rows after it, such as tool results that no
+// turn has sent yet, are not in the cache. It is empty when the agent has not
+// answered yet.
 func beforeLastAnswer(history []chatRow, agentName string) []chatRow {
 	name := jsutil.ToLower(agentName)
-	for len(history) > 0 && jsutil.ToLower(history[len(history)-1].FromAgent) == name {
-		history = history[:len(history)-1]
+	for i := len(history) - 1; i >= 0; i-- {
+		if jsutil.ToLower(history[i].FromAgent) == name {
+			return history[:i]
+		}
 	}
-	return history
+	return nil
 }
 
 // tokenCount is a provider's token count as a number; what cannot be read is

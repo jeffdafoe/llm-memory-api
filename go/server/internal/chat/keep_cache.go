@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/apierr"
@@ -24,16 +26,17 @@ const (
 	// NotKeptNoCache: this agent's prompts are not cached, or its provider has
 	// no such request. No model call was made.
 	NotKeptNoCache = "no_cache"
-	// NotKeptNoHistory: the scene has no turn yet. No model call was made.
+	// NotKeptNoHistory: the agent has not answered in the scene yet. No model
+	// call was made.
 	NotKeptNoHistory = "no_history"
-	// NotKeptTooLate: the cache was gone, and the call paid to write it again.
-	NotKeptTooLate = "too_late"
+	// NotKeptGone: the cache was gone, and the call paid to write it again.
+	NotKeptGone = "gone"
 )
 
 // KeepCache keeps the provider's cached prompt of a scene between a village
 // agent and salem-engine, without a turn (LLM-1507). The sender must be
 // allowed to use the agent, as for a message.
-func (s *Service) KeepCache(ctx context.Context, in DirectChat) (CacheKept, error) {
+func (s *Service) KeepCache(ctx context.Context, in DirectChat, before time.Time) (CacheKept, error) {
 	from, err := s.Actors.RequireByName(ctx, in.FromAgent)
 	if err != nil {
 		return CacheKept{}, err
@@ -50,18 +53,25 @@ func (s *Service) KeepCache(ctx context.Context, in DirectChat) (CacheKept, erro
 		return CacheKept{}, apierr.WithCode(http.StatusForbidden, "FORBIDDEN", "No access to "+in.VirtualAgent)
 	}
 	in.VirtualAgent, in.FromActorID = va.Name, from.ID
-	return s.Agents.KeepCache(ctx, in)
+	return s.Agents.KeepCache(ctx, in, before)
 }
 
-// keepCache is POST /v1/chat/keep-cache {to_agent, scene_id, tools_offered,
-// stable_context, sim_actor_id, sim_actor_name}. tools_offered and
+// maxKeepWithinMs bounds within_ms. A cache lives five minutes, so a longer
+// time would be a mistake.
+const maxKeepWithinMs = 300000
+
+// keepCache is POST /v1/chat/keep-cache {to_agent, scene_id, within_ms,
+// tools_offered, stable_context, sim_actor_id, sim_actor_name}. within_ms is
+// how long from now the model call is still of use; it is a length and not a
+// time of day, because the two servers' clocks can differ. tools_offered and
 // stable_context must be those of the scene's last turn: they are part of the
 // cached prompt, and only the engine has them. The history is the scene's
 // alone, as history_scope "scene" is for a message.
 func (rt *Routes) keepCache(w http.ResponseWriter, r *http.Request) error {
+	arrived := time.Now()
 	f, ok := httpapi.BodyFields(r)
 	if !ok {
-		return httpapi.BadRequest(w, "Required fields: to_agent, scene_id, tools_offered")
+		return httpapi.BadRequest(w, "Required fields: to_agent, scene_id, within_ms, tools_offered")
 	}
 	from, done, err := httpapi.Identity(w, r, f, "from_agent", "from_agent does not match authenticated agent")
 	if done || err != nil {
@@ -82,6 +92,10 @@ func (rt *Routes) keepCache(w http.ResponseWriter, r *http.Request) error {
 	if !isString || !uuidPattern.MatchString(sceneID) {
 		return httpapi.BadRequest(w, "scene_id must be a UUID string")
 	}
+	within, valid := afterIDField(f.Raw("within_ms"))
+	if !valid || within == nil || *within > maxKeepWithinMs {
+		return httpapi.BadRequest(w, "within_ms must be an integer from 0 to "+strconv.Itoa(maxKeepWithinMs))
+	}
 	tools := f.Raw("tools_offered")
 	if list, isArray := elements(tools); !isArray || len(list) == 0 {
 		return httpapi.BadRequest(w, "tools_offered must be a non-empty array")
@@ -100,7 +114,7 @@ func (rt *Routes) keepCache(w http.ResponseWriter, r *http.Request) error {
 	}
 	// The call goes on if the engine hangs up: it may be paid for by then, and
 	// its cost must be recorded.
-	kept, err := rt.Service.KeepCache(context.WithoutCancel(r.Context()), in)
+	kept, err := rt.Service.KeepCache(context.WithoutCancel(r.Context()), in, arrived.Add(time.Duration(*within)*time.Millisecond))
 	if err != nil {
 		// An error with a status of its own, such as an unknown agent.
 		var refused *apierr.Error

@@ -143,7 +143,7 @@ func TestKeepCacheSendsTheLastTurnAgain(t *testing.T) {
 			waitForCall(t, r)
 			chatRows := len(queriesOf(r, "chat-send"))
 
-			kept, err := s.KeepCache(context.Background(), keepInput())
+			kept, err := s.KeepCache(context.Background(), keepInput(), time.Now().Add(time.Minute))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -187,6 +187,7 @@ func TestKeepCacheSendsTheLastTurnAgain(t *testing.T) {
 func TestKeepCacheThatKeepsNothing(t *testing.T) {
 	p := keepProviders[0]
 	off := `{"_configVersion":1,"max_tokens":8192,"thinking_effort":"medium"}`
+	notAnswered := `[{"from_agent":"salem-engine","to_agent":"salem-magistrate","message":"x","sent_at":"2026-11-06T18:33:29.000Z","tool_calls":null,"tool_call_id":null}]`
 	onlyAnswer := `[{"from_agent":"salem-magistrate","to_agent":"salem-engine","message":"x","sent_at":"2026-11-06T18:33:29.000Z","tool_calls":null,"tool_call_id":null}]`
 	for _, c := range []struct {
 		name, conf, spent, history, answer string
@@ -194,20 +195,32 @@ func TestKeepCacheThatKeepsNothing(t *testing.T) {
 		reason                             string
 		err                                any // a pointer to the error type wanted
 		requests, usage                    int
+		late, tooLate                      bool
 	}{
 		{name: "caching off", conf: off, spent: "0", history: keepRows, reason: "no_cache"},
 		{name: "no turn yet", conf: p.conf(), spent: "0", history: `[]`, reason: "no_history"},
 		{name: "only his own row", conf: p.conf(), spent: "0", history: onlyAnswer, reason: "no_history"},
 		{name: "budget spent", conf: p.conf(), spent: "10.01", history: keepRows, err: new(*chat.OverBudgetError)},
-		{name: "cache gone", conf: p.conf(), spent: "0", history: keepRows, answer: p.kept(0, 343655), reason: "too_late", requests: 1, usage: 1},
-		{name: "only the system prompt cached", conf: p.conf(), spent: "0", history: keepRows, answer: p.kept(5000, 338655), reason: "too_late", requests: 1, usage: 1},
+		{name: "cache gone", conf: p.conf(), spent: "0", history: keepRows, answer: p.kept(0, 343655), reason: "gone", requests: 1, usage: 1},
+		{name: "only the system prompt cached", conf: p.conf(), spent: "0", history: keepRows, answer: p.kept(5000, 338655), reason: "gone", requests: 1, usage: 1},
+		{name: "a large part written again", conf: p.conf(), spent: "0", history: keepRows, answer: p.kept(200000, 143655), reason: "gone", requests: 1, usage: 1},
+		{name: "the time is over", conf: p.conf(), spent: "0", history: keepRows, late: true, tooLate: true},
+		{name: "no answer yet", conf: p.conf(), spent: "0", history: notAnswered, reason: "no_history"},
 		{name: "provider error", conf: p.conf(), spent: "0", history: keepRows, answer: `{"error":{"message":"overloaded"}}`, status: 529, err: new(*providers.APIError), requests: 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			u := &keepUpstream{answers: []string{c.answer}, status: c.status}
 			s, r := newKeepService(t, p, c.conf, u, c.spent, c.history)
-			kept, err := s.KeepCache(context.Background(), keepInput())
-			if c.err != nil {
+			before := time.Now().Add(time.Minute)
+			if c.late {
+				before = time.Now()
+			}
+			kept, err := s.KeepCache(context.Background(), keepInput(), before)
+			if c.tooLate {
+				if !errors.Is(err, providers.ErrTooLate) {
+					t.Errorf("error %v, want ErrTooLate", err)
+				}
+			} else if c.err != nil {
 				if err == nil || !errors.As(err, c.err) {
 					t.Errorf("error %v, want %T", err, c.err)
 				}
@@ -240,16 +253,50 @@ func TestKeepCacheThatKeepsNothing(t *testing.T) {
 	}
 }
 
-// At the row cap a turn's window starts one row later than the newest rows
-// with the turn's answer would: that answer must not push a row out.
-func TestKeepCacheAsksForOneRowMore(t *testing.T) {
+// Rows that came after the last answer, such as tool results that no turn has
+// sent yet, are not in the cache and must not be written to it. And at the row
+// cap a turn's window ends one row before its own answer, so that answer must
+// not push the oldest row out.
+func TestKeepCacheReplaysTheAnsweredTurn(t *testing.T) {
 	p := keepProviders[0]
-	s, r := newKeepService(t, p, p.conf(), &keepUpstream{answers: []string{p.kept(9, 0)}}, "0", keepRows)
-	if _, err := s.KeepCache(context.Background(), keepInput()); err != nil {
+	cap := historyCapFor("salem-magistrate")
+	var rows []json.RawMessage // newest first
+	if err := json.Unmarshal([]byte(keepRows), &rows); err != nil {
 		t.Fatal(err)
 	}
-	q := queriesOf(r, "chat-history")
-	if len(q) != 1 || *q[0].Params[3] != fmt.Sprint(historyCapFor("salem-magistrate")+1) || *q[0].Params[4] != keepScene {
-		t.Errorf("history query %v", q)
+	list := func(rows []json.RawMessage) string { b, _ := json.Marshal(rows); return string(b) }
+	trailing := json.RawMessage(`{"from_agent":"salem-engine","to_agent":"salem-magistrate","message":"Not sent yet.","sent_at":"2026-11-06T18:33:30.000Z","tool_calls":null,"tool_call_id":"c3"}`)
+	long := append([]json.RawMessage(nil), rows...)
+	for i := len(long); i < cap+20; i += 2 {
+		at := time.Date(2026, 11, 6, 18, 33, 0, 0, time.UTC).Add(-time.Duration(i) * time.Second)
+		stamp := func(d time.Duration) string { return at.Add(d).Format("2006-01-02T15:04:05.000Z") }
+		long = append(long,
+			json.RawMessage(fmt.Sprintf(`{"from_agent":"salem-magistrate","to_agent":"salem-engine","message":"Answer %d.","sent_at":%q,"tool_calls":null,"tool_call_id":null}`, i, stamp(0))),
+			json.RawMessage(fmt.Sprintf(`{"from_agent":"salem-engine","to_agent":"salem-magistrate","message":"Word %d.","sent_at":%q,"tool_calls":null,"tool_call_id":null}`, i, stamp(-time.Second))))
+	}
+	// What the query gives is the newest rows up to its limit.
+	for _, c := range []struct {
+		name       string
+		turn, keep []json.RawMessage
+	}{
+		{"a result that was not sent", rows[1:], append([]json.RawMessage{trailing}, rows...)},
+		{"at the row cap", long[1 : cap+1], long[:cap+1]},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			u := &keepUpstream{answers: []string{p.turn, p.kept(343655, 0)}}
+			s, r := newKeepService(t, p, p.conf(), u, "0", list(c.turn), list(c.keep))
+			if _, err := s.HandleDirectChat(context.Background(), keepInput()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.KeepCache(context.Background(), keepInput(), time.Now().Add(time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if len(u.bodies) != 2 || !reflect.DeepEqual(u.bodies[0]["messages"], u.bodies[1]["messages"]) {
+				t.Errorf("%d requests, and the messages differ", len(u.bodies))
+			}
+			if q := queriesOf(r, "chat-history"); *q[0].Params[3] != fmt.Sprint(cap) || *q[1].Params[3] != fmt.Sprint(cap+1) || *q[1].Params[4] != keepScene {
+				t.Errorf("history queries %v", q)
+			}
+		})
 	}
 }
