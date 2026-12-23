@@ -51,8 +51,8 @@ import (
 // RankSample is one billed call: what it cost and its tokens.
 type RankSample struct {
 	At        time.Time
-	ServedBy  string // OpenRouter's provider name, as in virtual_agent_calls.served_by
-	Input     float64
+	ServedBy  string  // OpenRouter's provider name, as in virtual_agent_calls.served_by
+	Input     float64 // prompt tokens not read from the cache, those written to it included
 	CacheRead float64
 	Output    float64
 	Cost      float64
@@ -770,7 +770,7 @@ func (p *Providers) rankObserve(model string, preference, sent []string, ticket 
 			return RankSample{}, false
 		}
 		return RankSample{
-			At: now, ServedBy: servedBy, Input: num0(usage.InputTokens),
+			At: now, ServedBy: servedBy, Input: num0(usage.InputTokens) + num0(usage.CacheCreationInputTokens),
 			CacheRead: num0(usage.CacheReadInputTokens), Output: num0(usage.OutputTokens), Cost: *usage.Cost,
 		}, true
 	}
