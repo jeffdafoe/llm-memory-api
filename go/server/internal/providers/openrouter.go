@@ -470,12 +470,17 @@ func openrouterCreateCall(p *Providers, model, apiKey string, configuration any)
 		if err != nil {
 			return nil, err
 		}
-		resp, err := p.postJSON(ctx, url, []header{
+		headers := []header{
 			{"Content-Type", "application/json"},
 			{"Authorization", "Bearer " + apiKey},
-			{"HTTP-Referer", "https://memory.jeffdafoe.com"},
 			{"X-Title", "llm-memory"},
-		}, body)
+		}
+		// OpenRouter counts the call for the application at this address. The
+		// header is optional.
+		if p.BaseURL != "" {
+			headers = append(headers, header{"HTTP-Referer", p.BaseURL})
+		}
+		resp, err := p.postJSON(ctx, url, headers, body)
 		if err != nil {
 			return nil, err
 		}

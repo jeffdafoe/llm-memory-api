@@ -40,6 +40,9 @@ type Providers struct {
 	Config Config
 	Log    Logger
 	Client *http.Client
+	// BaseURL is BASE_URL, the server's public address. OpenRouter calls carry
+	// it as HTTP-Referer; when it is empty they have no such header.
+	BaseURL string
 	// Now is the clock for the catalog TTL; tests replace it.
 	Now func() time.Time
 

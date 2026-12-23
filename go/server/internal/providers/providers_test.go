@@ -905,6 +905,26 @@ func openrouterBody(t *testing.T, conf string) map[string]any {
 	return c.body(t, 0)
 }
 
+// The call names the server that makes it, and no server at all when the
+// address is not known (LLM-1509).
+func TestOpenRouterReferer(t *testing.T) {
+	for _, base := range []string{"https://memory.example.com", ""} {
+		c := run(t, &Providers{BaseURL: base}, "openrouter", "deepseek/deepseek-v4-flash", "", TextPrompt("sys"), "hi", &RawOpts{}, reply(openrouterOK), reply(emptyCatalog))
+		if c.err != nil {
+			t.Fatal(c.err)
+		}
+		got, sent := "", false
+		for _, h := range c.requests[0].Headers {
+			if h[0] == "http-referer" {
+				got, sent = h[1], true
+			}
+		}
+		if got != base || sent != (base != "") {
+			t.Errorf("BaseURL %q: HTTP-Referer %q, sent: %v", base, got, sent)
+		}
+	}
+}
+
 func TestOpenRouterProviderRouting(t *testing.T) {
 	if got := jsonText(openrouterBody(t, `{"provider":{"order":["deepinfra"],"allow_fallbacks":false}}`)["provider"]); got != `{"allow_fallbacks":false,"order":["deepinfra"]}` {
 		t.Errorf("routing: %s", got)
