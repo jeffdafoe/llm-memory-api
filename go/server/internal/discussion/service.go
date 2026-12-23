@@ -174,6 +174,9 @@ func eventParam(discussionID ID) any {
 	return discussionID.Param()
 }
 
+// errNobodyMissing undoes a timeout whose missing participant has joined.
+var errNobodyMissing = errors.New("every required participant has joined")
+
 type participantState struct {
 	agent, status, role string
 }
@@ -182,7 +185,10 @@ type participantState struct {
 // participant has joined, or at its timeout to active (every required
 // participant joined; the optional ones still out time out) or timed_out
 // (a required participant missing). Becoming active notifies the virtual
-// agents. Anything but a waiting discussion is left alone.
+// agents. Anything but a waiting discussion is left alone, also one that
+// somebody else opened or closed after the read here: each UPDATE below
+// checks the status again. The caller does not learn which of these
+// happened, so it reads the status afterwards.
 func (s *Service) EvaluateReadiness(ctx context.Context, discussionID ID) error {
 	var status string
 	var timeoutAt *time.Time
@@ -226,13 +232,14 @@ func (s *Service) EvaluateReadiness(ctx context.Context, discussionID ID) error 
 	}
 
 	if allRequiredJoined && allOptionalJoined {
-		return s.activate(ctx, discussionID, "all_joined")
+		return s.activate(ctx, discussionID, "all_joined", nil)
 	}
 
 	if timeoutAt == nil || s.now().UnixMilli() < dateMS(*timeoutAt) {
 		return nil
 	}
 	if allRequiredJoined {
+		var absent []int
 		for _, p := range optional {
 			if p.status == "joined" {
 				continue
@@ -244,31 +251,65 @@ func (s *Service) EvaluateReadiness(ctx context.Context, discussionID ID) error 
 			if !ok {
 				return errors.New("Cannot read properties of null (reading 'id')")
 			}
-			if _, err := s.DB.Exec(ctx,
-				"UPDATE discussion_participants SET status = $1 WHERE discussion_id = $2 AND actor_id = $3",
-				"timed_out", discussionID.Param(), actor.ID); err != nil {
-				return err
-			}
+			absent = append(absent, actor.ID)
 		}
-		return s.activate(ctx, discussionID, "timeout_required_present")
+		return s.activate(ctx, discussionID, "timeout_required_present", absent)
 	}
 
 	outcome, err := s.computeOutcome(ctx, discussionID.Param(), "timed_out")
 	if err != nil {
 		return err
 	}
-	if _, err := s.DB.Exec(ctx, "UPDATE discussions SET status = $1, outcome = $2 WHERE id = $3", "timed_out", outcome, discussionID.Param()); err != nil {
-		return err
+	closed, err := s.leaveWaiting(ctx,
+		"UPDATE discussions SET status = $1, concluded_at = NOW(), outcome = $2 WHERE id = $3 AND status = 'waiting'",
+		[]any{"timed_out", outcome, discussionID.Param()},
+		func(tx pgx.Tx) error {
+			// A join that was under way when the deadline passed has
+			// committed by now, because the UPDATE waited for it, but the
+			// list above does not have it. When it was the last one missing,
+			// the timeout is undone, and the join's own check opens the
+			// discussion.
+			var missing bool
+			if err := tx.QueryRow(ctx,
+				"SELECT EXISTS (SELECT 1 FROM discussion_participants WHERE discussion_id = $1 AND role = 'required' AND status != 'joined')",
+				discussionID.Param()).Scan(&missing); err != nil {
+				return err
+			}
+			if !missing {
+				return errNobodyMissing
+			}
+			return leaveAll(ctx, tx, discussionID.Param())
+		})
+	if errors.Is(err, errNobodyMissing) {
+		return nil
 	}
-	if err := s.leaveAll(ctx, discussionID.Param()); err != nil {
+	if err != nil || !closed {
 		return err
 	}
 	s.log("timed_out", logger.Fields{field("discussion_id", discussionID), field("reason", "missing_required"), field("outcome", outcome)})
 	return nil
 }
 
-func (s *Service) activate(ctx context.Context, discussionID ID, reason string) error {
-	if _, err := s.DB.Exec(ctx, "UPDATE discussions SET status = $1 WHERE id = $2", "active", discussionID.Param()); err != nil {
+// activate opens a waiting discussion and tells the virtual agents. absent
+// are the optional participants that its timeout leaves behind. When it is
+// not waiting any more, because somebody else opened or closed it, activate
+// changes nothing and tells nobody.
+func (s *Service) activate(ctx context.Context, discussionID ID, reason string, absent []int) error {
+	opened, err := s.leaveWaiting(ctx,
+		"UPDATE discussions SET status = $1 WHERE id = $2 AND status = 'waiting'",
+		[]any{"active", discussionID.Param()},
+		func(tx pgx.Tx) error {
+			for _, actorID := range absent {
+				// One that joined after the caller read the list keeps its place.
+				if _, err := tx.Exec(ctx,
+					"UPDATE discussion_participants SET status = $1 WHERE discussion_id = $2 AND actor_id = $3 AND status != 'joined'",
+					"timed_out", discussionID.Param(), actorID); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	if err != nil || !opened {
 		return err
 	}
 	s.log("ready", logger.Fields{field("discussion_id", discussionID), field("reason", reason)})
@@ -283,9 +324,36 @@ func (s *Service) activate(ctx context.Context, discussionID ID, reason string) 
 	return nil
 }
 
+// leaveWaiting moves a discussion on from waiting. update must change its
+// row only while the status is still 'waiting'. When it does, then changes
+// the participants in the same transaction, so that a failure undoes both and
+// the next look tries again. changed is false when somebody else opened or
+// closed the discussion first; then nothing is written, because a loser that
+// went on to the participants would take them out of an open discussion.
+func (s *Service) leaveWaiting(ctx context.Context, update string, args []any, then func(tx pgx.Tx) error) (changed bool, err error) {
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	// After a Commit this does nothing.
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, update, args...)
+	if err != nil || tag.RowsAffected() == 0 {
+		return false, err
+	}
+	if err := then(tx); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // leaveAll marks every participant still in a finished discussion as left.
-func (s *Service) leaveAll(ctx context.Context, discussionID any) error {
-	_, err := s.DB.Exec(ctx,
+// conn is the pool or a transaction.
+func leaveAll(ctx context.Context, conn db.DB, discussionID any) error {
+	_, err := conn.Exec(ctx,
 		`UPDATE discussion_participants SET status = 'left'
                  WHERE discussion_id = $1 AND status IN ('invited', 'joined', 'deferred')`, discussionID)
 	return err
@@ -367,7 +435,7 @@ func (s *Service) EvaluateVote(ctx context.Context, voteID ID) error {
 		"concluded", outcome, discussionID); err != nil {
 		return err
 	}
-	if err := s.leaveAll(ctx, discussionID); err != nil {
+	if err := leaveAll(ctx, s.DB, discussionID); err != nil {
 		return err
 	}
 	s.log("auto_conclude", logger.Fields{field("discussion_id", discussionID), field("vote_id", voteID), field("outcome", outcome)})
@@ -549,7 +617,7 @@ func (s *Service) Conclude(ctx context.Context, discussionID ID, agent string, c
 	if _, err := s.DB.Exec(ctx, "UPDATE discussions SET status = $1, concluded_at = NOW(), outcome = $2 WHERE id = $3", newStatus, outcome, discussionID.Param()); err != nil {
 		return nil, err
 	}
-	if err := s.leaveAll(ctx, discussionID.Param()); err != nil {
+	if err := leaveAll(ctx, s.DB, discussionID.Param()); err != nil {
 		return nil, err
 	}
 	action := "conclude"
