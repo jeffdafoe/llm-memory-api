@@ -177,6 +177,10 @@ func eventParam(discussionID ID) any {
 // errNobodyMissing undoes a timeout whose missing participant has joined.
 var errNobodyMissing = errors.New("every required participant has joined")
 
+// errVoteClosed undoes the conclusion of a discussion by a vote that another
+// evaluation has closed.
+var errVoteClosed = errors.New("the vote is closed already")
+
 type participantState struct {
 	agent, status, role string
 }
@@ -260,7 +264,7 @@ func (s *Service) EvaluateReadiness(ctx context.Context, discussionID ID) error 
 	if err != nil {
 		return err
 	}
-	closed, err := s.leaveWaiting(ctx,
+	closed, err := s.changeStatus(ctx,
 		"UPDATE discussions SET status = $1, concluded_at = NOW(), outcome = $2 WHERE id = $3 AND status = 'waiting'",
 		[]any{"timed_out", outcome, discussionID.Param()},
 		func(tx pgx.Tx) error {
@@ -295,7 +299,7 @@ func (s *Service) EvaluateReadiness(ctx context.Context, discussionID ID) error 
 // not waiting any more, because somebody else opened or closed it, activate
 // changes nothing and tells nobody.
 func (s *Service) activate(ctx context.Context, discussionID ID, reason string, absent []int) error {
-	opened, err := s.leaveWaiting(ctx,
+	opened, err := s.changeStatus(ctx,
 		"UPDATE discussions SET status = $1 WHERE id = $2 AND status = 'waiting'",
 		[]any{"active", discussionID.Param()},
 		func(tx pgx.Tx) error {
@@ -324,13 +328,19 @@ func (s *Service) activate(ctx context.Context, discussionID ID, reason string, 
 	return nil
 }
 
-// leaveWaiting moves a discussion on from waiting. update must change its
-// row only while the status is still 'waiting'. When it does, then changes
-// the participants in the same transaction, so that a failure undoes both and
-// the next look tries again. changed is false when somebody else opened or
-// closed the discussion first; then nothing is written, because a loser that
-// went on to the participants would take them out of an open discussion.
-func (s *Service) leaveWaiting(ctx context.Context, update string, args []any, then func(tx pgx.Tx) error) (changed bool, err error) {
+// changeStatus opens or closes a discussion. update must change its row only
+// while the status is still one that the caller expects. When it does, then
+// changes the participants in the same transaction, so that a failure undoes
+// both and the discussion stays as it was. changed is false when somebody
+// else opened or closed the discussion first; then nothing is written,
+// because a loser that went on to the participants would take them out of an
+// open discussion.
+//
+// The discussion's row is always locked first, then its votes, then its
+// participants. An account delete locks the discussions it touches before
+// their other rows too (admin.lockActorDiscussions), and the nightly purge
+// never waits for a lock, so none of them can deadlock with this.
+func (s *Service) changeStatus(ctx context.Context, update string, args []any, then func(tx pgx.Tx) error) (changed bool, err error) {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -388,7 +398,9 @@ func totalBallots(counts []choiceCount) int64 {
 
 // EvaluateVote closes an open vote once every joined participant has voted
 // or its closes_at has passed. A conclude vote that passed its threshold
-// concludes the discussion. Anything else is left alone.
+// concludes the discussion, unless somebody else closed it first; then only
+// the vote closes. Of two evaluations at the same moment, the one that closes
+// the vote decides what comes of it. Anything else is left alone.
 func (s *Service) EvaluateVote(ctx context.Context, voteID ID) error {
 	var status, typ, threshold string
 	var discussionID int
@@ -420,26 +432,53 @@ func (s *Service) EvaluateVote(ctx context.Context, voteID ID) error {
 		return nil
 	}
 
-	if _, err := s.DB.Exec(ctx, "UPDATE discussion_votes SET status = $1, closed_at = NOW() WHERE id = $2", "closed", voteID.Param()); err != nil {
-		return err
+	if typ == "conclude" && evaluateThreshold(counts, participantCount, threshold) {
+		outcome, err := s.computeOutcome(ctx, discussionID, "concluded")
+		if err != nil {
+			return err
+		}
+		// The vote closes in the same transaction. If it closed on its own
+		// and the rest failed, nobody would look at it again, and the
+		// discussion would stay open after the vote that ends it.
+		concluded, err := s.changeStatus(ctx,
+			"UPDATE discussions SET status = $1, concluded_at = NOW(), outcome = $2 WHERE id = $3 AND status IN ('waiting', 'active')",
+			[]any{"concluded", outcome, discussionID},
+			func(tx pgx.Tx) error {
+				closed, err := closeVote(ctx, tx, voteID)
+				if err != nil {
+					return err
+				}
+				// The other evaluation may have found that the vote failed:
+				// somebody joined since the count here.
+				if !closed {
+					return errVoteClosed
+				}
+				return leaveAll(ctx, tx, discussionID)
+			})
+		if errors.Is(err, errVoteClosed) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if concluded {
+			s.log("auto_conclude", logger.Fields{field("discussion_id", discussionID), field("vote_id", voteID), field("outcome", outcome)})
+			return nil
+		}
+		// The discussion is closed already. That happens without a race too:
+		// a vote left open in a closed discussion has nobody joined and no
+		// ballots, and 0 of 0 is unanimous.
 	}
-	if typ != "conclude" || !evaluateThreshold(counts, participantCount, threshold) {
-		return nil
-	}
-	outcome, err := s.computeOutcome(ctx, discussionID, "concluded")
-	if err != nil {
-		return err
-	}
-	if _, err := s.DB.Exec(ctx,
-		"UPDATE discussions SET status = $1, concluded_at = NOW(), outcome = $2 WHERE id = $3",
-		"concluded", outcome, discussionID); err != nil {
-		return err
-	}
-	if err := leaveAll(ctx, s.DB, discussionID); err != nil {
-		return err
-	}
-	s.log("auto_conclude", logger.Fields{field("discussion_id", discussionID), field("vote_id", voteID), field("outcome", outcome)})
-	return nil
+	_, err = closeVote(ctx, s.DB, voteID)
+	return err
+}
+
+// closeVote closes a vote. closed is false when another evaluation closed it
+// first; it then keeps its date. conn is the pool or a transaction.
+func closeVote(ctx context.Context, conn db.DB, voteID ID) (closed bool, err error) {
+	tag, err := conn.Exec(ctx,
+		"UPDATE discussion_votes SET status = $1, closed_at = NOW() WHERE id = $2 AND status = 'open'", "closed", voteID.Param())
+	return err == nil && tag.RowsAffected() > 0, err
 }
 
 // countJoined is the number of joined participants (Node counted the rows
@@ -569,8 +608,12 @@ type ConcludeResult struct {
 
 // Conclude ends a discussion the agent has joined: an active one is
 // concluded (cancelled with cancel), a waiting one is cancelled, and only by
-// its creator. The other participants get a system message and the
-// discussion an event line, after the answer.
+// its creator. When somebody else closes it first, the agent is told that it
+// is not active, as for one that was closed before, and nobody gets a
+// message. Otherwise the other participants get a system message and the
+// discussion an event line, after the answer. That the agent has joined is
+// checked once, at the start: one that leaves at the same moment still closes
+// the discussion.
 func (s *Service) Conclude(ctx context.Context, discussionID ID, agent string, cancel bool) (*ConcludeResult, error) {
 	if !discussionID.Truthy() || agent == "" {
 		return nil, apierr.New(http.StatusBadRequest, "Required fields: discussion_id, agent")
@@ -583,42 +626,69 @@ func (s *Service) Conclude(ctx context.Context, discussionID ID, agent string, c
 		return nil, refused.err()
 	}
 
-	var status, topic string
-	var createdByID int
-	err = s.DB.QueryRow(ctx, "SELECT status, created_by_actor_id, topic FROM discussions WHERE id = $1", discussionID.Param()).Scan(&status, &createdByID, &topic)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, apierr.New(http.StatusNotFound, "Discussion not found")
-	}
+	actor, err := s.Actors.RequireByName(ctx, agent)
 	if err != nil {
 		return nil, err
 	}
-	switch status {
-	case "waiting":
-		actor, err := s.Actors.RequireByName(ctx, agent)
+
+	var topic, newStatus, outcome string
+	var others []string
+	// A round that changes nothing lost to somebody who opened or closed the
+	// discussion after the read, so the next one decides on the new status.
+	// A discussion goes from waiting to active to closed and never back, so
+	// there are three rounds at most.
+	for closed := false; !closed; {
+		var status string
+		var createdByID int
+		err = s.DB.QueryRow(ctx, "SELECT status, created_by_actor_id, topic FROM discussions WHERE id = $1", discussionID.Param()).Scan(&status, &createdByID, &topic)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, apierr.New(http.StatusNotFound, "Discussion not found")
+		}
 		if err != nil {
 			return nil, err
 		}
-		if createdByID != actor.ID {
-			return nil, apierr.New(http.StatusForbidden, "Only the creator can cancel a waiting discussion")
+		switch status {
+		case "waiting":
+			if createdByID != actor.ID {
+				return nil, apierr.New(http.StatusForbidden, "Only the creator can cancel a waiting discussion")
+			}
+		case "active":
+		default:
+			return nil, apierr.New(http.StatusBadRequest, "Discussion is not active")
 		}
-	case "active":
-	default:
-		return nil, apierr.New(http.StatusBadRequest, "Discussion is not active")
-	}
 
-	newStatus := "concluded"
-	if status == "waiting" || cancel {
-		newStatus = "cancelled"
-	}
-	outcome, err := s.computeOutcome(ctx, discussionID.Param(), newStatus)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := s.DB.Exec(ctx, "UPDATE discussions SET status = $1, concluded_at = NOW(), outcome = $2 WHERE id = $3", newStatus, outcome, discussionID.Param()); err != nil {
-		return nil, err
-	}
-	if err := leaveAll(ctx, s.DB, discussionID.Param()); err != nil {
-		return nil, err
+		newStatus = "concluded"
+		if status == "waiting" || cancel {
+			newStatus = "cancelled"
+		}
+		outcome, err = s.computeOutcome(ctx, discussionID.Param(), newStatus)
+		if err != nil {
+			return nil, err
+		}
+		closed, err = s.changeStatus(ctx,
+			"UPDATE discussions SET status = $1, concluded_at = NOW(), outcome = $2 WHERE id = $3 AND status = $4",
+			[]any{newStatus, outcome, discussionID.Param(), status},
+			func(tx pgx.Tx) error {
+				if err := leaveAll(ctx, tx, discussionID.Param()); err != nil {
+					return err
+				}
+				// Who gets the message is read here too, so that the answer
+				// needs no query after the commit. If one failed there, the
+				// caller would get an error for a discussion that did close,
+				// and nobody a message.
+				rows, err := tx.Query(ctx,
+					`SELECT ac.name AS agent FROM discussion_participants dp
+         JOIN actors ac ON ac.id = dp.actor_id
+         WHERE dp.discussion_id = $1 AND dp.actor_id != $2`, discussionID.Param(), actor.ID)
+				if err != nil {
+					return err
+				}
+				others, err = pgx.CollectRows(rows, pgx.RowTo[string])
+				return err
+			})
+		if err != nil {
+			return nil, err
+		}
 	}
 	action := "conclude"
 	if newStatus == "cancelled" {
@@ -626,21 +696,6 @@ func (s *Service) Conclude(ctx context.Context, discussionID ID, agent string, c
 	}
 	s.log(action, logger.Fields{field("discussion_id", discussionID), field("agent", agent)})
 
-	actor, err := s.Actors.RequireByName(ctx, agent)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := s.DB.Query(ctx,
-		`SELECT ac.name AS agent FROM discussion_participants dp
-         JOIN actors ac ON ac.id = dp.actor_id
-         WHERE dp.discussion_id = $1 AND dp.actor_id != $2`, discussionID.Param(), actor.ID)
-	if err != nil {
-		return nil, err
-	}
-	others, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, err
-	}
 	// Node started the participant messages and the event without awaiting
 	// either; each runs on its own, so a stalled one costs the other
 	// nothing. Which inserts first is a race, in Node too.

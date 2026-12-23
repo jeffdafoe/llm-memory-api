@@ -160,7 +160,12 @@ func expectNotify(mock pgxmock.PgxPoolIface, payload string) {
 const (
 	openSQL    = "UPDATE discussions SET status = $1 WHERE id = $2 AND status = 'waiting'"
 	timeOutSQL = "UPDATE discussions SET status = $1, concluded_at = NOW(), outcome = $2 WHERE id = $3 AND status = 'waiting'"
-	absentSQL  = "UPDATE discussion_participants SET status = $1 WHERE discussion_id = $2 AND actor_id = $3 AND status != 'joined'"
+	// A vote that passes concludes a discussion that is waiting or active;
+	// Conclude changes it only from the status it read.
+	voteConcludeSQL = "UPDATE discussions SET status = $1, concluded_at = NOW(), outcome = $2 WHERE id = $3 AND status IN ('waiting', 'active')"
+	concludeSQL     = "UPDATE discussions SET status = $1, concluded_at = NOW(), outcome = $2 WHERE id = $3 AND status = $4"
+	closeVoteSQL    = "UPDATE discussion_votes SET status = $1, closed_at = NOW() WHERE id = $2 AND status = 'open'"
+	absentSQL       = "UPDATE discussion_participants SET status = $1 WHERE discussion_id = $2 AND actor_id = $3 AND status != 'joined'"
 )
 
 // expectOpen is the transaction that opens a waiting discussion and marks the
@@ -296,7 +301,7 @@ func joined(n int) *pgxmock.Rows {
 func TestEvaluateVote(t *testing.T) {
 	ctx := context.Background()
 	past := fixedNow.Add(-time.Second)
-	closeSQL := "UPDATE discussion_votes SET status = $1, closed_at = NOW() WHERE id = $2"
+	closeSQL := closeVoteSQL
 
 	t.Run("not open", func(t *testing.T) {
 		s, mock := newService(t)
@@ -360,11 +365,13 @@ func TestEvaluateVote(t *testing.T) {
 		mock.ExpectQuery(q(voteHead)).WithArgs(num("3")).WillReturnRows(voteRow("open", 7, nil, "conclude", "majority"))
 		mock.ExpectQuery(q(joinedMembers)).WithArgs(7, "joined").WillReturnRows(joined(2))
 		mock.ExpectQuery(q(choiceCounts)).WithArgs(num("3")).WillReturnRows(counts(1, 2))
-		mock.ExpectExec(q(closeSQL)).WithArgs("closed", num("3")).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 		mock.ExpectQuery(q(closedGeneral)).WithArgs(7).WillReturnRows(pgxmock.NewRows([]string{"id", "threshold"}))
-		mock.ExpectExec(q("UPDATE discussions SET status = $1, concluded_at = NOW(), outcome = $2 WHERE id = $3")).
-			WithArgs("concluded", "consensus", 7).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		mock.ExpectBegin()
+		mock.ExpectExec(q(voteConcludeSQL)).WithArgs("concluded", "consensus", 7).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		mock.ExpectExec(q(closeSQL)).WithArgs("closed", num("3")).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 		mock.ExpectExec(q(leaveAllSQL)).WithArgs(7).WillReturnResult(pgxmock.NewResult("UPDATE", 2))
+		mock.ExpectCommit()
+		mock.ExpectRollback()
 		if err := s.EvaluateVote(ctx, IntID(3)); err != nil {
 			t.Fatal(err)
 		}
@@ -537,7 +544,7 @@ func TestScanStaleVotes(t *testing.T) {
 	mock.ExpectQuery(q(voteHead)).WithArgs(num("3")).WillReturnRows(voteRow("open", 7, &fixedNow, "general", "unanimous"))
 	mock.ExpectQuery(q(joinedMembers)).WithArgs(7, "joined").WillReturnRows(joined(2))
 	mock.ExpectQuery(q(choiceCounts)).WithArgs(num("3")).WillReturnRows(counts())
-	mock.ExpectExec(q("UPDATE discussion_votes SET status = $1, closed_at = NOW() WHERE id = $2")).WithArgs("closed", num("3")).
+	mock.ExpectExec(q(closeVoteSQL)).WithArgs("closed", num("3")).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	s.ScanStaleVotes(ctx)
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -569,7 +576,7 @@ func TestDeadlinesInMilliseconds(t *testing.T) {
 	mock.ExpectQuery(q(voteHead)).WithArgs(num("3")).WillReturnRows(voteRow("open", 7, &deadline, "general", "unanimous"))
 	mock.ExpectQuery(q(joinedMembers)).WithArgs(7, "joined").WillReturnRows(joined(2))
 	mock.ExpectQuery(q(choiceCounts)).WithArgs(num("3")).WillReturnRows(counts())
-	mock.ExpectExec(q("UPDATE discussion_votes SET status = $1, closed_at = NOW() WHERE id = $2")).WithArgs("closed", num("3")).
+	mock.ExpectExec(q(closeVoteSQL)).WithArgs("closed", num("3")).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	if err := s.EvaluateVote(ctx, IntID(3)); err != nil {
 		t.Fatal(err)
@@ -756,11 +763,13 @@ func TestConcludeChainsAreIndependent(t *testing.T) {
 	mock.ExpectQuery(q("SELECT status, created_by_actor_id, topic FROM discussions WHERE id = $1")).WithArgs(num("7")).
 		WillReturnRows(pgxmock.NewRows([]string{"status", "created_by_actor_id", "topic"}).AddRow("active", 2, "Plan"))
 	mock.ExpectQuery(q(closedGeneral)).WithArgs(num("7")).WillReturnRows(pgxmock.NewRows([]string{"id", "threshold"}))
-	mock.ExpectExec(q("UPDATE discussions SET status = $1, concluded_at = NOW(), outcome = $2 WHERE id = $3")).
-		WithArgs("concluded", "consensus", num("7")).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+	mock.ExpectBegin()
+	mock.ExpectExec(q(concludeSQL)).WithArgs("concluded", "consensus", num("7"), "active").WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	mock.ExpectExec(q(leaveAllSQL)).WithArgs(num("7")).WillReturnResult(pgxmock.NewResult("UPDATE", 2))
 	mock.ExpectQuery(q("SELECT ac.name AS agent FROM discussion_participants dp")).WithArgs(num("7"), 2).
 		WillReturnRows(pgxmock.NewRows([]string{"agent"}).AddRow("agent-b"))
+	mock.ExpectCommit()
+	mock.ExpectRollback()
 	mock.ExpectQuery(q(insertTextSQL)).WithArgs("Discussion concluded by agent-a", 1, num("7")).WillReturnError(errors.New("event failed"))
 	held := &blockingDB{DB: mock, block: "Discussion concluded by agent-a", release: make(chan struct{}), seen: make(chan string, 64)}
 	s.Notifier.DB = held
@@ -1140,5 +1149,69 @@ func TestKeepDeadline(t *testing.T) {
 	defer cancel2()
 	if got, ok := ctx2.Deadline(); !ok || time.Until(got) > eventTimeout || time.Until(got) < eventTimeout-time.Minute {
 		t.Errorf("no parent deadline: got %v %v, want about %v from now", got, ok, eventTimeout)
+	}
+}
+
+// Somebody else closed the discussion between the read and the UPDATE. A vote
+// that passed still closes, and Conclude reads the status again and refuses.
+// Neither writes a log line, and neither starts a message: the mock fails on
+// any statement it does not expect.
+func TestCloseLosesTheRace(t *testing.T) {
+	ctx := context.Background()
+	head := func(mock pgxmock.PgxPoolIface, status string) {
+		mock.ExpectQuery(q("SELECT status, created_by_actor_id, topic FROM discussions WHERE id = $1")).WithArgs(num("7")).
+			WillReturnRows(pgxmock.NewRows([]string{"status", "created_by_actor_id", "topic"}).AddRow(status, 2, "Plan"))
+	}
+	for _, c := range []struct {
+		name string
+		run  func(s *Service, mock pgxmock.PgxPoolIface) error
+		want string
+	}{
+		{"vote", func(s *Service, mock pgxmock.PgxPoolIface) error {
+			mock.ExpectQuery(q(voteHead)).WithArgs(num("3")).WillReturnRows(voteRow("open", 7, nil, "conclude", "majority"))
+			mock.ExpectQuery(q(joinedMembers)).WithArgs(7, "joined").WillReturnRows(joined(2))
+			mock.ExpectQuery(q(choiceCounts)).WithArgs(num("3")).WillReturnRows(counts(1, 2))
+			mock.ExpectQuery(q(closedGeneral)).WithArgs(7).WillReturnRows(pgxmock.NewRows([]string{"id", "threshold"}))
+			mock.ExpectBegin()
+			mock.ExpectExec(q(voteConcludeSQL)).WithArgs("concluded", "consensus", 7).WillReturnResult(pgxmock.NewResult("UPDATE", 0))
+			mock.ExpectRollback()
+			mock.ExpectExec(q(closeVoteSQL)).WithArgs("closed", num("3")).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+			return s.EvaluateVote(ctx, IntID(3))
+		}, ""},
+		{"cancel", func(s *Service, mock pgxmock.PgxPoolIface) error {
+			expectActorByName(mock, "agent-a", 2)
+			mock.ExpectQuery(q("SELECT status FROM discussion_participants WHERE discussion_id = $1 AND actor_id = $2")).WithArgs(num("7"), 2).
+				WillReturnRows(pgxmock.NewRows([]string{"status"}).AddRow("joined"))
+			head(mock, "active")
+			mock.ExpectBegin()
+			mock.ExpectExec(q(concludeSQL)).WithArgs("cancelled", "abandoned", num("7"), "active").WillReturnResult(pgxmock.NewResult("UPDATE", 0))
+			mock.ExpectRollback()
+			head(mock, "concluded")
+			_, err := s.Conclude(ctx, IntID(7), "agent-a", true)
+			return err
+		}, "Discussion is not active"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, mock := newService(t)
+			dir := t.TempDir()
+			s.Log = logger.New(mock, s.Actors, dir)
+			got := ""
+			if err := c.run(s, mock); err != nil {
+				got = err.Error()
+			}
+			if got != c.want {
+				t.Errorf("error %q, want %q", got, c.want)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+			logged, err := os.ReadFile(filepath.Join(dir, "activity.log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(logged) > 0 {
+				t.Errorf("logged %s", logged)
+			}
+		})
 	}
 }

@@ -202,7 +202,8 @@ import (
 // discussions, permissions, logs), which other writers lock in their own
 // orders: another actor delete, a document creation or a write that names
 // the actor, a purge job over many actors. Such a pair can deadlock. The
-// delete does not order itself against them; it runs again instead
+// delete orders itself only against the transactions that open or close a
+// discussion (admin.lockActorDiscussions). For the others it runs again
 // (admin.actorsDelete): an attempt that fails with "deadlock detected", or
 // with a foreign-key error from a row another actor added during the
 // attempt, is rolled back whole and run again, up to three attempts in all.
