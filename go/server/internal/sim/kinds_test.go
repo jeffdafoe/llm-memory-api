@@ -40,6 +40,7 @@ var engineKinds = []struct {
 	{kind: "read_note", payload: `{"note_id":"n1","from":"Wendy","text":"Good day.","left_at":"2026-12-22T21:00:00Z"}`},
 	{kind: "noticed_omen", payload: `{"kind":"sour_milk","text":"found the milk turned sour"}`},
 	{kind: "placed_ward", payload: `{"item":"horseshoe","text":"nailed a horseshoe over the door"}`},
+	{kind: "collected", payload: `{"payer":"the town","amount":8,"for":"your wage as constable","town_wage":true}`},
 
 	{kind: "enter_huddle", payload: `{}`, leftOut: true},
 	{kind: "offered", payload: `{"seller":"Hannah","amount":4}`, leftOut: true},
@@ -50,7 +51,6 @@ var engineKinds = []struct {
 	{kind: "repairing", payload: `{"business":"the Tavern"}`, leftOut: true},
 	{kind: "closed_early", payload: `{"structure":"the Tavern"}`, leftOut: true},
 	{kind: "refunded", payload: `{"recipient":"Hannah","amount":4}`, leftOut: true},
-	{kind: "collected", payload: `{"payer":"the town","amount":8,"for":"your wage as constable"}`, leftOut: true},
 	{kind: "left_note", payload: `{"recipient":"Hannah","text":"Good day."}`, leftOut: true},
 	{kind: "pc_slept", payload: `{"room":"common"}`, leftOut: true},
 	{kind: "pc_woke", payload: `{"reason":"rested"}`, leftOut: true},
