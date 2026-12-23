@@ -4,8 +4,8 @@ name: Release
 # mail-send for every platform, with one checksums.txt (.goreleaser.yml).
 # Every file in checksums.txt gets a signed build provenance attestation.
 # The workflow leaves the release as a draft: nothing here can publish it.
-# scripts/sign-release.sh, run on Jeff's machine with the release signing key
-# (which GitHub never holds), rebuilds every binary from the tagged commit,
+# scripts/sign-release.sh, run on Jeff's machine with a release key (which
+# GitHub never holds), rebuilds every binary from the tagged commit,
 # and only if CI's binaries are byte-identical signs checksums.txt, uploads
 # checksums.txt.sig and publishes the release. The clients' self-update installs only a release
 # whose checksums.txt.sig verifies (LLM-1297), so a stolen token or a
@@ -23,8 +23,31 @@ permissions:
   contents: read
 
 jobs:
+  # The self-update's tests, on the tagged commit. They include the check
+  # that every release key built into the tools is a real one
+  # (TestReleaseKeysAreTheRealOnes), so a build with a placeholder, a test
+  # key or a damaged key file gets no release. A job of its own, with a
+  # read-only token, because tests run code and the job below can write.
+  test:
+    name: Self-update tests and release keys
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/client/go.mod
+          cache: false
+
+      - name: Test
+        working-directory: go/client
+        run: go test -count=1 ./internal/selfupdate/
+
   release:
     name: Build and Release
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -108,7 +131,7 @@ jobs:
         with:
           subject-checksums: dist/checksums.txt
 
-      # Publishing is not done here. It needs the release signing key,
+      # Publishing is not done here. It needs a release key's private half,
       # which only Jeff's machine has (README, "Releases and updates").
       - name: Leave the release as a draft for signing
         if: steps.existing.outputs.published != 'true'

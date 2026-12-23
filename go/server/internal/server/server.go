@@ -31,6 +31,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/privacy"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/providers"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/registration"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/releasekeys"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/simapi"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/syserrors"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/system"
@@ -287,6 +288,8 @@ func Handler(s *Services) http.Handler {
 	}).Register(top)
 	// GET /privacy, the operator's privacy policy from config (LLM-1021).
 	(&privacy.Routes{Config: s.Config, Log: s.Log}).Register(top)
+	// GET /release-keys, the fingerprints of the release keys (LLM-1406).
+	releasekeys.Register(top)
 
 	// The top level is decided on the raw path, as Express matches app.get
 	// and app.use mounts: "/%76%31/x" is not under /v1 and "/%68ealth" is

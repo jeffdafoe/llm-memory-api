@@ -8,11 +8,13 @@
 //
 // Before anything is downloaded or replaced, the release's checksums.txt
 // (written by GoReleaser, see .goreleaser.yml) must carry a valid Ed25519
-// signature, checksums.txt.sig, made with the release signing key. That key
-// is kept off GitHub (scripts/sign-release.sh signs each release on Jeff's
-// machine); its public half is built into the binary (release-ed25519.pub).
-// So a stolen GitHub token or a compromised workflow can publish a release,
-// but not one that the tools install. Then the downloaded archive's SHA-256
+// signature, checksums.txt.sig, made with one of the release keys: the
+// signing key, or the backup key that takes over when the signing key is
+// lost or stolen. Both are kept off GitHub (scripts/sign-release.sh signs
+// each release on Jeff's machine); their public halves are built into the
+// binary (releaseKeys). So a stolen GitHub token or a compromised workflow
+// can publish a release, but not one that the tools install. Then the
+// downloaded archive's SHA-256
 // must match its entry in the signed checksums.txt. A release with no
 // signature, a signature that does not verify, no checksums.txt, no entry
 // for the archive, or a different digest is not applied: the error is
@@ -30,7 +32,7 @@ import (
     "crypto/ed25519"
     "crypto/sha256"
     "crypto/x509"
-    _ "embed" // enables the //go:embed directive below
+    "embed"
     "encoding/hex"
     "encoding/json"
     "encoding/pem"
@@ -76,23 +78,57 @@ const (
     maxSignatureSize = 1024
 )
 
-// embeddedReleasePublicKey is the public half of the release signing key,
-// a PEM "PUBLIC KEY" block (the file release-ed25519.pub next to this one).
-// //go:embed copies the file into the binary at build time.
+// releaseKeyFiles holds the public halves of the release keys, each a PEM
+// "PUBLIC KEY" block in a file next to this one. //go:embed copies every
+// file that matches the pattern into the binary at build time.
 //
-//go:embed release-ed25519.pub
-var embeddedReleasePublicKey []byte
+//   - release-ed25519.pub is the signing key.
+//   - release-ed25519-backup.pub is the backup key. Its private half is kept
+//     apart from the signing key and signs only when that key is lost or
+//     stolen (README, "Change or replace a release key").
+//
+// scripts/sign-release.sh uses the same pattern, so the updater and the
+// script cannot disagree about which keys are trusted. A stray file with
+// such a name would be trusted too; TestReleaseKeysAreTheRealOnes names the
+// files that may be here.
+//
+//go:embed release-ed25519*.pub
+var releaseKeyFiles embed.FS
+
+// releaseKey is one entry of the trust set: a public key file and its bytes.
+type releaseKey struct {
+    file string
+    pem  []byte
+}
+
+// releaseKeys is the trust set: a release signed by any one of these keys
+// is accepted. It is fixed when the binary is built; no flag, environment
+// variable or file on disk adds a key. The tests replace this list with keys
+// they make themselves; production code never changes it.
+var releaseKeys = readReleaseKeys()
+
+// readReleaseKeys lists the embedded key files. Reading an embedded file
+// cannot fail in practice; if it did, the key would be missing from the set,
+// so nothing extra is trusted.
+func readReleaseKeys() []releaseKey {
+    var keys []releaseKey
+    entries, _ := releaseKeyFiles.ReadDir(".")
+    for _, entry := range entries {
+        if data, err := releaseKeyFiles.ReadFile(entry.Name()); err == nil {
+            keys = append(keys, releaseKey{entry.Name(), data})
+        }
+    }
+    return keys
+}
 
 // These package-level variables are seams for the tests in
 // selfupdate_test.go: the tests point apiBaseURL at a local fake server,
 // swap replaceExecutable for a stub so the test binary is never
-// overwritten, capture output, and verify signatures with a throwaway key
-// instead of the release key. Production code never changes them.
+// overwritten, and capture output. Production code never changes them.
 var (
-    apiBaseURL          = "https://api.github.com"
-    replaceExecutable   = replaceBinary
-    output              = io.Writer(os.Stderr)
-    releasePublicKeyPEM = embeddedReleasePublicKey
+    apiBaseURL        = "https://api.github.com"
+    replaceExecutable = replaceBinary
+    output            = io.Writer(os.Stderr)
 )
 
 // releaseResponse is the subset of the GitHub Releases API response we need.
@@ -377,20 +413,36 @@ func fetchSmallAsset(client *http.Client, url, name string, limit int) ([]byte, 
 }
 
 // verifyChecksumsSignature checks that signature is a valid Ed25519
-// signature, by the release signing key, over the exact bytes of
+// signature, by one of the release keys, over the exact bytes of
 // checksums.txt.
+//
+// A key file that does not parse is never trusted, but it does not stop the
+// other key: a client that refused everything because of one damaged file
+// could not be repaired by an update. TestReleaseKeysAreTheRealOnes stops
+// such a file before it ships.
 func verifyChecksumsSignature(checksums, signature []byte) error {
-    key, err := parseReleasePublicKey(releasePublicKeyPEM)
-    if err != nil {
-        return err
-    }
     if len(signature) != ed25519.SignatureSize {
         return fmt.Errorf("%s is %d bytes; an Ed25519 signature is %d", signatureAssetName, len(signature), ed25519.SignatureSize)
     }
-    if !ed25519.Verify(key, checksums, signature) {
-        return fmt.Errorf("%s does not verify %s with the release signing key", signatureAssetName, checksumsAssetName)
+    var unusable []string
+    for _, trusted := range releaseKeys {
+        key, err := parseReleasePublicKey(trusted.pem)
+        if err != nil {
+            unusable = append(unusable, fmt.Sprintf("%s: %s", trusted.file, err))
+            continue
+        }
+        if ed25519.Verify(key, checksums, signature) {
+            return nil
+        }
     }
-    return nil
+    if len(unusable) == len(releaseKeys) {
+        return fmt.Errorf("this build has no usable release key (%s)", strings.Join(unusable, "; "))
+    }
+    reason := fmt.Sprintf("%s does not verify %s with any release key this version trusts", signatureAssetName, checksumsAssetName)
+    if len(unusable) > 0 {
+        reason += fmt.Sprintf(" (unusable: %s)", strings.Join(unusable, "; "))
+    }
+    return errors.New(reason)
 }
 
 // parseReleasePublicKey decodes a PEM "PUBLIC KEY" block (the format
@@ -398,17 +450,17 @@ func verifyChecksumsSignature(checksums, signature []byte) error {
 func parseReleasePublicKey(pemBytes []byte) (ed25519.PublicKey, error) {
     block, _ := pem.Decode(pemBytes)
     if block == nil || block.Type != "PUBLIC KEY" {
-        return nil, errors.New("release signing key is not a PEM public key")
+        return nil, errors.New("not a PEM public key")
     }
     key, err := x509.ParsePKIXPublicKey(block.Bytes)
     if err != nil {
-        return nil, fmt.Errorf("release signing key: %w", err)
+        return nil, fmt.Errorf("not a public key: %w", err)
     }
     // ParsePKIXPublicKey returns `any`; the type assertion with ", ok"
     // checks the key's type without panicking when it is another kind.
     edKey, ok := key.(ed25519.PublicKey)
     if !ok {
-        return nil, fmt.Errorf("release signing key is a %T, not an Ed25519 key", key)
+        return nil, fmt.Errorf("a %T, not an Ed25519 key", key)
     }
     return edKey, nil
 }

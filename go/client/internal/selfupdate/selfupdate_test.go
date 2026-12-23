@@ -6,7 +6,7 @@ package selfupdate
 // checksums.txt and checksums.txt.sig. The package-level seams in
 // selfupdate.go point the code at that server, stub out the final binary
 // swap, so the test binary on disk is never touched, and replace the
-// release signing key with a throwaway key that each test generates.
+// release keys with throwaway keys that each test generates.
 
 import (
     "archive/tar"
@@ -62,10 +62,12 @@ type fakeRelease struct {
     // (the asset is still listed in the release).
     signatureStatus int
     // signature, when set, makes the signature that is served, from the
-    // key the updater trusts in this test and the checksums.txt bytes that
-    // are served. The default signs those bytes with that key: a validly
-    // signed release.
+    // signing key the updater trusts in this test and the checksums.txt
+    // bytes that are served. The default signs those bytes with that key: a
+    // validly signed release.
     signature func(trusted ed25519.PrivateKey, checksums []byte) []byte
+    // signedByBackup signs checksums.txt with the backup key instead.
+    signedByBackup bool
 }
 
 // replaceCall records what the update tried to install.
@@ -82,6 +84,9 @@ type fakeGitHub struct {
     replaced        *replaceCall
     archiveRequests atomic.Int32
     latestRequests  atomic.Int32
+    // signingKey and backupKey are the two keys the updater trusts in this
+    // test.
+    signingKey, backupKey ed25519.PrivateKey
 }
 
 // newSigningKey generates a throwaway Ed25519 key pair and returns the
@@ -112,10 +117,15 @@ func startFakeGitHub(t *testing.T, archiveName string, release fakeRelease) *fak
     t.Cleanup(server.Close)
     fake.url = server.URL
 
-    // The updater trusts this key for the length of the test.
+    // The updater trusts these two keys for the length of the test.
     trustedKey, trustedKeyPEM := newSigningKey(t)
+    var backupKeyPEM []byte
+    fake.backupKey, backupKeyPEM = newSigningKey(t)
+    fake.signingKey = trustedKey
     var signature []byte
-    if release.signature != nil {
+    if release.signedByBackup {
+        signature = ed25519.Sign(fake.backupKey, release.checksums)
+    } else if release.signature != nil {
         signature = release.signature(trustedKey, release.checksums)
     } else {
         signature = ed25519.Sign(trustedKey, release.checksums)
@@ -163,14 +173,14 @@ func startFakeGitHub(t *testing.T, archiveName string, release fakeRelease) *fak
         w.Write(signature)
     })
 
-    savedBase, savedReplace, savedOutput, savedVersion, savedKey := apiBaseURL, replaceExecutable, output, Version, releasePublicKeyPEM
+    savedBase, savedReplace, savedOutput, savedVersion, savedKeys := apiBaseURL, replaceExecutable, output, Version, releaseKeys
     t.Cleanup(func() {
-        apiBaseURL, replaceExecutable, output, Version, releasePublicKeyPEM = savedBase, savedReplace, savedOutput, savedVersion, savedKey
+        apiBaseURL, replaceExecutable, output, Version, releaseKeys = savedBase, savedReplace, savedOutput, savedVersion, savedKeys
     })
     apiBaseURL = server.URL
     output = &fake.out
     Version = testOldVersion
-    releasePublicKeyPEM = trustedKeyPEM
+    releaseKeys = []releaseKey{{"signing.pub", trustedKeyPEM}, {"backup.pub", backupKeyPEM}}
     replaceExecutable = func(binaryName string, data []byte) error {
         fake.replaced = &replaceCall{binaryName: binaryName, data: data}
         return nil
@@ -406,7 +416,7 @@ func TestCheckRejectsSignatureByAnotherKey(t *testing.T) {
 
     Check(testBinary)
 
-    assertNotReplaced(t, fake, "checksums.txt.sig does not verify checksums.txt with the release signing key")
+    assertNotReplaced(t, fake, "checksums.txt.sig does not verify checksums.txt with any release key this version trusts")
     assertNoArchiveRequest(t, fake)
 }
 
@@ -510,32 +520,184 @@ func TestCheckRejectsSignedChecksumsOfAnotherProduct(t *testing.T) {
     assertNoArchiveRequest(t, fake)
 }
 
-// A broken verifying key fails closed: nothing is installed.
-func TestCheckRejectsWhenTheVerifyingKeyIsUnusable(t *testing.T) {
+// The backup key is as good as the signing key: this is the release that
+// replaces a lost or stolen signing key.
+func TestCheckInstallsReleaseSignedByTheBackupKey(t *testing.T) {
     archiveName, release := signedRelease(t)
+    release.signedByBackup = true
     fake := startFakeGitHub(t, archiveName, release)
-    releasePublicKeyPEM = []byte("not a key")
 
     Check(testBinary)
 
-    assertNotReplaced(t, fake, "release signing key is not a PEM public key")
-    assertNoArchiveRequest(t, fake)
+    if fake.replaced == nil || string(fake.replaced.data) != testBinaryBytes {
+        t.Fatalf("binary was not replaced; output:\n%s", &fake.out)
+    }
 }
 
-// The key built into the binary is the release signing key, whose raw
-// public key is K3Q1/t0k...dDc= (the ticket LLM-1297 and the README give
-// the same value). A change to release-ed25519.pub fails here.
-func TestEmbeddedReleaseKeyIsTheReleaseSigningKey(t *testing.T) {
-    if !bytes.Equal(releasePublicKeyPEM, embeddedReleasePublicKey) {
-        t.Fatal("releasePublicKeyPEM is not the embedded key outside a test")
+// A signature with one changed bit, by either trusted key, is refused.
+func TestCheckRejectsDamagedSignature(t *testing.T) {
+    for _, byBackup := range []bool{false, true} {
+        t.Run(fmt.Sprintf("backup=%v", byBackup), func(t *testing.T) {
+            archiveName, release := signedRelease(t)
+            fake := startFakeGitHub(t, archiveName, release)
+            // Damage every byte in turn, against the real verify function.
+            for i := 0; i < ed25519.SignatureSize; i++ {
+                key := fake.signingKey
+                if byBackup {
+                    key = fake.backupKey
+                }
+                signature := ed25519.Sign(key, release.checksums)
+                signature[i] ^= 1
+                if err := verifyChecksumsSignature(release.checksums, signature); err == nil {
+                    t.Fatalf("a signature with byte %d changed was accepted", i)
+                }
+            }
+        })
     }
-    key, err := parseReleasePublicKey(embeddedReleasePublicKey)
+}
+
+// A trusted key's signature is good only for the checksums.txt it was made
+// over: the signature of another release is refused, by either key.
+func TestCheckRejectsSignatureOfAnotherRelease(t *testing.T) {
+    archiveName, release := signedRelease(t)
+    other := []byte(strings.Repeat("cd", 32) + "  " + buildAssetName(testBinary, "1.0.5") + "\n")
+    release.signature = func(trusted ed25519.PrivateKey, _ []byte) []byte {
+        return ed25519.Sign(trusted, other)
+    }
+    fake := startFakeGitHub(t, archiveName, release)
+
+    Check(testBinary)
+
+    assertNotReplaced(t, fake, "does not verify")
+    assertNoArchiveRequest(t, fake)
+    if err := verifyChecksumsSignature(release.checksums, ed25519.Sign(fake.backupKey, other)); err == nil {
+        t.Fatal("the backup key's signature of another release was accepted")
+    }
+}
+
+// unusableKeyFiles are key files that must never be trusted, and must not
+// stop the good key next to them.
+func unusableKeyFiles(t *testing.T) map[string][]byte {
+    t.Helper()
+    _, good := newSigningKey(t)
+    return map[string][]byte{
+        "empty":       {},
+        "placeholder": []byte("NOT A KEY. The backup key goes here.\n"),
+        "truncated":   good[:len(good)/2],
+        "changed":     bytes.Replace(good, []byte("MCow"), []byte("MCox"), 1),
+    }
+}
+
+func TestCheckWithOneUnusableKeyFile(t *testing.T) {
+    for label, bad := range unusableKeyFiles(t) {
+        t.Run(label+", good key signs", func(t *testing.T) {
+            archiveName, release := signedRelease(t)
+            fake := startFakeGitHub(t, archiveName, release)
+            // Bad entry first, so the loop has to go past it.
+            releaseKeys = []releaseKey{{"bad.pub", bad}, releaseKeys[0]}
+
+            Check(testBinary)
+
+            if fake.replaced == nil {
+                t.Fatalf("binary was not replaced; output:\n%s", &fake.out)
+            }
+        })
+        t.Run(label+", another key signs", func(t *testing.T) {
+            archiveName, release := signedRelease(t)
+            release.signedByBackup = true
+            fake := startFakeGitHub(t, archiveName, release)
+            releaseKeys = []releaseKey{releaseKeys[0], {"bad.pub", bad}}
+
+            Check(testBinary)
+
+            assertNotReplaced(t, fake, "with any release key this version trusts (unusable: bad.pub: ")
+            assertNoArchiveRequest(t, fake)
+        })
+    }
+}
+
+// With no usable key at all, nothing is installed.
+func TestCheckRejectsWhenNoKeyIsUsable(t *testing.T) {
+    for label, keys := range map[string][]releaseKey{
+        "two bad files": {{"a.pub", []byte("not a key")}, {"b.pub", nil}},
+        "empty set":     {},
+    } {
+        t.Run(label, func(t *testing.T) {
+            archiveName, release := signedRelease(t)
+            fake := startFakeGitHub(t, archiveName, release)
+            releaseKeys = keys
+
+            Check(testBinary)
+
+            assertNotReplaced(t, fake, "this build has no usable release key")
+            assertNoArchiveRequest(t, fake)
+        })
+    }
+}
+
+// The fingerprints of the release keys: the raw 32-byte public key in
+// base64. They are written here a second time on purpose. A key file that
+// changes without a change here fails the test below.
+//
+// The maintainer makes the backup key and nobody else sees its private half.
+// Take its fingerprint from the maintainer, not from the key file.
+const (
+    signingKeyFingerprint = "K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc="
+    backupKeyFingerprint  = "ewkcNYKazqLkemunSTVSHL5ESd857a2zEesBQeS+nRM="
+)
+
+// This is the release check: CI and release.yml run it, so nothing merges
+// or ships while a key file is damaged, holds a placeholder or a test key,
+// is not the key named above, or is not named here at all. It also checks
+// that the README gives each file the same fingerprint.
+func TestReleaseKeysAreTheRealOnes(t *testing.T) {
+    want := map[string]string{
+        "release-ed25519.pub":        signingKeyFingerprint,
+        "release-ed25519-backup.pub": backupKeyFingerprint,
+    }
+    readme, err := os.ReadFile("../../../../README.md")
     if err != nil {
         t.Fatal(err)
     }
-    const want = "K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc="
-    if got := base64.StdEncoding.EncodeToString(key); got != want {
-        t.Fatalf("embedded release key is %s, want %s", got, want)
+    if len(releaseKeys) != len(want) {
+        t.Errorf("the trust set has %d keys, want %d", len(releaseKeys), len(want))
+    }
+    seen := map[string]bool{}
+    for _, key := range releaseKeys {
+        fingerprint, known := want[key.file]
+        if !known {
+            t.Errorf("%s is trusted, but this test does not name it", key.file)
+            continue
+        }
+        if fingerprint == "" {
+            t.Errorf("%s: the real key is not in yet. Put its public half in the file, and the fingerprint the maintainer gives in this test, the README and the server's /release-keys page", key.file)
+            continue
+        }
+        raw, err := base64.StdEncoding.DecodeString(fingerprint)
+        if err != nil || len(raw) != ed25519.PublicKeySize {
+            t.Errorf("%s: %q is not a fingerprint (32 bytes in base64)", key.file, fingerprint)
+            continue
+        }
+        if seen[fingerprint] {
+            t.Errorf("%s: the same key twice; the backup must be another key", key.file)
+        }
+        seen[fingerprint] = true
+        // The whole file is compared, not only the key in it, so nothing
+        // else can hide in a key file.
+        der, err := x509.MarshalPKIXPublicKey(ed25519.PublicKey(raw))
+        if err != nil {
+            t.Fatal(err)
+        }
+        file := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+        if !bytes.Equal(key.pem, file) {
+            t.Errorf("%s does not hold the key %s; it must be exactly:\n%s", key.file, fingerprint, file)
+        }
+        if row := "| `" + key.file + "` | `" + fingerprint + "` |"; !bytes.Contains(readme, []byte(row)) {
+            t.Errorf("README.md has no table row with %s", row)
+        }
+        if n := bytes.Count(readme, []byte("| `"+key.file+"` |")); n != 1 {
+            t.Errorf("README.md has %d table rows for %s, want 1", n, key.file)
+        }
     }
 }
 
@@ -559,7 +721,7 @@ func TestParseReleasePublicKeyRejectsOtherKeys(t *testing.T) {
     }{
         {"not PEM", []byte("K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc="), "not a PEM public key"},
         {"another block type", pem.EncodeToMemory(privateBlock), "not a PEM public key"},
-        {"not a PKIX key", pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("junk")}), "release signing key:"},
+        {"not a PKIX key", pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("junk")}), "not a public key:"},
         {"an ECDSA key", pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: ecdsaDER}), "not an Ed25519 key"},
     }
     for _, tc := range tests {
