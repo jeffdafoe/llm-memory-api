@@ -1,0 +1,99 @@
+name: Dependabot queue
+
+# Updates one waiting Dependabot PR after each push to main (LLM-1500). main's
+# ruleset is strict, so each merge puts the other waiting PRs behind, and
+# nothing else updates them. The rules live in .github/scripts/dependabot-queue.sh.
+#
+# The schedule is for a queue that stops with no push to main: the updated PR
+# failed a check, or Dependabot closed it because another merge made it useless.
+#
+# A pull request that edits these files, and a manual run on another branch,
+# only look. The job that writes runs on main alone.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '41 */3 * * *'
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/dependabot-queue.yml
+      - .github/scripts/dependabot-queue.sh
+
+permissions:
+  contents: read
+
+# Two runs at once could update two PRs. A waiting run is replaced by a newer
+# one, which sees everything the older one would have seen. The group is per
+# branch, so that a pull request's run cannot replace one on main.
+concurrency:
+  group: dependabot-queue-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Look for a waiting PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Read only. checks and statuses are for the result of a PR's checks.
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+    outputs:
+      waiting: ${{ steps.look.outputs.waiting }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Look
+        id: look
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/dependabot-queue.sh check
+
+  # A job of its own, so that the app's key is read only when a PR waits.
+  update:
+    name: Update one PR
+    needs: check
+    if: github.ref == 'refs/heads/main' && needs.check.outputs.waiting == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # The key is a secret of this environment, and the environment accepts only
+    # runs on main. As a plain Actions secret, a workflow on any pushed branch
+    # could read it. The environment must keep "Selected branches: main":
+    # "Protected branches only" looks at classic branch protection, which this
+    # repository does not use, and would then let every branch in.
+    environment:
+      name: dependabot-queue
+      deployment: false
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The app, not GITHUB_TOKEN: GitHub holds the checks of a push made with
+      # GITHUB_TOKEN until a person approves them. This token can write contents
+      # of this repository and nothing else, and is revoked when the job ends.
+      - name: Mint a GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.DEPENDABOT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DEPENDABOT_APP_KEY }}
+          permission-contents: write
+
+      - name: Update
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MERGE_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: bash .github/scripts/dependabot-queue.sh update
