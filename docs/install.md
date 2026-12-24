@@ -5,6 +5,7 @@ This page tells you how to put llm-memory on your own server and keep it running
 ## What you need
 
 - **A server** with Debian or Ubuntu, amd64 or arm64, that you can use as root. 2 GB of memory is enough. The PostgreSQL settings the install writes are sized for that much. If the server has no swap, the install adds a 2 GB swap file.
+- **A user who can use `sudo`, with an SSH key, and SSH on port 22.** The install turns off SSH logins as `root`, and on most servers also SSH logins with a password. Its firewall opens only ports 22, 80 and 443. Before you start, log in with the key in a second window and check that `sudo` works. If you do not, you can lock yourself out.
 - **A host name** for the server, for example `memory.example.com`. Before you install, point DNS for **both** `memory.example.com` and `www.memory.example.com` at the server. The first certificate covers both names, and the install fails if one of them does not resolve.
 - **Ports 80 and 443** open to the internet. Let's Encrypt uses port 80 to check that you control the host name.
 - **An OpenAI API key.** The server uses it for embeddings (`text-embedding-3-small`), which search needs. Keys for the virtual agents' model providers are a separate thing: you add them later in the admin dashboard.
@@ -23,9 +24,11 @@ Before it installs a build, the deploy checks the build's checksum and its signe
 
 ## First install
 
-On the server, as root:
+On the server:
 
 ```bash
+sudo apt update
+sudo apt install -y curl
 curl -sSL https://raw.githubusercontent.com/jeffdafoe/llm-memory-api/main/install.sh -o /tmp/install.sh
 sudo bash /tmp/install.sh server-vX.Y.Z
 ```
