@@ -4,6 +4,9 @@
     update_cache: yes
     cache_valid_time: 3600
 
+# rsync is for the synchronize tasks and unzip for the client tools' .zip files
+# (roles/memory-api). cron and logrotate are on a standard Debian, but not on
+# every minimal image, and the roles add cron jobs and logrotate files.
 - name: Install base packages
   apt:
     name:
@@ -17,6 +20,10 @@
       - acl
       - ufw
       - fail2ban
+      - rsync
+      - unzip
+      - cron
+      - logrotate
     state: present
 
 # --- Firewall (UFW) ---
