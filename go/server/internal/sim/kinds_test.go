@@ -47,6 +47,7 @@ var engineKinds = []struct {
 	{kind: "declined", payload: `{"buyer":"Hannah"}`, leftOut: true},
 	{kind: "countered", payload: `{"buyer":"Hannah","amount":4}`, leftOut: true},
 	{kind: "gathered", payload: `{"item":"water","qty":20,"source":"Well"}`, leftOut: true},
+	{kind: "produced", payload: `{"item":"porridge","qty":9,"inputs":[{"item":"flour","qty":2}],"boosters":[{"item":"salt","qty":1}],"bonus":[{"cause":"salt","qty":3}]}`, leftOut: true},
 	{kind: "stayed_open", payload: `{"reason":"custom is good"}`, leftOut: true},
 	{kind: "repairing", payload: `{"business":"the Tavern"}`, leftOut: true},
 	{kind: "closed_early", payload: `{"structure":"the Tavern"}`, leftOut: true},

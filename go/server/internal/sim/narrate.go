@@ -681,6 +681,10 @@ func NarrateEvent(event *jsutil.Object, unmapped *UnmappedKinds) (string, error)
 	// shop, closing up early.
 	case "gathered", "stayed_open", "repairing", "closed_early":
 		return "", nil
+	// A finished batch and the materials it used (salem LLM-1538): the record is for the
+	// court. Villagers do not read it, also not in the salem engine's own prompts.
+	case "produced":
+		return "", nil
 	// The seller's refund for an order that lapsed: his order_lapsed or
 	// booking_lapsed row tells it in words.
 	case "refunded":
