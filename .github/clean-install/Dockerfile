@@ -11,7 +11,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends openssl pebble
 RUN openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=pebble \
         -addext subjectAltName=DNS:pebble -keyout /etc/pebble.key -out /etc/pebble.crt
 COPY pebble.json /etc/pebble.json
-ENV PEBBLE_VA_NOSLEEP=1
+# Without these it waits and fails now and then on purpose, to test clients.
+ENV PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0
 CMD ["pebble", "-config", "/etc/pebble.json"]
 
 # The new server. Docker's Debian image has no init system and leaves out

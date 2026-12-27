@@ -127,6 +127,8 @@ jobs:
           echo "ADMIN_PASSWORD=$admin_password" >> "$GITHUB_ENV"
           docker cp -q "$RUNNER_TEMP/origin.git" server:/srv/origin.git
           docker cp -q "$RUNNER_TEMP/checkout" server:/opt/llm-memory-api
+          # git refuses a repository that belongs to another user.
+          docker exec server chown -R root:root /srv/origin.git /opt/llm-memory-api
           put() { docker exec -i server sh -c 'umask 077; mkdir -p "$(dirname "$1")"; cat > "$1"' sh "$1"; }
           put /opt/llm-memory-api/infrastructure/local-secrets.yml <<YAML
           server_names: "$SITE"
