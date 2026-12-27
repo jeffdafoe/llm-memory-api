@@ -24,8 +24,9 @@ site() {
 }
 
 # The server needs a moment after a restart. nginx answers 502 until then.
-site /health --retry 30 --retry-delay 1 --retry-all-errors
-echo
+health=$(site /health --retry 30 --retry-delay 1 --retry-all-errors)
+[ "$(jq -r .status <<< "$health")" = ok ] || fail "/health answers: $health"
+echo "/health answers ok"
 
 # The password goes through stdin, never on a command line.
 token=$(jq -n '{username: "ci-admin", password: env.ADMIN_PASSWORD}' \
