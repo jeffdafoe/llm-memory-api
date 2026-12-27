@@ -1,0 +1,176 @@
+name: Clean Install
+
+# Runs the real install.sh on a clean Debian 13, then deploy.sh on top of it
+# (LLM-1560). Our own server was set up long ago and its deploys run deploy.yml
+# only, so a fault in setup.yml does not show there. The job "Fresh Install" in
+# ci.yml covers the database baseline and the server's start, not the install.
+#
+# The server is a container with systemd, not the runner: the runner's image
+# has many packages, so one that the install forgets would not show.
+#
+# What it does not cover: the questions (the answers are in local-secrets.yml
+# already), changes to the server or the admin UI (they come from the newest
+# published build), the swap file (the container shows the runner's swap) and
+# arm64.
+#
+# Not a required check: it depends on Debian's, PostgreSQL's and GitHub's
+# servers.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - infrastructure/**
+      - install.sh
+      - deploy.sh
+      - reinstall.sh
+      - migrations/schema.sql
+      - migrations/seed.sql
+      - .github/clean-install/**
+      - .github/workflows/clean-install.yml
+  workflow_dispatch:
+
+# A pull request from a fork runs its own code here, as root on the runner: the
+# container is privileged, so it is no wall. That is safe only because the
+# runner is a machine of GitHub's that is thrown away after the job, the job
+# has no secrets, and its token can only read what is public. Keep it that way:
+# no self-hosted runner, no secrets, no other permissions, and nothing that
+# another job uses.
+permissions:
+  contents: read
+  attestations: read
+
+concurrency:
+  group: clean-install-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  clean-install:
+    name: Clean Debian 13 Install
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SITE: memory.test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # The install takes only a published build whose signed provenance names
+      # the commit that is checked out, and a pull request has no build. So the
+      # server checks out the newest commit of main that has one, and
+      # "git replace" makes git read the files of the pull request for it:
+      # HEAD keeps that commit's ID, and the check of the build stays as it is.
+      # deploy.sh resets to origin/main, so files that were only copied over the
+      # checkout would be gone by then. These stay.
+      - name: Put the files under test on a commit that has a build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tags=$(gh release list --exclude-drafts --limit 100 --json tagName,createdAt \
+              --jq '[.[] | select(.tagName | startswith("build-"))] | sort_by(.createdAt) | reverse | .[].tagName')
+          built=
+          for tag in $tags; do
+              if git merge-base --is-ancestor "${tag#build-}" HEAD; then
+                  built=${tag#build-}
+                  break
+              fi
+          done
+          test -n "$built" || { echo "no published build of a commit in this branch"; exit 1; }
+          echo "Build: $built. Files: $GITHUB_SHA."
+          files=$(git -c user.name=ci -c user.email=ci@example.com \
+              commit-tree -m "The files under test" 'HEAD^{tree}')
+          git replace "$built" "$files"
+
+          # What GitHub is for a real server.
+          git init -q --bare -b main "$RUNNER_TEMP/origin.git"
+          git push -q "$RUNNER_TEMP/origin.git" "$built:refs/heads/main" 'refs/replace/*:refs/replace/*'
+          # The server's checkout, made here because the server has no git yet.
+          git clone -q "$RUNNER_TEMP/origin.git" "$RUNNER_TEMP/checkout"
+          cd "$RUNNER_TEMP/checkout"
+          git fetch -q origin 'refs/replace/*:refs/replace/*'
+          git reset -q --hard origin/main
+          git remote set-url origin /srv/origin.git
+
+      # --privileged, because systemd, the firewall and sysctl need it. The
+      # network's DNS answers for the site's two names, also to Pebble.
+      - name: Start the server and Pebble
+        run: |
+          set -euo pipefail
+          docker build -q --target pebble -t pebble .github/clean-install
+          docker build -q --target server -t server .github/clean-install
+          docker network create site
+          docker run -d --name pebble --network site pebble
+          docker run -d --name server --hostname server --network site \
+              --network-alias "$SITE" --network-alias "www.$SITE" \
+              --privileged --cgroupns private --tmpfs /run --tmpfs /run/lock server
+          timeout 60 bash -c 'until docker exec server systemctl is-system-running 2>/dev/null | grep -E "running|degraded"; do sleep 1; done'
+          for command in git ansible curl rsync unzip; do
+              if docker exec server which "$command"; then
+                  echo "the server is not clean: it has $command"
+                  exit 1
+              fi
+          done
+
+      # The passwords are made here and live as long as the job. The token only
+      # lifts GitHub's limit of 60 anonymous requests an hour for each address,
+      # which runners share: Ansible reads it from .netrc, and verify-build.sh
+      # from GH_TOKEN.
+      - name: Write the server's settings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          admin_password=$(openssl rand -hex 16)
+          database_password=$(openssl rand -hex 16)
+          echo "::add-mask::$admin_password"
+          echo "::add-mask::$database_password"
+          echo "ADMIN_PASSWORD=$admin_password" >> "$GITHUB_ENV"
+          docker cp -q "$RUNNER_TEMP/origin.git" server:/srv/origin.git
+          docker cp -q "$RUNNER_TEMP/checkout" server:/opt/llm-memory-api
+          # git refuses a repository that belongs to another user.
+          docker exec server chown -R root:root /srv/origin.git /opt/llm-memory-api
+          put() { docker exec -i server sh -c 'umask 077; mkdir -p "$(dirname "$1")"; cat > "$1"' sh "$1"; }
+          put /opt/llm-memory-api/infrastructure/local-secrets.yml <<YAML
+          server_names: "$SITE"
+          certbot_email: "ci@example.com"
+          database_password: "$database_password"
+          openai_api_key: ""
+          admin_username: "ci-admin"
+          admin_password: "$admin_password"
+          public_domains: []
+          memory_api_release: ""
+          YAML
+          put /root/.config/letsencrypt/cli.ini <<INI
+          server = https://pebble:14000/dir
+          no-verify-ssl = true
+          INI
+          put /root/.netrc <<< "machine api.github.com login x-access-token password $GH_TOKEN"
+
+      - name: Run install.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker exec -e GH_TOKEN server sudo --preserve-env=GH_TOKEN bash /opt/llm-memory-api/install.sh
+
+      # deploy.sh restarts the service, so what the install alone left shows
+      # only here.
+      - name: Check the installed server
+        run: bash .github/clean-install/check.sh
+
+      - name: Run deploy.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker exec -e GH_TOKEN server sudo --preserve-env=GH_TOKEN bash /opt/llm-memory-api/deploy.sh
+
+      - name: Check the server after the deploy
+        run: bash .github/clean-install/check.sh
+
+      - name: Show the logs
+        if: failure()
+        run: |
+          docker exec server systemctl --failed --no-pager || true
+          docker exec server journalctl -u memory-api-go -u nginx --no-pager -n 200 || true
+          docker exec server sh -c 'tail -n 100 /var/log/nginx/*error.log /var/log/letsencrypt/*.log' || true
+          docker logs --tail 100 pebble || true
