@@ -30,9 +30,12 @@ on:
       - .github/workflows/clean-install.yml
   workflow_dispatch:
 
-# Read only, also for a pull request from this repository. A pull request from
-# a fork runs its own code here, and there is nothing to take: no secrets, and
-# a token that can read what is public.
+# A pull request from a fork runs its own code here, as root on the runner: the
+# container is privileged, so it is no wall. That is safe only because the
+# runner is a machine of GitHub's that is thrown away after the job, the job
+# has no secrets, and its token can only read what is public. Keep it that way:
+# no self-hosted runner, no secrets, no other permissions, and nothing that
+# another job uses.
 permissions:
   contents: read
   attestations: read

@@ -37,7 +37,8 @@ templates=$(site /v1/admin/templates/list -H "Authorization: Bearer $token" \
 [ "$templates" -gt 0 ] || fail "the admin reads no templates"
 echo "the admin logged in and read $templates templates"
 
-site /admin/ | grep -i '<script' > /dev/null || fail "/admin/ is not the admin UI"
+page=$(site /admin/)
+[[ "$page" == *"<script"* ]] || fail "/admin/ is not the admin UI"
 
 # After the requests, and with the restarts, so a server that crashes and
 # comes back does not pass.
@@ -48,3 +49,5 @@ restarts=$(docker exec server systemctl show memory-api-go.service -p NRestarts 
 # The server runs the files under test, not those of main.
 [ "$(docker exec server git -C /opt/llm-memory-api rev-parse 'HEAD^{tree}')" = "$(git rev-parse 'HEAD^{tree}')" ] \
     || fail "the server does not have the files under test"
+docker exec server git -C /opt/llm-memory-api diff --quiet HEAD \
+    || fail "files in the server's checkout were changed"
