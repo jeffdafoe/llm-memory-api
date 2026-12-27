@@ -20,6 +20,7 @@
       - acl
       - ufw
       - fail2ban
+      - rsync
       - unzip
       - cron
       - logrotate
