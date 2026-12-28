@@ -76,6 +76,9 @@ type routeDB struct {
 	cursorUpdates      [][]any
 	agentCursorUpdates [][]any
 	notesChunkParams   [][]any
+	visits             func(prefix string) ([][]any, error)
+	marked             []int
+	markErr            error
 	chunkCount         int
 	fallbackCount      int
 }
@@ -106,6 +109,17 @@ func (d *routeDB) route(sql string, args []any) ([][]any, error) {
 		return nil, nil
 	case strings.Contains(sql, "UPDATE agent_configuration SET last_dream_at"):
 		d.agentCursorUpdates = append(d.agentCursorUpdates, args)
+		return nil, nil
+	case strings.Contains(sql, "metadata->>'dreamed_at' IS NULL"):
+		if d.visits == nil {
+			return nil, nil
+		}
+		return d.visits(args[1].(string))
+	case strings.Contains(sql, "jsonb_build_object('dreamed_at'"):
+		if d.markErr != nil {
+			return nil, d.markErr
+		}
+		d.marked = append(d.marked, args[0].(int))
 		return nil, nil
 	case strings.Contains(sql, "AS has_conversations") && d.fallback != nil:
 		d.fallbackCount++

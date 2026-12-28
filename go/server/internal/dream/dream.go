@@ -195,23 +195,23 @@ func truthy(f logger.Fields, key string) bool {
 }
 
 // countFailedActors counts the villagers that failed in a run: an error of
-// their own or a failed chunk; a skipped chunk is not a failure.
+// their own, a failed chunk or a failed visit; a skipped chunk is not a
+// failure.
 func countFailedActors(actorResults []logger.Fields) int {
+	anyFailed := func(r logger.Fields, key string) bool {
+		v, _ := get(r, key)
+		list, _ := v.([]logger.Fields)
+		for _, item := range list {
+			if truthy(item, "error") {
+				return true
+			}
+		}
+		return false
+	}
 	n := 0
 	for _, r := range actorResults {
-		if truthy(r, "error") {
+		if truthy(r, "error") || anyFailed(r, "chunks") || anyFailed(r, "visits") {
 			n++
-			continue
-		}
-		if chunks, ok := get(r, "chunks"); ok {
-			if list, ok := chunks.([]logger.Fields); ok {
-				for _, c := range list {
-					if truthy(c, "error") {
-						n++
-						break
-					}
-				}
-			}
 		}
 	}
 	return n
@@ -487,6 +487,28 @@ func (j *Job) dreamAgent(ctx context.Context, agent *agentRow, found map[string]
 		return true, nil
 	}
 
+	// The days at home, then the visits to other villages. The two do not
+	// depend on each other: a failure of one neither stops nor repeats the
+	// other.
+	skipDelay, err = j.dreamHomeDays(ctx, agent, names, results, lock)
+	if err != nil && abort(ctx, err) {
+		return false, err
+	}
+	visits, visitErr := j.dreamVisits(ctx, agent, names, scope{selfName: agent.name}, lock)
+	if visitErr != nil {
+		return false, visitErr
+	}
+	if len(visits) == 0 || err != nil {
+		return skipDelay, err
+	}
+	attachVisits(*results, visits)
+	return false, nil
+}
+
+// dreamHomeDays dreams the days of a dedicated agent since its cursor, those
+// at home for a villager, and appends the agent's result. skipDelay is as for
+// dreamAgent.
+func (j *Job) dreamHomeDays(ctx context.Context, agent *agentRow, names agentNames, results *[]logger.Fields, lock *runLock) (skipDelay bool, err error) {
 	// An account on the conversation source that never uploads a log
 	// would dream nothing every night; if it keeps notes of its own it
 	// dreams those for this run. The stored source is not changed, so its
@@ -825,6 +847,25 @@ func (j *Job) dreamVillager(ctx context.Context, agent *agentRow, names agentNam
 	}
 	sc := scope{prefix: scopePrefix{value: slugPrefix}, selfName: *row.displayName}
 
+	// As in dreamAgent: the days at home and the visits are apart.
+	skipDelay, err = j.dreamVillagerHomeDays(ctx, agent, names, row, slugPrefix, sc, actorResults, lock)
+	if err != nil && abort(ctx, err) {
+		return false, slugPrefix, err
+	}
+	visits, visitErr := j.dreamVisits(ctx, agent, names, sc, lock)
+	if visitErr != nil {
+		return false, slugPrefix, visitErr
+	}
+	if len(visits) == 0 || err != nil {
+		return skipDelay, slugPrefix, err
+	}
+	attachVisits(*actorResults, visits)
+	return false, slugPrefix, nil
+}
+
+// dreamVillagerHomeDays dreams the days at home of one roster row since its
+// cursor and appends the villager's result.
+func (j *Job) dreamVillagerHomeDays(ctx context.Context, agent *agentRow, names agentNames, row rosterRow, slugPrefix string, sc scope, actorResults *[]logger.Fields, lock *runLock) (skipDelay bool, err error) {
 	// A first run starts at the villager's earliest conversation note, so a
 	// pushed backlog is dreamed rather than skipped.
 	since := row.lastDreamAt
@@ -833,12 +874,12 @@ func (j *Job) dreamVillager(ctx context.Context, agent *agentRow, names agentNam
 		if err := j.DB.QueryRow(ctx, `SELECT MIN(created_at) AS min_created FROM documents
                      WHERE namespace = $1 AND slug LIKE $2 AND deleted_at IS NULL`,
 			agent.name, slugPrefix+"conversations/%").Scan(&minCreated); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return false, slugPrefix, err
+			return false, err
 		}
 		if minCreated == nil {
 			j.log("shared-no-conversations", logger.Fields{{Key: "agent", Value: agent.name}, {Key: "prefix", Value: slugPrefix}})
 			*actorResults = append(*actorResults, logger.Fields{{Key: "prefix", Value: slugPrefix}, {Key: "skipped", Value: true}, {Key: "reason", Value: "no conversation notes"}})
-			return true, slugPrefix, nil
+			return true, nil
 		}
 		start := windowStartIncluding(*minCreated)
 		since = &start
@@ -847,7 +888,7 @@ func (j *Job) dreamVillager(ctx context.Context, agent *agentRow, names agentNam
 	if len(chunks) == 0 {
 		j.log("shared-no-window", logger.Fields{{Key: "agent", Value: agent.name}, {Key: "prefix", Value: slugPrefix}, {Key: "since", Value: jsutil.DateISO(*since)}})
 		*actorResults = append(*actorResults, logger.Fields{{Key: "prefix", Value: slugPrefix}, {Key: "skipped", Value: true}, {Key: "reason", Value: "last_dream_at is in the future"}})
-		return true, slugPrefix, nil
+		return true, nil
 	}
 	j.log("shared-chunks-planned", logger.Fields{
 		{Key: "agent", Value: agent.name}, {Key: "prefix", Value: slugPrefix}, {Key: "count", Value: len(chunks)},
@@ -860,7 +901,7 @@ func (j *Job) dreamVillager(ctx context.Context, agent *agentRow, names agentNam
 		return err
 	}, lock)
 	if err != nil {
-		return false, slugPrefix, err
+		return false, err
 	}
 	completed := 0
 	for _, r := range chunkResults {
@@ -872,7 +913,7 @@ func (j *Job) dreamVillager(ctx context.Context, agent *agentRow, names agentNam
 		{Key: "prefix", Value: slugPrefix}, {Key: "plannedChunks", Value: len(chunks)},
 		{Key: "completedChunks", Value: completed}, {Key: "chunks", Value: chunkResults},
 	})
-	return false, slugPrefix, nil
+	return false, nil
 }
 
 // cronEvent is one of planCronReport's events.

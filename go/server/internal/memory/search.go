@@ -8,6 +8,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/sim"
 )
 
 // SearchInput is one search request.
@@ -31,6 +32,16 @@ type SearchInput struct {
 	// SlugPrefix narrows the search to source files under the prefix. ""
 	// means no filter.
 	SlugPrefix string
+	// Village narrows the search to what a villager knows of another village
+	// that he visited, given by its slug (sim.VillageSlug): the notes in that
+	// village's folder and the files about its people ("john-ellis-of-beverly"),
+	// which are not in it. SlugPrefix is then the villager's own folder, "" for
+	// an agent of his own (LLM-1548). "" means no filter.
+	Village string
+	// HomeOnly is the opposite: all but the folders of other villages and the
+	// files about their people. "-of-" in the name of such a file is a village:
+	// only a person from elsewhere has " of " in the name.
+	HomeOnly bool
 	// NoAccessStamp leaves last_accessed as it is on the returned notes. It
 	// is for a search that nobody asked for (the salem engine looks up a
 	// villager's own notes when he arrives somewhere): a stamp would reset the
@@ -249,9 +260,23 @@ func buildScored(in SearchInput, cfg searchConfig, cleaned, vector string) (stri
 	// The prefix is matched case-insensitively and literally; the appended
 	// "%" is the one wildcard. Both inner selects take the same filter.
 	slugFilter := ""
-	if in.SlugPrefix != "" {
+	if in.Village != "" {
+		own := EscapeLikePattern(jsutil.ToLower(in.SlugPrefix))
+		village := EscapeLikePattern(in.Village)
+		folderIdx := add(own + sim.VisitFolder(village) + "%")
+		peopleIdx := add(own + "context/people/%-of-" + village)
+		slugFilter = "AND (LOWER(mc.source_file) LIKE " + folderIdx + ` ESCAPE '\'` +
+			" OR LOWER(mc.source_file) LIKE " + peopleIdx + ` ESCAPE '\')`
+	} else if in.SlugPrefix != "" {
 		slugIdx := add(EscapeLikePattern(jsutil.ToLower(in.SlugPrefix)) + "%")
 		slugFilter = "AND LOWER(mc.source_file) LIKE " + slugIdx + ` ESCAPE '\'`
+	}
+	if in.HomeOnly {
+		own := EscapeLikePattern(jsutil.ToLower(in.SlugPrefix))
+		folderIdx := add(own + "villages/%")
+		peopleIdx := add(own + "context/people/%-of-%")
+		slugFilter += " AND LOWER(mc.source_file) NOT LIKE " + folderIdx + ` ESCAPE '\'` +
+			" AND LOWER(mc.source_file) NOT LIKE " + peopleIdx + ` ESCAPE '\'`
 	}
 	for _, prefix := range in.ExcludeSlugPrefixes {
 		excludeIdx := add(EscapeLikePattern(jsutil.ToLower(prefix)) + "%")

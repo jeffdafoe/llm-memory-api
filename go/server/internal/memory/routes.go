@@ -8,6 +8,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/permissions"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/sanitize"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/sim"
 )
 
 // Routes are the /v1/memory routes (Node's routes/memory.js).
@@ -196,6 +197,9 @@ func (rt *Routes) search(w http.ResponseWriter, r *http.Request) error {
 	// Only a JSON true skips the stamp. Any other value is ignored, as a
 	// slug_prefix of the wrong type is.
 	in.NoAccessStamp = string(f.Raw("no_access_stamp")) == "true"
+	if msg := villageScope(f, &in); msg != "" {
+		return httpapi.BadRequest(w, msg)
+	}
 	a := httpapi.ActorOf(r)
 	if f.Truthy("namespace") {
 		namespace, err := f.RequireString("namespace")
@@ -234,6 +238,50 @@ func (rt *Routes) search(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	return httpapi.WriteJSON(w, http.StatusOK, res)
+}
+
+// villageScope reads the two fields that keep a villager's notes about other
+// villages apart from those of home (LLM-1548). "village" searches only what
+// he knows of that village, "home_only": true only what is not about any.
+// Without them nothing is filtered. A value that cannot be used is
+// refused, with the message returned here: a search that ignored it would mix
+// two people of one name, and nobody would see it.
+func villageScope(f httpapi.Fields, in *SearchInput) string {
+	switch raw := string(f.Raw("home_only")); raw {
+	case "", "null", "false":
+	case "true":
+		in.HomeOnly = true
+	default:
+		return "home_only must be a boolean"
+	}
+	hasVillage := false
+	if raw := string(f.Raw("village")); raw != "" && raw != "null" {
+		hasVillage = true
+		name, isString := f.String("village")
+		if !isString {
+			return "village must be a string"
+		}
+		name, err := sim.ParseVillageName(name)
+		if err != nil {
+			return "Invalid village: " + err.Error()
+		}
+		in.Village = sim.VillageSlug(name)
+	}
+	if !in.HomeOnly && !hasVillage {
+		return ""
+	}
+	if in.HomeOnly && hasVillage {
+		return "Give village or home_only, not both"
+	}
+	// The villages' folders are inside the villager's own, so with any other
+	// prefix the filter would look in the wrong place and let them through.
+	if raw := string(f.Raw("slug_prefix")); raw != "" && raw != "null" {
+		prefix, isString := f.String("slug_prefix")
+		if !isString || prefix != "" && sim.NormalizeSlugPrefix(prefix) != prefix {
+			return "With village or home_only, slug_prefix must be a villager's folder, such as lewis-walker/"
+		}
+	}
+	return ""
 }
 
 func (rt *Routes) cleanup(w http.ResponseWriter, r *http.Request) error {

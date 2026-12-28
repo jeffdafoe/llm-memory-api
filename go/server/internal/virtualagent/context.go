@@ -29,12 +29,14 @@ const ragMinSimilarity = 0.3
 // day logs, and a transcript a virtual agent saved before LLM-1298, which
 // holds the whole system prompt and whatever was recalled for that reply,
 // from anyone), dreams/ (the dream's summaries across those logs) and
-// context/ (the soul and the impressions of every person). The soul and the impressions of the current counterpart
-// still reach the prompt, read by name (loadSoul, loadPeopleContext). Sim
-// NPCs skip recall and replay their history instead.
+// context/ (the soul and the impressions of every person), and villages/ (a
+// sim NPC's day logs, dreams and learnings of his visits to other villages).
+// The soul and the impressions of the current counterpart still reach the
+// prompt, read by name (loadSoul, loadPeopleContext). Sim NPCs skip recall
+// and replay their history instead.
 var (
 	recallCounterpartPrefixes = []string{"learnings/"}
-	recallExcludedPrefixes    = []string{"conversations/", "dreams/", "context/"}
+	recallExcludedPrefixes    = []string{"conversations/", "dreams/", "context/", "villages/"}
 )
 
 // actorCounterpart is the counterpart of a mail or direct chat: the

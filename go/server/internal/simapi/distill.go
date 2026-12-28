@@ -70,7 +70,9 @@ func badRequest(msg string) error { return apierr.New(http.StatusBadRequest, msg
 // DistillInput is the /sim/conversation-day body: the agent (already
 // sanitized; AgentIsString false when the field was not a string), the
 // day, the events, the village's timezone and, for a shared-VA push,
-// slug_prefix and actor, as parsed JSON values (jsutil).
+// slug_prefix and actor, as parsed JSON values (jsutil). Village is the name
+// of the other village for a day, or the part of one, that the villager spent
+// away from home; undefined or null is a day at home.
 type DistillInput struct {
 	Agent         string
 	AgentIsString bool
@@ -79,6 +81,7 @@ type DistillInput struct {
 	Timezone      any
 	SlugPrefix    any
 	Actor         any
+	Village       any
 }
 
 type narrationLine struct {
@@ -117,6 +120,30 @@ func (s *Service) villageLocation(agent string, v any) *time.Location {
 	return time.UTC
 }
 
+// visitedVillage is the name of the village that a push says the villager
+// visited, "" for a day at home. Whatever else is not a village name is an
+// error, the empty string too: taken for a day at home, the hours in the other
+// village would be dreamed as if they were spent among his neighbors. The
+// engine reads a 400 as "not a dreaming agent" and goes on, so the refusal is
+// also in the error log.
+func (s *Service) visitedVillage(agent string, v any) (string, error) {
+	if v == nil || v == jsutil.Undefined {
+		return "", nil
+	}
+	reason := "village must be a string"
+	if raw, isString := v.(string); isString {
+		name, err := sim.ParseVillageName(raw)
+		if err == nil {
+			return name, nil
+		}
+		reason = err.Error()
+	}
+	s.Log.LogError("sim-distill", "invalid-village", logger.ErrorOpts{
+		Agent: agent, Message: "the day of a visit was refused: " + reason,
+	})
+	return "", badRequest("invalid village: " + reason)
+}
+
 // formatTimestamp is "Weekday HH:MM" of the instant in loc, or "??:??".
 func formatTimestamp(v any, loc *time.Location) (string, error) {
 	ms, ok, err := jsutil.DateValue(v, time.Local)
@@ -138,6 +165,12 @@ func formatTimestamp(v any, loc *time.Location) (string, error) {
 // New York in winter, 20:00 in summer. Re-pushing a day overwrites its note. A
 // shared-VA push also enrolls the villager in sim_shared_actor, the dream
 // roster.
+//
+// The time in another village comes as a push of its own, with that village's
+// name. Its note goes into the village's folder (sim/village.go) and says so
+// in its title and first line. The caller must send the villager's own name in
+// its short form in those lines too, without the "of Salem" that the other
+// village sees, or the writers take him for another person.
 func (s *Service) Distill(ctx context.Context, in DistillInput) (logger.Fields, error) {
 	if !in.AgentIsString || in.Agent == "" {
 		return nil, badRequest("agent required")
@@ -201,6 +234,11 @@ func (s *Service) Distill(ctx context.Context, in DistillInput) (logger.Fields, 
 		}
 	}
 
+	village, err := s.visitedVillage(in.Agent, in.Village)
+	if err != nil {
+		return nil, err
+	}
+
 	// The day's UTC window; a date V8 rolls over (2026-02-31) is refused
 	// rather than distilled under the wrong slug.
 	startMs, ok := jsutil.ParseDate(day+"T00:00:00.000Z", time.UTC)
@@ -259,6 +297,10 @@ func (s *Service) Distill(ctx context.Context, in DistillInput) (logger.Fields, 
 
 	slug := slugPrefix + "conversations/" + day + "-sim-day"
 	title := "Sim day — " + actorName + " — " + day
+	if village != "" {
+		slug = slugPrefix + sim.VisitFolder(sim.VillageSlug(village)) + "conversations/" + day + "-sim-day"
+		title = "Sim day — " + actorName + " in " + village + " — " + day
+	}
 	if len(lines) == 0 {
 		// No note, and no roster enrollment: the roster holds villagers
 		// with material to dream.
@@ -269,7 +311,7 @@ func (s *Service) Distill(ctx context.Context, in DistillInput) (logger.Fields, 
 	for i, l := range lines {
 		text[i] = l.line
 	}
-	content := "Day: " + day + " — " + actorName + "\n\n" + strings.Join(text, "\n") + "\n"
+	content := sim.DayHeader(day, actorName, village) + "\n\n" + strings.Join(text, "\n") + "\n"
 
 	// actorID is the agent as read at the top, before the events were
 	// narrated: an actor delete that commits meanwhile refuses the save

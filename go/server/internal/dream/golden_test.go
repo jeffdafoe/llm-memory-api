@@ -566,6 +566,11 @@ func (d *scriptDB) Exec(_ context.Context, sql string, args ...any) (pgconn.Comm
 }
 
 func (d *scriptDB) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	// Node knew no visits to other villages (visits.go). There are none here,
+	// and all that follows must be as Node did it.
+	if strings.Contains(sql, "metadata->>'dreamed_at' IS NULL") {
+		return &scriptRows{i: -1}, nil
+	}
 	step, err := d.next(sql, args, false)
 	if err != nil {
 		return nil, err

@@ -93,7 +93,7 @@ func (rt *Routes) conversationDay(w http.ResponseWriter, r *http.Request) error 
 	}
 	in := DistillInput{
 		Day: member(b, "day"), Events: member(b, "events"), Timezone: member(b, "timezone"),
-		SlugPrefix: member(b, "slug_prefix"), Actor: member(b, "actor"),
+		SlugPrefix: member(b, "slug_prefix"), Actor: member(b, "actor"), Village: member(b, "village"),
 	}
 	if agent, ok := member(b, "agent").(string); ok {
 		in.Agent, in.AgentIsString = sanitize.AgentName(agent), true

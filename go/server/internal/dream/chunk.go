@@ -101,6 +101,8 @@ type personMessage struct {
 	// selfTitle is only used with it.
 	impressions bool
 	selfTitle   string
+	// place is where the day was spent when that was not at home (night.place).
+	place string
 }
 
 // buildPersonUserMessage is the people writer's user message: the current
@@ -126,9 +128,13 @@ func buildPersonUserMessage(m personMessage) string {
 	if m.impressions {
 		directive = impressionsDirective(sim.SlugToDisplay(m.selfLabel), m.selfTitle, m.display)
 	}
+	place := ""
+	if m.place != "" {
+		place = "## Place: " + m.place + "\n"
+	}
 	return "## Agent: " + m.selfLabel + "\n" +
 		"## Person: " + m.display + "\n" +
-		"## Today's date: " + m.today + "\n\n" +
+		"## Today's date: " + m.today + "\n" + place + "\n" +
 		"## Current relationship file\n\n" +
 		existing +
 		"\n\n## What the ledger records\n\n" +
@@ -154,6 +160,8 @@ type PersonOptions struct {
 	// SelfTitle is the NPC's title in the day's log (speakers.selfTitle), if
 	// it has one. Used with Impressions.
 	SelfTitle string
+	// Place is where the day was spent when that was not at home.
+	Place string
 	// DryRun skips the write.
 	DryRun bool
 	// NamespaceActorID is the agent's actor id as the caller read it before
@@ -232,7 +240,7 @@ func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName string, peop
 
 	prompt := buildPersonUserMessage(personMessage{
 		selfLabel: selfLabel, display: display, today: today, existingFile: existingFile,
-		ledger: opts.Ledger, said: excerpts, impressions: opts.Impressions, selfTitle: opts.SelfTitle,
+		ledger: opts.Ledger, said: excerpts, impressions: opts.Impressions, selfTitle: opts.SelfTitle, place: opts.Place,
 	})
 	// ask is one call to the people writer. truncated is logged here, so
 	// both tries report it the same way.
@@ -392,37 +400,74 @@ func jsLength(v any) (int, bool) {
 	return 0, false
 }
 
-// processChunk is processDreamChunk: one (from, to] window of one
-// identity. It reads the window's conversation logs (or curated notes),
-// prefilters them, asks the dream agent for the day's dream and saves it
-// as dreams/<date>-<title slug>, then runs the soul, people and learnings
-// writers that are configured. A failed dream fails the chunk; the other
-// writers' failures are logged and do not.
+// night is the material of one night: the logs (or notes) that one dream is
+// written from, and what the writers are told about them.
+type night struct {
+	// chunkDate is the date in the slugs and titles of the night's notes, and
+	// logDate the day the writers are told. A sim villager's log of day D is
+	// pushed after D ends and read by the run of D+1, so there chunkDate is D+1
+	// and logDate the log's own day (LLM-1346).
+	chunkDate, logDate string
+	dates              lineDates
+	fullLog, filtered  string
+	logCount           int
+	// village is the name of the other village when the night is about a visit
+	// (visits.go), and folder where its notes go, inside the villager's own
+	// folder. Both are "" for a night about home.
+	village, folder string
+}
+
+// place tells a writer where the villager was, "" for a night about home. The
+// log says it too, but only in its first line, which prefilterLog may drop.
+func (n night) place() string {
+	if n.village == "" {
+		return ""
+	}
+	return n.village + ", another village (a visit, away from home)"
+}
+
+// tag adds the village of a visit to a log line or a result.
+func (n night) tag(fields logger.Fields) logger.Fields {
+	if n.village != "" {
+		fields = append(fields, logger.Field{Key: "village", Value: n.village})
+	}
+	return fields
+}
+
+// resolveScope is the validated prefix and the self name of a scope.
+func resolveScope(agent *agentRow, sc scope) (slugPrefix, selfName string, err error) {
+	slugPrefix, err = resolveScopePrefix(sc.prefix)
+	if err != nil {
+		return "", "", err
+	}
+	// A shared scope must name its villager: falling back to the pooled
+	// agent would read the villager's own lines as someone else's.
+	if slugPrefix != "" && jsutil.Trim(sc.selfName) == "" {
+		return "", "", errors.New("processDreamChunk: shared scope requires a non-empty selfName")
+	}
+	selfName = sc.selfName
+	if slugPrefix != "" {
+		selfName = jsutil.Trim(sc.selfName)
+	} else if selfName == "" {
+		selfName = agent.name
+	}
+	return slugPrefix, selfName, nil
+}
+
+// processChunk is the first half of processDreamChunk: one (from, to] window
+// of one identity's days at home. It reads the window's conversation logs (or
+// curated notes) and has dreamNight write the night. The logs of visits to
+// other villages are in other folders and are not read here (visits.go).
 func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentNames, c chunk, sc scope) (logger.Fields, error) {
 	chunkDate := utcDate(c.from)
-	// logDate is the day the writers are told. A sim villager's log of day D
-	// is pushed after D ends and read by the run of D+1, so there it is the
-	// log's own day, set below (LLM-1346). The notes' slugs and titles keep
-	// chunkDate.
 	logDate := chunkDate
 	dates := lineDates{}
 	simAgent := agent.dreamMode == "sim" || agent.dreamMode == "sim-shared"
 	notesMode := agent.source() == "notes"
 
-	slugPrefix, err := resolveScopePrefix(sc.prefix)
+	slugPrefix, selfName, err := resolveScope(agent, sc)
 	if err != nil {
 		return nil, err
-	}
-	// A shared scope must name its villager: falling back to the pooled
-	// agent would read the villager's own lines as someone else's.
-	if slugPrefix != "" && jsutil.Trim(sc.selfName) == "" {
-		return nil, errors.New("processDreamChunk: shared scope requires a non-empty selfName")
-	}
-	selfName := sc.selfName
-	if slugPrefix != "" {
-		selfName = jsutil.Trim(sc.selfName)
-	} else if selfName == "" {
-		selfName = agent.name
 	}
 
 	var fullLog, filtered string
@@ -499,6 +544,26 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 		logCount = len(contents)
 		fullLog = strings.Join(contents, "\n\n---\n\n")
 	}
+	return j.dreamNight(ctx, agent, names, slugPrefix, selfName, night{
+		chunkDate: chunkDate, logDate: logDate, dates: dates,
+		fullLog: fullLog, filtered: filtered, logCount: logCount,
+	})
+}
+
+// dreamNight is the second half of processDreamChunk: it prefilters the
+// night's logs, asks the dream agent for the dream and saves it as
+// dreams/<date>-<title slug>, then runs the soul, people and learnings
+// writers that are configured. A failed dream fails the night; the other
+// writers' failures are logged and do not.
+//
+// A visit's dream and learnings go to the village's folder and have its name
+// in the title. It writes no soul: that writer drops the village from a name,
+// and the soul then held one person made of two namesakes (LLM-1548). The
+// files about people stay in the one usual place, where the full name of a
+// person ("john-ellis-of-beverly") keeps them apart.
+func (j *Job) dreamNight(ctx context.Context, agent *agentRow, names agentNames, slugPrefix, selfName string, n night) (logger.Fields, error) {
+	chunkDate, logDate, fullLog, filtered, logCount := n.chunkDate, n.logDate, n.fullLog, n.filtered, n.logCount
+	notesMode := agent.source() == "notes"
 	if logCount == 0 {
 		j.log("chunk-no-logs", logger.Fields{{Key: "agent", Value: agent.name}, {Key: "source", Value: agent.dreamSource}, {Key: "chunkDate", Value: chunkDate}})
 		return logger.Fields{{Key: "skipped", Value: true}, {Key: "reason", Value: "no logs"}, {Key: "chunkDate", Value: chunkDate}}, nil
@@ -506,8 +571,8 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 	if !notesMode {
 		var ok bool
 		if filtered, ok = prefilterLog(fullLog); !ok {
-			j.log("chunk-no-signals", logger.Fields{{Key: "agent", Value: agent.name}, {Key: "chunkDate", Value: chunkDate}, {Key: "logCount", Value: logCount}})
-			return logger.Fields{{Key: "skipped", Value: true}, {Key: "reason", Value: "no signals"}, {Key: "chunkDate", Value: chunkDate}, {Key: "logCount", Value: logCount}}, nil
+			j.log("chunk-no-signals", n.tag(logger.Fields{{Key: "agent", Value: agent.name}, {Key: "chunkDate", Value: chunkDate}, {Key: "logCount", Value: logCount}}))
+			return n.tag(logger.Fields{{Key: "skipped", Value: true}, {Key: "reason", Value: "no signals"}, {Key: "chunkDate", Value: chunkDate}, {Key: "logCount", Value: logCount}}), nil
 		}
 	}
 	// prefilterLog cannot give "" for a log with a signal or ledger line,
@@ -521,7 +586,7 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 		filtered = capped
 	}
 
-	j.log("chunk-processing", logger.Fields{
+	j.log("chunk-processing", n.tag(logger.Fields{
 		{Key: "agent", Value: agent.name},
 		{Key: "mode", Value: agent.dreamMode},
 		{Key: "source", Value: agent.dreamSource},
@@ -529,14 +594,18 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 		{Key: "logCount", Value: logCount},
 		{Key: "originalSize", Value: jsutil.UTF16Len(fullLog)},
 		{Key: "filteredSize", Value: jsutil.UTF16Len(filtered)},
-	})
+	}))
 
 	var userMessage string
 	if notesMode {
 		userMessage = `Curated notes written or updated by agent "` + agent.name + `" on ` + chunkDate +
 			" (this agent's memory lives in hand-curated notes — journals, identity documents, session summaries — rather than conversation logs):\n\n"
 	} else {
-		userMessage = `Conversation logs for agent "` + selfName + `" on ` + logDate + ":\n\n"
+		userMessage = `Conversation logs for agent "` + selfName + `" on ` + logDate
+		if place := n.place(); place != "" {
+			userMessage += ", in " + place
+		}
+		userMessage += ":\n\n"
 	}
 	userMessage += filtered + "\n\nAlso provide a brief title summarizing the overarching subject of the day."
 
@@ -555,16 +624,23 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 		return nil, err
 	}
 	title := dreamTitle(content)
+	noteTitle := title
+	if n.village != "" && !strings.Contains(title, n.village) {
+		noteTitle += " — " + n.village
+	}
 
 	// Dated by the chunk, so catching up several days gives one note each.
 	// The save checks the agent's id as runAgents read it, before the model
 	// calls, so an actor delete that commits meanwhile refuses it
 	// (notes.SaveInput.NamespaceActorID). The soul, people and learnings
 	// saves below do the same.
-	slug := slugPrefix + "dreams/" + chunkDate + "-" + slugify(title)
+	//
+	// A visit that is dreamed again (the server died before its mark was
+	// written) may give the same title, and then replaces the note.
+	slug := slugPrefix + n.folder + "dreams/" + chunkDate + "-" + slugify(title)
 	if _, err := j.Notes.Save(ctx, notes.SaveInput{
-		Namespace: agent.name, Title: title + " (" + chunkDate + ")", Content: content, Slug: slug, CreatedBy: names.dream.Name,
-		NamespaceActorID: agent.actorID,
+		Namespace: agent.name, Title: noteTitle + " (" + chunkDate + ")", Content: content, Slug: slug, CreatedBy: names.dream.Name,
+		Upsert: n.village != "", NamespaceActorID: agent.actorID,
 	}); err != nil {
 		return nil, err
 	}
@@ -580,7 +656,7 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 	// on so the next run does not pay for the dream again. The chunk then
 	// reports itself partial, with the passes it dropped.
 	var dropped []string
-	if names.soul.Name != "" && slugPrefix == "" {
+	if names.soul.Name != "" && slugPrefix == "" && n.village == "" {
 		if j.budgetSpent.Load() {
 			dropped = append(dropped, "soul")
 		} else if err := j.soulPass(ctx, agent, names.soul, chunkDate, logDate, content); err != nil {
@@ -594,7 +670,7 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 	// Notes mode writes only dreams and the soul: the speaker parser would
 	// read curated prose as phantom speakers.
 	if names.people.Name != "" && !notesMode {
-		if j.budgetSpent.Load() || !j.peoplePass(ctx, agent, names.people, filtered, selfName, slugPrefix, chunkDate, logDate, dates) {
+		if j.budgetSpent.Load() || !j.peoplePass(ctx, agent, names.people, filtered, selfName, slugPrefix, n) {
 			dropped = append(dropped, "people")
 		}
 	}
@@ -604,7 +680,7 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 	if names.learnings.Name != "" && !notesMode {
 		if j.budgetSpent.Load() {
 			dropped = append(dropped, "learnings")
-		} else if err := j.learningsPass(ctx, agent, names.learnings, filtered, selfName, slugPrefix, chunkDate, logDate); err != nil {
+		} else if err := j.learningsPass(ctx, agent, names.learnings, filtered, selfName, slugPrefix, n); err != nil {
 			if j.noteBudget(err) {
 				dropped = append(dropped, "learnings")
 			}
@@ -612,21 +688,21 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 		}
 	}
 	if len(dropped) > 0 {
-		j.log("chunk-partial", logger.Fields{
+		j.log("chunk-partial", n.tag(logger.Fields{
 			{Key: "agent", Value: agent.name}, {Key: "chunkDate", Value: chunkDate},
 			{Key: "reason", Value: "dream budget spent"}, {Key: "droppedPasses", Value: dropped},
-		})
-		return logger.Fields{
+		}))
+		return n.tag(logger.Fields{
 			{Key: "processed", Value: true},
 			{Key: "partial", Value: true},
 			{Key: "droppedPasses", Value: dropped},
 			{Key: "chunkDate", Value: chunkDate},
 			{Key: "slug", Value: slug},
 			{Key: "title", Value: title},
-		}, nil
+		}), nil
 	}
 
-	return logger.Fields{
+	return n.tag(logger.Fields{
 		{Key: "processed", Value: true},
 		{Key: "chunkDate", Value: chunkDate},
 		{Key: "slug", Value: slug},
@@ -634,7 +710,7 @@ func (j *Job) processChunk(ctx context.Context, agent *agentRow, names agentName
 		{Key: "logCount", Value: logCount},
 		{Key: "filteredSize", Value: jsutil.UTF16Len(filtered)},
 		{Key: "responseSize", Value: jsutil.UTF16Len(content)},
-	}, nil
+	}), nil
 }
 
 // soulPass writes the agent's context/soul from the chunk's dream. With no
@@ -749,7 +825,8 @@ func (j *Job) soulPass(ctx context.Context, agent *agentRow, soulAgent DreamAgen
 // has a ledger line or speech. One person's failure is logged and the
 // others go on, except a refusal for the dream budget, which stops the
 // pass: complete is false when it stopped so.
-func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent DreamAgent, filtered, selfName, slugPrefix, chunkDate, logDate string, dates lineDates) (complete bool) {
+func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent DreamAgent, filtered, selfName, slugPrefix string, n night) (complete bool) {
+	chunkDate := n.chunkDate
 	var sections []*personSection
 	speakers := extractSpeakers(filtered, selfName)
 	for _, s := range buildPersonExcerptSections(filtered, selfName, speakers) {
@@ -766,12 +843,12 @@ func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent Dream
 	for _, s := range sections {
 		// The writer dates its new entry with this, so a person seen only on
 		// the first evening of a sim log gets that evening's date.
-		today := dates.last(s.lines, logDate)
+		today := n.dates.last(s.lines, n.logDate)
 		res, err := j.RunPersonContextUpdate(ctx, agent.name, peopleAgent, s.slug, s.display,
 			strings.Join(s.said, "\n"), today,
 			PersonOptions{
 				SlugPrefix: slugPrefix, SelfLabel: selfName, Ledger: s.ledger, NamespaceActorID: agent.actorID,
-				Impressions: agent.dreamMode == "sim", SelfTitle: speakers.selfTitle,
+				Impressions: agent.dreamMode == "sim", SelfTitle: speakers.selfTitle, Place: n.place(),
 			})
 		if err != nil {
 			j.log("chunk-people-error", logger.Fields{
@@ -796,13 +873,20 @@ func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent Dream
 // learningsPass writes learnings/<date>-sim-day, refining the day's note
 // when one exists. A truncated reply keeps the prior note; NONE or an
 // empty reply writes nothing.
-func (j *Job) learningsPass(ctx context.Context, agent *agentRow, learningsAgent DreamAgent, filtered, selfName, slugPrefix, chunkDate, logDate string) error {
-	slug := slugPrefix + "learnings/" + chunkDate + "-sim-day"
+func (j *Job) learningsPass(ctx context.Context, agent *agentRow, learningsAgent DreamAgent, filtered, selfName, slugPrefix string, n night) error {
+	chunkDate := n.chunkDate
+	slug := slugPrefix + n.folder + "learnings/" + chunkDate + "-sim-day"
 	existing, err := j.existingNote(ctx, agent.name, slug)
 	if err != nil {
 		return err
 	}
-	msg := "## Agent: " + selfName + "\n" + "## Date: " + logDate + "\n\n"
+	msg := "## Agent: " + selfName + "\n" + "## Date: " + n.logDate + "\n"
+	title := "Learnings — " + chunkDate
+	if place := n.place(); place != "" {
+		msg += "## Place: " + place + "\n"
+		title = "Learnings — " + n.village + " — " + chunkDate
+	}
+	msg += "\n"
 	if existing != "" {
 		msg += "## Existing learnings for today (refine, integrate; do not duplicate)\n\n" + existing + "\n\n"
 	}
@@ -827,7 +911,7 @@ func (j *Job) learningsPass(ctx context.Context, agent *agentRow, learningsAgent
 		})
 	case trimmed != "" && strings.ToUpper(trimmed) != "NONE":
 		if _, err := j.Notes.Save(ctx, notes.SaveInput{
-			Namespace: agent.name, Title: "Learnings — " + chunkDate, Content: trimmed,
+			Namespace: agent.name, Title: title, Content: trimmed,
 			Slug: slug, CreatedBy: learningsAgent.Name, Upsert: true,
 			NamespaceActorID: agent.actorID,
 		}); err != nil {

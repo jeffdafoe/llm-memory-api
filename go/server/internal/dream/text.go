@@ -640,8 +640,42 @@ func foldEqual(a, b rune) bool {
 }
 
 func (m nameMatcher) test(text string) bool {
+	return m.find([]rune(text), 0) >= 0
+}
+
+// testLedger is test on a ledger line, where the engine writes every name in
+// full. A name that goes on with " of " and a capital letter is not this
+// person's: "Lewis Walker of Beverly" is another man than Lewis Walker, also
+// on a day when he said nothing and so is not among the day's people.
+func (m nameMatcher) testLedger(line string) bool {
+	runes := []rune(line)
+	for at := m.find(runes, 0); at >= 0; at = m.find(runes, at+1) {
+		rest := runes[at+len(m.frag):]
+		if len(rest) < 5 || string(rest[:4]) != " of " || !unicode.IsUpper(rest[4]) {
+			return true
+		}
+	}
+	return false
+}
+
+// blank replaces each place where the name stands with "_", a word character,
+// so nothing else matches across it.
+func (m nameMatcher) blank(text string) string {
+	if len(m.frag) == 0 {
+		return text
+	}
 	runes := []rune(text)
-	for start := 0; start <= len(runes); start++ {
+	for at := m.find(runes, 0); at >= 0; at = m.find(runes, at+len(m.frag)) {
+		for i := range m.frag {
+			runes[at+i] = '_'
+		}
+	}
+	return string(runes)
+}
+
+// find is the first place at or after from where the name stands, or -1.
+func (m nameMatcher) find(runes []rune, from int) int {
+	for start := from; start <= len(runes); start++ {
 		if start > 0 && isNameRune(runes[start-1]) {
 			continue
 		}
@@ -657,10 +691,10 @@ func (m nameMatcher) test(text string) bool {
 			}
 		}
 		if ok && (end == len(runes) || !isNameRune(runes[end])) {
-			return true
+			return start
 		}
 	}
-	return false
+	return -1
 }
 
 // firstWord is text.split(/\s+/)[0].
@@ -794,6 +828,10 @@ func noteAuthor(line string) (string, bool) {
 // or of anyone its words name (LLM-1473). Speech
 // that names another of the day's people (by full name, or by a first name
 // no one else shares) and not the villager is marked as overheard.
+//
+// A person of another village has a name that holds a neighbor's: "Lewis
+// Walker" stands in "Lewis Walker of Beverly". So the longer names of the day
+// are taken out of a text before it is searched for the shorter one (LLM-1548).
 func buildPersonExcerptSections(filtered, selfName string, sp *speakers) []*personSection {
 	all := sp.all()
 	sections := make([]*personSection, len(all))
@@ -820,6 +858,17 @@ func buildPersonExcerptSections(filtered, selfName string, sp *speakers) []*pers
 		people[i] = p
 	}
 
+	// without takes the day's longer names that hold name out of a text.
+	without := func(text, name string) string {
+		m := newNameMatcher(name)
+		for _, s := range all {
+			if len(s.display) > len(name) && m.test(s.display) {
+				text = newNameMatcher(s.display).blank(text)
+			}
+		}
+		return text
+	}
+
 	var selfFull, selfFirst *nameMatcher
 	if selfDisplay != "" {
 		m := newNameMatcher(selfDisplay)
@@ -830,7 +879,7 @@ func buildPersonExcerptSections(filtered, selfName string, sp *speakers) []*pers
 		}
 	}
 	namesPerson := func(text string, p person) bool {
-		if p.full.test(text) {
+		if p.full.test(without(text, p.display)) {
 			return true
 		}
 		return p.first != nil && p.first.test(text)
@@ -842,7 +891,7 @@ func buildPersonExcerptSections(filtered, selfName string, sp *speakers) []*pers
 		selfOffice = &m
 	}
 	namesSelf := func(text string) bool {
-		if selfFull != nil && selfFull.test(text) {
+		if selfFull != nil && selfFull.test(without(text, selfDisplay)) {
 			return true
 		}
 		if selfOffice != nil && selfOffice.test(text) {
@@ -869,7 +918,7 @@ func buildPersonExcerptSections(filtered, selfName string, sp *speakers) []*pers
 			continue
 		}
 		for _, p := range people {
-			if p.full.test(line) {
+			if p.full.testLedger(without(line, p.display)) {
 				bySlug[p.slug].ledger = append(bySlug[p.slug].ledger, line)
 				bySlug[p.slug].lines = append(bySlug[p.slug].lines, line)
 			}

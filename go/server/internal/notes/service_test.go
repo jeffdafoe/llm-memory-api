@@ -66,6 +66,7 @@ func TestMetadataDropsServerOwnedKeys(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{`{"session_id":"s","purged_at":"2026-01-01","file_size":9}`, `{"session_id":"s","file_size":9}`},
 		{`{"cognitive_type":"episodic","_enriched_at":"2099-01-01T00:00:00Z","a":1}`, `{"a":1}`},
+		{`{"dreamed_at":"2099-01-01T00:00:00Z","a":1}`, `{"a":1}`},
 		// An empty purged_at stopped the retention purge too (its guard is
 		// IS NULL), so it goes as well.
 		{`{"purged_at":"","a":1}`, `{"a":1}`},

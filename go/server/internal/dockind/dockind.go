@@ -4,7 +4,10 @@
 // note enrichment are all keyed on it.
 package dockind
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 // Of is the kind a slug's folder implies. Matching is case-sensitive.
 func Of(slug string) string {
@@ -26,7 +29,7 @@ func Of(slug string) string {
 	case isPrefixedConversation(slug):
 		return "conversation"
 	}
-	return "note"
+	return visitKind(slug)
 }
 
 // IsConversation reports whether a slug is a conversation log.
@@ -50,3 +53,28 @@ func isPrefixedConversation(slug string) bool {
 	i := strings.IndexByte(slug, '/')
 	return i > 0 && strings.HasPrefix(slug[i+1:], "conversations/")
 }
+
+// visitKind is the kind of a note about a villager's visit to another
+// village (sim/village.go), "note" for any other. Such a note is at
+// villages/<village>/..., or at <villager>/villages/<village>/... for a
+// villager of a shared agent.
+//
+// The day log is a conversation, so it falls under conversation retention.
+// Because that deletes notes, the whole shape must fit, the date included:
+// projects/villages/plan/conversations/kickoff stays a note. The dreams and
+// learnings get the kind of those of home beside them: dream and learning at
+// the top, note under a shared villager's prefix.
+func visitKind(slug string) string {
+	if visitLog.MatchString(slug) {
+		return "conversation"
+	}
+	if m := visitNote.FindStringSubmatch(slug); m != nil {
+		return strings.TrimSuffix(m[1], "s")
+	}
+	return "note"
+}
+
+var (
+	visitLog  = regexp.MustCompile(`^(?:[^/]+/)?villages/[a-z]+(?:-[a-z]+)*/conversations/[0-9]{4}-[0-9]{2}-[0-9]{2}-sim-day$`)
+	visitNote = regexp.MustCompile(`^villages/[a-z]+(?:-[a-z]+)*/(dreams|learnings)/.`)
+)

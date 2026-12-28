@@ -641,13 +641,16 @@ func (s *Service) save(ctx context.Context, in SaveInput, attempt int, owners me
 //   - cognitive_type and _enriched_at are the enricher's. cognitive_type
 //     picks the note's decay half-life and can exempt it from the decay
 //     cleanup; _enriched_at makes the enricher skip the note.
+//   - dreamed_at marks a villager's visit log that the dream job has read
+//     (dream/visits.go). A client-set one would keep the visit from being
+//     dreamed.
 //
 // The upsert replaces the whole metadata of a live note, and a tombstone is
 // a deleted note, which a save never writes to; so dropping purged_at here
 // never removes a real one. The enricher writes its two keys after the save
 // with its own UPDATE. An upsert that brings metadata still replaces the
 // whole object, the enricher's keys included, as it did before LLM-1314.
-var serverOwnedMetadataKeys = []string{"purged_at", "cognitive_type", "_enriched_at"}
+var serverOwnedMetadataKeys = []string{"purged_at", "cognitive_type", "_enriched_at", "dreamed_at"}
 
 // metadataJSON is a save's metadata as stored: a plain object of at most
 // 10 KB serialized (JSON.stringify of the value, in UTF-16 units), without
