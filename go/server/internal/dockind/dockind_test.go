@@ -27,6 +27,32 @@ func TestOf(t *testing.T) {
 		// Deeper folders named conversations are ordinary notes.
 		{"projects/acme/conversations/kickoff", "note"},
 		{"a/b/conversations/x", "note"},
+		// A visit to another village (LLM-1548): the log is a conversation, and
+		// the rest is as at home.
+		{"villages/beverly/conversations/2026-12-24-sim-day", "conversation"},
+		{"lewis-walker/villages/beverly/conversations/2026-12-24-sim-day", "conversation"},
+		{"villages/beverly/dreams/2026-12-25-a-visit", "dream"},
+		{"villages/beverly/learnings/2026-12-25-sim-day", "learning"},
+		{"lewis-walker/villages/beverly/dreams/2026-12-25-a-visit", "note"},
+		{"lewis-walker/villages/beverly/learnings/2026-12-25-sim-day", "note"},
+		{"villages/beverly/notes/x", "note"},
+		// A log is deleted by the retention, so nothing else may look like one.
+		{"villages/beverly/conversations/kickoff", "note"},
+		{"projects/villages/plan/conversations/kickoff-sim-day", "note"},
+		{"villages/beverly/conversations/2026-12-24-sim-day-2", "note"},
+		{"lewis-walker/villages/beverly/conversations/kickoff", "note"},
+		{"projects/acme/villages/beverly/conversations/2026-12-24-sim-day", "note"},
+		{"projects/acme/beverly/conversations/2026-12-24-sim-day", "note"},
+		{"villages/beverly/conversations/x/2026-12-24-sim-day", "note"},
+		{"villages/beverly/x/conversations/2026-12-24-sim-day", "note"},
+		{"villages//conversations/2026-12-24-sim-day", "note"},
+		{"/villages/beverly/conversations/2026-12-24-sim-day", "note"},
+		{"villages/beverly/dreams", "note"},
+		{"villages/beverly/dreams/", "note"},
+		{"villages/beverly", "note"},
+		{"villages", "note"},
+		{"", "note"},
+		{"context/villages/beverly/conversations/2026-12-24-sim-day", "context"},
 		// Not a folder named conversations.
 		{"x/conversations", "note"},
 		{"x/conversationsx/y", "note"},

@@ -205,7 +205,7 @@ func TestRecallIsScopedToTheCounterpart(t *testing.T) {
 	if !has(in.CounterpartSlugPrefixes, "learnings/") {
 		t.Errorf("learnings/ is not scoped to the counterpart (scoped: %v)", in.CounterpartSlugPrefixes)
 	}
-	for _, folder := range []string{"conversations/", "dreams/", "context/"} {
+	for _, folder := range []string{"conversations/", "dreams/", "context/", "villages/"} {
 		if !has(in.ExcludeSlugPrefixes, folder) {
 			t.Errorf("recall searches %s (excluded: %v)", folder, in.ExcludeSlugPrefixes)
 		}
