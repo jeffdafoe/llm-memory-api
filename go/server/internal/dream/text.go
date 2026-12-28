@@ -762,6 +762,17 @@ func (d lineDates) last(lines []string, otherwise string) string {
 	return last
 }
 
+// of is the dates of the lines that have one.
+func (d lineDates) of(lines []string) []string {
+	var dates []string
+	for _, line := range lines {
+		if date := d[line]; date != "" {
+			dates = append(dates, date)
+		}
+	}
+	return dates
+}
+
 // ledgerLineSpeaker reads the speaker out of a line's bracket header,
 // dropping a leading weekday and clock time: "[Friday 18:26 Constance
 // Scott]" and "[18:26 home]" both work. "" when there is no header. It is
