@@ -100,6 +100,11 @@ func (s *Service) SynthesizeSoul(ctx context.Context, in SoulInput) (logger.Fiel
 	// the call (LLM-1286). Its spend counts toward the dream budget
 	// (context "soul"), so the budget refuses it too; the engine keeps the
 	// prior soul and tries again on a later sweep.
+	// No Retry: the engine gives up after its 90 s timeout, and the first
+	// retry comes after virtual_agent_retry_backoff's first entry (300 s by
+	// default). The wait would only cost the engine those 90 s and leave
+	// "context canceled" in error_log instead of the provider's error
+	// (LLM-1602).
 	res, err := s.Agents.Invoke(ctx, agent.Name, virtualagent.InvokeOptions{
 		AgentID:     agent.ID,
 		DreamBudget: true,
@@ -107,7 +112,6 @@ func (s *Service) SynthesizeSoul(ctx context.Context, in SoulInput) (logger.Fiel
 			CharacterDescription: description, CurrentSoul: current, DaySnapshot: snapshot, Day: day,
 		}),
 		Context: "soul",
-		Retry:   true,
 	})
 	if err != nil {
 		return nil, err

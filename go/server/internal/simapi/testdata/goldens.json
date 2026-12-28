@@ -2214,7 +2214,7 @@
      "context": "soul",
      "skipRateLimit": false,
      "skipCostLimit": false,
-     "skipRetry": false
+     "skipRetry": true
     },
     {
      "kind": "log",
@@ -2281,7 +2281,7 @@
      "context": "soul",
      "skipRateLimit": false,
      "skipCostLimit": false,
-     "skipRetry": false
+     "skipRetry": true
     },
     {
      "kind": "log",
@@ -2350,7 +2350,7 @@
      "context": "soul",
      "skipRateLimit": false,
      "skipCostLimit": false,
-     "skipRetry": false
+     "skipRetry": true
     },
     {
      "kind": "log",
@@ -2417,7 +2417,7 @@
      "context": "soul",
      "skipRateLimit": false,
      "skipCostLimit": false,
-     "skipRetry": false
+     "skipRetry": true
     },
     {
      "kind": "log",
@@ -2484,7 +2484,7 @@
      "context": "soul",
      "skipRateLimit": false,
      "skipCostLimit": false,
-     "skipRetry": false
+     "skipRetry": true
     },
     {
      "kind": "log",
@@ -2553,7 +2553,7 @@
      "context": "soul",
      "skipRateLimit": false,
      "skipCostLimit": false,
-     "skipRetry": false
+     "skipRetry": true
     }
    ],
    "outcome": {
@@ -2615,7 +2615,7 @@
      "context": "soul",
      "skipRateLimit": false,
      "skipCostLimit": false,
-     "skipRetry": false
+     "skipRetry": true
     },
     {
      "kind": "log",
@@ -2682,7 +2682,7 @@
      "context": "soul",
      "skipRateLimit": false,
      "skipCostLimit": false,
-     "skipRetry": false
+     "skipRetry": true
     }
    ],
    "outcome": {
@@ -2923,7 +2923,7 @@
      "context": "soul",
      "skipRateLimit": false,
      "skipCostLimit": false,
-     "skipRetry": false
+     "skipRetry": true
     },
     {
      "kind": "log",
@@ -3066,7 +3066,7 @@
      "context": "soul",
      "skipRateLimit": false,
      "skipCostLimit": false,
-     "skipRetry": false
+     "skipRetry": true
     },
     {
      "kind": "log",
