@@ -35,25 +35,30 @@ func fixEntryYears(existing, updated string, night []string) (fixed string, corr
 	// Each match is a list of positions in updated: m[0] is where the entry's
 	// line starts, and m[2] to m[3] is the date.
 	matches := impressionEntry.FindAllStringSubmatchIndex(updated, -1)
+	reply := make([]string, len(matches))
+	for i, m := range matches {
+		reply[i] = updated[m[2]:m[3]]
+	}
+	missing := missingDates(old, reply, night)
 	type entry struct{ date, text string }
 	entries := make([]entry, len(matches))
-	// gaps[i] is the white space after the entry in place i. It stays in its
-	// place when the entries change theirs, so the file keeps its line breaks.
+	// gaps[i] is the line breaks after the entry in place i. They stay in their
+	// place when the entries change theirs: the last entry has none.
 	gaps := make([]string, len(matches))
 	for i, m := range matches {
 		end := len(updated)
 		if i+1 < len(matches) {
 			end = matches[i+1][0]
 		}
-		date := updated[m[2]:m[3]]
-		right, sure := entryDate(date, old, night)
+		date := reply[i]
+		right, sure := entryDate(date, old, missing, night)
 		if right != date {
 			corrected = append(corrected, date+" to "+right)
 		} else if !sure {
 			unclear = append(unclear, date)
 		}
 		// An entry runs to the next one, in case it has more than one line.
-		text := strings.TrimRight(updated[m[3]:end], " \t\r\n")
+		text := strings.TrimRight(updated[m[3]:end], "\r\n")
 		gaps[i] = updated[m[3]+len(text) : end]
 		entries[i] = entry{date: right, text: updated[m[0]:m[2]] + right + text}
 	}
@@ -72,32 +77,32 @@ func fixEntryYears(existing, updated string, night []string) (fixed string, corr
 	return b.String(), corrected, unclear
 }
 
-// entryDate is the date that an entry dated date should have. sure is false
-// when that date is doubtful and nothing says which one is right.
-func entryDate(date string, old, night []string) (right string, sure bool) {
+// entryDate is the date that an entry dated date should have. old is every date
+// of the old file, and missing those that are no longer in the reply. sure is
+// false when the date is doubtful and nothing says which one is right.
+func entryDate(date string, old, missing, night []string) (right string, sure bool) {
 	if slices.Contains(old, date) || slices.Contains(night, date) {
 		return date, true
 	}
 	lastNight := slices.Max(night)
-	sameDay := func(other string) bool { return other[len("2026"):] == date[len("2026"):] }
+	// The dates this entry may really have: those with its month and day.
 	var possible []string
 	for _, n := range night {
-		if sameDay(n) {
+		if monthDay(n) == monthDay(date) {
 			possible = append(possible, n)
 		}
 	}
-	// An old entry with this month and day is probably this entry, with its
-	// year changed. A change to a later year that is not in the future may be
-	// the writer's own repair of a wrong year, so that one is not undone.
+	// repaired: the entry may be an old one whose wrong year the writer put
+	// right itself, which must not be undone.
 	repaired := false
-	for _, o := range old {
-		if !sameDay(o) || !isDate(o) || o > lastNight {
+	for _, o := range missing {
+		if monthDay(o) != monthDay(date) {
 			continue
 		}
-		if date < o || date > lastNight {
-			possible = append(possible, o)
-		} else {
+		if isDate(date) && o < date && date <= lastNight {
 			repaired = true
+		} else {
+			possible = append(possible, o)
 		}
 	}
 	slices.Sort(possible)
@@ -105,11 +110,43 @@ func entryDate(date string, old, night []string) (right string, sure bool) {
 	if len(possible) == 1 && !repaired {
 		return possible[0], true
 	}
-	// With no match, a date of the night's year that is not after the night is
+	if len(possible) > 0 || repaired {
+		return date, false
+	}
+	// With no match, a date before the night, in a year that the night has, is
 	// taken as meant: "two days back, he heard a knock".
-	inNightsYear := slices.ContainsFunc(night, func(n string) bool { return n[:len("2026")] == date[:len("2026")] })
-	return date, len(possible) == 0 && !repaired && isDate(date) && date <= lastNight && inNightsYear
+	inNightsYear := slices.ContainsFunc(night, func(n string) bool { return n[:yearLen] == date[:yearLen] })
+	return date, isDate(date) && date <= lastNight && inNightsYear
 }
+
+// missingDates is the dates of the old file that the reply has fewer times than
+// the old file had: an entry of that day was dropped, or has another date now.
+// An old entry that is still in its place says nothing about another entry. A
+// date after the night, or one that does not exist, is wrong itself and left out.
+func missingDates(old, reply, night []string) []string {
+	count := func(dates []string, date string) int {
+		n := 0
+		for _, d := range dates {
+			if d == date {
+				n++
+			}
+		}
+		return n
+	}
+	var missing []string
+	for _, o := range old {
+		if count(reply, o) < count(old, o) && isDate(o) && o <= slices.Max(night) {
+			missing = append(missing, o)
+		}
+	}
+	return missing
+}
+
+// yearLen is where the year ends in a date, "2026" in "2026-12-27".
+const yearLen = 4
+
+// monthDay is "-12-27" for "2026-12-27".
+func monthDay(date string) string { return date[yearLen:] }
 
 // isDate tells a date that exists from one like 2027-02-29.
 func isDate(s string) bool {
