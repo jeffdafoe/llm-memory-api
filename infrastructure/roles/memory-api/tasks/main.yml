@@ -182,13 +182,14 @@
     that: staleness_recipient is match('^[A-Za-z0-9][A-Za-z0-9._@-]*\Z')
     fail_msg: "staleness_check_recipient (or admin_username) '{{ staleness_recipient }}' must be a plain actor name: letters, digits, . _ @ -"
 
+# cron's own PATH is /usr/bin:/bin, and needrestart is in /usr/sbin.
 - name: Configure weekly staleness check cron job
   cron:
     name: "memory-api staleness check"
     weekday: "1"
     minute: "30"
     hour: "12"
-    job: "{{ go_server_bin | quote }} staleness-check {{ staleness_recipient | quote }} >> /var/log/llm-memory-api/staleness-check.log 2>&1"
+    job: "PATH=/usr/sbin:/usr/bin:/sbin:/bin {{ go_server_bin | quote }} staleness-check {{ staleness_recipient | quote }} >> /var/log/llm-memory-api/staleness-check.log 2>&1"
 
 - name: Deploy tools (Go client binaries)
   include_tasks: deploy-tools.yml
