@@ -47,6 +47,21 @@ docker exec server systemctl is-active memory-api-go.service
 restarts=$(docker exec server systemctl show memory-api-go.service -p NRestarts --value)
 [ "$restarts" = 0 ] || fail "memory-api-go restarted $restarts times"
 
+# The weekly staleness check, run as cron runs it. sudo has a wider PATH than
+# cron, so a run by hand does not show a program that cron cannot find
+# (LLM-1603: needrestart is in /usr/sbin). The report is mailed on the server.
+job=$(docker exec server crontab -l \
+    | sed -n '/^#Ansible: memory-api staleness check$/{n;s/^\([^ ]* \)\{5\}//p}')
+[ -n "$job" ] || fail "root's crontab has no staleness check"
+docker exec server env -i HOME=/root LOGNAME=root SHELL=/bin/sh PATH=/usr/bin:/bin sh -c "$job" \
+    || fail "the staleness check stopped: $(docker exec server tail -n 5 /var/log/llm-memory-api/staleness-check.log)"
+report=$(docker exec server sudo -u postgres psql -tA memory_api \
+    -c "SELECT body FROM mail WHERE subject LIKE 'Staleness check (%' ORDER BY sent_at DESC LIMIT 1")
+if grep -F '`needrestart -b` failed' <<< "$report"; then
+    fail "the staleness check cannot run needrestart from cron"
+fi
+echo "the staleness check ran needrestart from cron"
+
 # The server runs the files under test, not those of main.
 [ "$(docker exec server git -C /opt/llm-memory-api rev-parse 'HEAD^{tree}')" = "$(git rev-parse 'HEAD^{tree}')" ] \
     || fail "the server does not have the files under test"
