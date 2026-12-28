@@ -448,6 +448,8 @@ func TestDistillMatchesNode(t *testing.T) {
 	}
 }
 
+// TestSoulMatchesNode: skipRetry differs from Node's recording, which had
+// false. The engine does not wait long enough for a retry (LLM-1602).
 func TestSoulMatchesNode(t *testing.T) {
 	for _, sc := range loadGoldens(t).Souls {
 		s := &stream{}
