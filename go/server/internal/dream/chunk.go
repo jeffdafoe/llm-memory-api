@@ -162,6 +162,9 @@ type PersonOptions struct {
 	SelfTitle string
 	// Place is where the day was spent when that was not at home.
 	Place string
+	// LineDates are the village dates of the person's lines. With today they
+	// are the dates a new entry may have (fixEntryYears). Used with Impressions.
+	LineDates []string
 	// DryRun skips the write.
 	DryRun bool
 	// NamespaceActorID is the agent's actor id as the caller read it before
@@ -210,7 +213,8 @@ func (j *Job) existingNote(ctx context.Context, namespace, slug string) (string,
 // cut-off one would drop what it did not reach. With opts.Impressions a
 // reply over the word limit is asked for once more, and the prior file is
 // kept if that one is too long as well (acceptImpressions). A reply with no
-// dated entry (hasImpressionEntry) keeps the prior file too.
+// dated entry (hasImpressionEntry) keeps the prior file too, and a wrong year in
+// an entry's date is corrected (fixEntryYears).
 func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName string, peopleAgent DreamAgent, slug, display, excerpts, today string, opts PersonOptions) (PersonResult, error) {
 	selfLabel := opts.SelfLabel
 	if selfLabel == "" {
@@ -306,6 +310,23 @@ func (j *Job) RunPersonContextUpdate(ctx context.Context, agentName string, peop
 				{Key: "today", Value: today}, {Key: "words", Value: wordCount(updated)}, {Key: "limit", Value: maxImpressionWords},
 			})
 			return PersonResult{ExistingFile: existingFile, TooLong: true}, nil
+		}
+	}
+	if opts.Impressions {
+		// Before the check for a change: a reply that differs from the file
+		// only in a wrong year is no change.
+		var corrected, unclear []string
+		updated, corrected, unclear = fixEntryYears(existingFile, updated, append([]string{today}, opts.LineDates...))
+		for _, l := range []struct {
+			action string
+			dates  []string
+		}{{"person-context-year-corrected", corrected}, {"person-context-date-unclear", unclear}} {
+			if len(l.dates) > 0 {
+				j.log(l.action, logger.Fields{
+					{Key: "agent", Value: agentName}, {Key: "person", Value: display}, {Key: "slug", Value: safeSlug},
+					{Key: "today", Value: today}, {Key: "dates", Value: l.dates},
+				})
+			}
 		}
 	}
 	changed := updated != "" && updated != jsutil.Trim(existingFile)
@@ -849,6 +870,7 @@ func (j *Job) peoplePass(ctx context.Context, agent *agentRow, peopleAgent Dream
 			PersonOptions{
 				SlugPrefix: slugPrefix, SelfLabel: selfName, Ledger: s.ledger, NamespaceActorID: agent.actorID,
 				Impressions: agent.dreamMode == "sim", SelfTitle: speakers.selfTitle, Place: n.place(),
+				LineDates: n.dates.of(s.lines),
 			})
 		if err != nil {
 			j.log("chunk-people-error", logger.Fields{
