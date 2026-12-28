@@ -24,7 +24,7 @@ import (
 //
 // Only the four digits of a year change, never the text of an entry. The writer
 // sorted the entries by the dates it gave them, so after a correction they are
-// put in date order again. With nothing to correct the reply is returned as it
+// put in date order again, if each entry is one line. With nothing to correct the reply is returned as it
 // is. corrected ("2025-12-27 to 2026-12-27") and unclear list what was done and
 // what was left alone.
 func fixEntryYears(existing, updated string, night []string) (fixed string, corrected, unclear []string) {
@@ -45,6 +45,7 @@ func fixEntryYears(existing, updated string, night []string) (fixed string, corr
 	// gaps[i] is the line breaks after the entry in place i. They stay in their
 	// place when the entries change theirs: the last entry has none.
 	gaps := make([]string, len(matches))
+	oneLineEach := true
 	for i, m := range matches {
 		end := len(updated)
 		if i+1 < len(matches) {
@@ -57,17 +58,21 @@ func fixEntryYears(existing, updated string, night []string) (fixed string, corr
 		} else if !sure {
 			unclear = append(unclear, date)
 		}
-		// An entry runs to the next one, in case it has more than one line.
 		text := strings.TrimRight(updated[m[3]:end], "\r\n")
+		// Something other than an entry stands after this one, a closing line
+		// for example. What belongs together is then not known.
+		oneLineEach = oneLineEach && !strings.Contains(text, "\n")
 		gaps[i] = updated[m[3]+len(text) : end]
 		entries[i] = entry{date: right, text: updated[m[0]:m[2]] + right + text}
 	}
 	if len(corrected) == 0 {
 		return updated, nil, unclear
 	}
-	// A stable sort keeps two entries of one day in the order they had. The
-	// YYYY-MM-DD form sorts by date.
-	slices.SortStableFunc(entries, func(a, b entry) int { return strings.Compare(a.date, b.date) })
+	if oneLineEach {
+		// A stable sort keeps two entries of one day in the order they had. The
+		// YYYY-MM-DD form sorts by date.
+		slices.SortStableFunc(entries, func(a, b entry) int { return strings.Compare(a.date, b.date) })
+	}
 	var b strings.Builder
 	b.WriteString(updated[:matches[0][0]])
 	for i, e := range entries {
@@ -122,7 +127,8 @@ func entryDate(date string, old, missing, night []string) (right string, sure bo
 // missingDates is the dates of the old file that the reply has fewer times than
 // the old file had: an entry of that day was dropped, or has another date now.
 // An old entry that is still in its place says nothing about another entry. A
-// date after the night, or one that does not exist, is wrong itself and left out.
+// date after the night, or one that does not exist, is wrong itself and left
+// out. So is one that more entries of the reply could come from than it lacks.
 func missingDates(old, reply, night []string) []string {
 	count := func(dates []string, date string) int {
 		n := 0
@@ -135,7 +141,14 @@ func missingDates(old, reply, night []string) []string {
 	}
 	var missing []string
 	for _, o := range old {
-		if count(reply, o) < count(old, o) && isDate(o) && o <= slices.Max(night) {
+		couldBe := 0
+		for _, r := range reply {
+			if monthDay(r) == monthDay(o) && !slices.Contains(old, r) && !slices.Contains(night, r) {
+				couldBe++
+			}
+		}
+		lacks := count(old, o) - count(reply, o)
+		if lacks > 0 && couldBe <= lacks && isDate(o) && o <= slices.Max(night) {
 			missing = append(missing, o)
 		}
 	}
