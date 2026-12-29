@@ -1,6 +1,15 @@
 name: CI
 
+# Pull requests and pushes run the Go server's tests plainly. Each night the
+# checks run once more on main, and then those tests have Go's race detector,
+# which takes much longer (LLM-1632). To run that on a branch:
+#   gh workflow run ci.yml --ref <branch>
+
 on:
+  schedule:
+    # 08:37 UTC, 3 or 4 in the morning in the east of the US.
+    - cron: '37 8 * * *'
+  workflow_dispatch:
   pull_request:
     branches: [main]
   push:
@@ -142,8 +151,15 @@ jobs:
       # otherwise, and a slow runner has needed more than twice the time of a
       # fast one (LLM-1468). The job itself has no limit below GitHub's 6
       # hours.
+      #
+      # RACE is -race in the nightly run and in a run by hand: Go's race
+      # detector fails a test when two goroutines touch the same data with no
+      # ordering between them. It has no quotes below, so that an empty RACE
+      # adds no argument.
       - name: Test
-        run: go test -race -tags fewrounds -timeout 20m ./...
+        env:
+          RACE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '-race' || '' }}
+        run: go test $RACE -tags fewrounds -timeout 20m ./...
 
       # What the step above changes or leaves out, because the race detector
       # makes it many times slower: -tags fewrounds hashes passwords and tokens
@@ -575,3 +591,31 @@ jobs:
                   echo "Deleting $old"
                   gh release delete "$old" --cleanup-tag --yes
               done
+
+  # Only for the nightly run: nobody watches it, so a red one opens an issue.
+  report-nightly:
+    name: Report the nightly run
+    if: always() && github.event_name == 'schedule'
+    needs: [go-client, go-server, fresh-install, verify-build, admin-ui-templates, script-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # One result for all jobs: success only when each one is.
+      - name: Open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          result=success
+          for r in $RESULTS; do
+            if [ "$r" != success ]; then result="$r"; fi
+          done
+          bash .github/scripts/nightly-issue.sh "CI with the race detector" "$result"
