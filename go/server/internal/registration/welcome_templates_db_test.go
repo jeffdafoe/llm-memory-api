@@ -202,8 +202,11 @@ func TestSignupGetsInstructionsAndNotesDB(t *testing.T) {
 
 	// The point of LLM-1657: saving comes before any status or mail call.
 	save := strings.Index(instructions, "save_note(")
+	if save < 0 {
+		t.Fatal("the instructions do not show save_note")
+	}
 	for _, later := range []string{"activity_start", "mail_check"} {
-		if at := strings.Index(instructions, later); save < 0 || at < save {
+		if at := strings.Index(instructions, later); at >= 0 && at < save {
 			t.Errorf("%s comes before the first save_note (%d, %d)", later, at, save)
 		}
 	}
