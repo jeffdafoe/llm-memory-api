@@ -209,6 +209,7 @@ var readRoutes = []readRoute{
 	{name: "admin notes read", run: adminRead(func(c *ContentRoutes) func(http.ResponseWriter, *http.Request) error { return c.notesRead }, readNoteBody), share: true},
 	{name: "admin notes list", run: adminRead(func(c *ContentRoutes) func(http.ResponseWriter, *http.Request) error { return c.notesList }, listBody)},
 	{name: "admin notes list namespaces", run: adminRead(func(c *ContentRoutes) func(http.ResponseWriter, *http.Request) error { return c.notesList }, `{"namespaces":["shared","victim"]}`)},
+	{name: "admin notes tree", run: adminRead(func(c *ContentRoutes) func(http.ResponseWriter, *http.Request) error { return c.notesTree }, `{"namespaces":["shared","victim"]}`)},
 	{name: "admin notes search", run: adminRead(func(c *ContentRoutes) func(http.ResponseWriter, *http.Request) error { return c.notesSearch }, searchBody)},
 	{name: "admin notes search all", run: adminRead(func(c *ContentRoutes) func(http.ResponseWriter, *http.Request) error { return c.notesSearch }, searchAll), share: true},
 	{name: "admin shares list", run: adminRead(func(c *ContentRoutes) func(http.ResponseWriter, *http.Request) error { return c.sharesList }, `{"owner_namespace":"victim"}`)},
