@@ -48,6 +48,9 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     const costBudgetDailyValue = ref('');
     const costBudgetMonthlyValue = ref('');
     const costBudgetSaving = ref(false);
+    // How many times each agent's budgets were saved from this page, by agent
+    // name. Not a ref: the page does not show it. See mergeIntoSelected.
+    const costBudgetSaves = {};
 
     // Usage history
     const agentUsageHistory = ref([]);
@@ -262,7 +265,25 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
 
     // ── Agent loading ────────────────────────────────────────────────────────
 
+    // Put loaded fields into the open dialog's agent. A load that started before
+    // a budget save can answer after it, and its budgets and limits are then the
+    // old ones. The caller passes the save count from when its load started; if
+    // that has changed, the dialog keeps the budgets and limits that it has.
+    function mergeIntoSelected(data, savesAtStart) {
+        const fields = { ...data };
+        if (costBudgetSaves[selectedAgent.value.agent] !== savesAtStart) {
+            delete fields.cost_budget_daily;
+            delete fields.cost_budget_monthly;
+            delete fields.effective_daily_limit;
+            delete fields.effective_monthly_limit;
+        }
+        Object.assign(selectedAgent.value, fields);
+    }
+
     async function loadAgents() {
+        // The dialog can change to another agent during the load, so keep the
+        // counts of all agents.
+        const savesAtStart = { ...costBudgetSaves };
         try {
             const data = await api('/admin/agents');
             agents.value = data.agents;
@@ -276,7 +297,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
                 const updated = data.agents.find(a => a.agent === selectedAgent.value.agent);
                 // Merge list data onto existing selectedAgent so detail-only fields (configuration, expertise, etc.) survive
                 if (updated) {
-                    Object.assign(selectedAgent.value, updated);
+                    mergeIntoSelected(updated, savesAtStart[updated.agent]);
                 } else {
                     selectedAgent.value = null;
                 }
@@ -412,7 +433,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
         function stillSelected() {
             return selectedAgent.value && selectedAgent.value.agent === savedName;
         }
-        // Disables the Save button. The editor stays open until the new limits
+        // Disables Save and Cancel. The editor stays open until the new limits
         // are here, so that the dialog never shows the old ones after a save.
         costBudgetSaving.value = true;
         try {
@@ -423,6 +444,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
                 cost_budget_daily: daily,
                 cost_budget_monthly: monthly
             });
+            costBudgetSaves[savedName] = (costBudgetSaves[savedName] || 0) + 1;
             let message = 'Cost budgets updated';
             let messageType = 'success';
             if (stillSelected()) {
@@ -559,6 +581,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     async function viewAgent(agent) {
         selectedAgent.value = agent;
         const selectedName = agent.agent;
+        const savesAtStart = costBudgetSaves[selectedName];
         agentInstructionsEditing.value = false;
         agentInstructionsExpanded.value = false;
         agentExpertiseEditing.value = false;
@@ -581,7 +604,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
             // Guard against selection changing while requests were in flight
             if (!selectedAgent.value || selectedAgent.value.agent !== selectedName) return;
             // Merge full detail onto the list item
-            Object.assign(selectedAgent.value, detail);
+            mergeIntoSelected(detail, savesAtStart);
             try {
                 agentExpertise.value = typeof detail.expertise === 'string' ? JSON.parse(detail.expertise) : (detail.expertise || []);
             } catch (e) {
