@@ -19,9 +19,5 @@
     "private": true,
     "devDependencies": {
         "vite": "^8.4.5"
-    },
-    "overrides": {
-        "lodash-es": "^4.18.0"
-    },
-    "comment:overrides": "lodash-es override forces CVE-2026-2950/CVE-2026-4800 fix. Remove once mermaid bumps past lodash-es 4.17.x."
+    }
 }
