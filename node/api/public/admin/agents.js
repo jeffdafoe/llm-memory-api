@@ -47,6 +47,10 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     const costBudgetEditing = ref(false);
     const costBudgetDailyValue = ref('');
     const costBudgetMonthlyValue = ref('');
+    const costBudgetSaving = ref(false);
+    // How many times each agent's budgets were saved from this page, by agent
+    // name. Not a ref: the page does not show it. See mergeIntoSelected.
+    const costBudgetSaves = {};
 
     // Usage history
     const agentUsageHistory = ref([]);
@@ -261,7 +265,25 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
 
     // ── Agent loading ────────────────────────────────────────────────────────
 
+    // Put loaded fields into the open dialog's agent. A load that started before
+    // a budget save can answer after it, and its budgets and limits are then the
+    // old ones. The caller passes the save count from when its load started; if
+    // that has changed, the dialog keeps the budgets and limits that it has.
+    function mergeIntoSelected(data, savesAtStart) {
+        const fields = { ...data };
+        if (costBudgetSaves[selectedAgent.value.agent] !== savesAtStart) {
+            delete fields.cost_budget_daily;
+            delete fields.cost_budget_monthly;
+            delete fields.effective_daily_limit;
+            delete fields.effective_monthly_limit;
+        }
+        Object.assign(selectedAgent.value, fields);
+    }
+
     async function loadAgents() {
+        // The dialog can change to another agent during the load, so keep the
+        // counts of all agents.
+        const savesAtStart = { ...costBudgetSaves };
         try {
             const data = await api('/admin/agents');
             agents.value = data.agents;
@@ -275,7 +297,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
                 const updated = data.agents.find(a => a.agent === selectedAgent.value.agent);
                 // Merge list data onto existing selectedAgent so detail-only fields (configuration, expertise, etc.) survive
                 if (updated) {
-                    Object.assign(selectedAgent.value, updated);
+                    mergeIntoSelected(updated, savesAtStart[updated.agent]);
                 } else {
                     selectedAgent.value = null;
                 }
@@ -404,20 +426,58 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     }
 
     async function saveCostBudget() {
+        // Every `await` below lets the page go on, so the user can open another
+        // agent before an answer comes. selectedAgent.value is then that other
+        // agent: remember which one is saved, and check it after each wait.
+        const savedName = selectedAgent.value.agent;
+        function stillSelected() {
+            return selectedAgent.value && selectedAgent.value.agent === savedName;
+        }
+        // Disables Save and Cancel. The editor stays open until the new limits
+        // are here, so that the dialog never shows the old ones after a save.
+        costBudgetSaving.value = true;
         try {
             const daily = costBudgetDailyValue.value === '' ? null : parseFloat(costBudgetDailyValue.value);
             const monthly = costBudgetMonthlyValue.value === '' ? null : parseFloat(costBudgetMonthlyValue.value);
             await api('/admin/agents/update', {
-                agent: selectedAgent.value.agent,
+                agent: savedName,
                 cost_budget_daily: daily,
                 cost_budget_monthly: monthly
             });
-            selectedAgent.value.cost_budget_daily = daily;
-            selectedAgent.value.cost_budget_monthly = monthly;
-            costBudgetEditing.value = false;
-            showToast('Cost budgets updated', 'success');
+            costBudgetSaves[savedName] = (costBudgetSaves[savedName] || 0) + 1;
+            let message = 'Cost budgets updated';
+            let messageType = 'success';
+            if (stillSelected()) {
+                selectedAgent.value.cost_budget_daily = daily;
+                selectedAgent.value.cost_budget_monthly = monthly;
+                // The dialog shows the effective limits, not the budgets. Only
+                // the server can work them out: a blank budget means the
+                // default, and the page does not know the defaults.
+                // This read has its own catch because the budgets are saved by
+                // now: the outer "Failed" would be wrong.
+                try {
+                    const detail = await api('/admin/agents/read', { agent: savedName });
+                    if (stillSelected()) {
+                        selectedAgent.value.effective_daily_limit = detail.effective_daily_limit;
+                        selectedAgent.value.effective_monthly_limit = detail.effective_monthly_limit;
+                    }
+                } catch (err) {
+                    console.error('Failed to read the new limits:', err);
+                    if (stillSelected()) {
+                        message = 'Cost budgets updated, but the new limits could not be loaded. Open the agent again to see them.';
+                        messageType = 'info';
+                    }
+                }
+            }
+            // Another agent's editor may be open by now; leave that one alone.
+            if (stillSelected()) {
+                costBudgetEditing.value = false;
+            }
+            showToast(message, messageType);
         } catch (err) {
             showToast('Failed: ' + err.message, 'error');
+        } finally {
+            costBudgetSaving.value = false;
         }
     }
 
@@ -521,6 +581,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     async function viewAgent(agent) {
         selectedAgent.value = agent;
         const selectedName = agent.agent;
+        const savesAtStart = costBudgetSaves[selectedName];
         agentInstructionsEditing.value = false;
         agentInstructionsExpanded.value = false;
         agentExpertiseEditing.value = false;
@@ -543,7 +604,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
             // Guard against selection changing while requests were in flight
             if (!selectedAgent.value || selectedAgent.value.agent !== selectedName) return;
             // Merge full detail onto the list item
-            Object.assign(selectedAgent.value, detail);
+            mergeIntoSelected(detail, savesAtStart);
             try {
                 agentExpertise.value = typeof detail.expertise === 'string' ? JSON.parse(detail.expertise) : (detail.expertise || []);
             } catch (e) {
@@ -766,7 +827,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
         hostedRealms,
         loadAgents, viewAgent,
         startEditProfile, onProfileProviderChange, toggleProfileRealm, saveProfile,
-        costBudgetEditing, costBudgetDailyValue, costBudgetMonthlyValue, startEditCostBudget, saveCostBudget,
+        costBudgetEditing, costBudgetDailyValue, costBudgetMonthlyValue, costBudgetSaving, startEditCostBudget, saveCostBudget,
         agentUsageHistory, agentUsageLoading, loadUsageHistory,
         providerRank, providerRankLoading, loadProviderRank,
         callDetail, callDetailLoading, viewCallDetail,
