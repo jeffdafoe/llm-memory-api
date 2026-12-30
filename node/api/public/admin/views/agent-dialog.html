@@ -17,7 +17,7 @@
                 <button class="btn btn-secondary btn-compact" @click="agentPassphraseConfirming = false">Cancel</button>
             </div>
             <div v-if="agentNewPassphrase" class="passphrase-bar passphrase-result">
-                New passphrase: <code>{{ agentNewPassphrase }}</code>
+                New passphrase for {{ agentNewPassphraseFor }}: <code>{{ agentNewPassphrase }}</code>
                 <button class="btn btn-secondary btn-compact" @click="agentNewPassphrase = null">Dismiss</button>
             </div>
 
@@ -298,7 +298,7 @@
             <!-- Expertise -->
             <h4>
                 Expertise
-                <button v-if="!agentExpertiseEditing" class="btn btn-ghost btn-compact" @click="startEditExpertise"><i class="icon-edit"></i></button>
+                <button v-if="!agentExpertiseEditing" class="btn btn-ghost btn-compact" :disabled="!agentDetailLoaded" @click="startEditExpertise"><i class="icon-edit"></i></button>
             </h4>
             <div v-if="agentExpertiseEditing" style="margin-bottom: 16px;">
                 <input type="text" v-model="agentExpertiseEditText" placeholder="comma-separated areas">
@@ -315,7 +315,7 @@
             <!-- Startup Instructions (collapsed by default) -->
             <h4>
                 Startup Instructions
-                <button v-if="!agentInstructionsEditing" class="btn btn-ghost btn-compact" @click="startEditInstructions"><i class="icon-edit"></i></button>
+                <button v-if="!agentInstructionsEditing" class="btn btn-ghost btn-compact" :disabled="!agentDetailLoaded" @click="startEditInstructions"><i class="icon-edit"></i></button>
             </h4>
             <div v-if="agentInstructionsEditing">
                 <textarea v-model="agentInstructionsEditContent" rows="12" class="agent-instructions-textarea"></textarea>
