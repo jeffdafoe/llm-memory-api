@@ -34,6 +34,9 @@
                     <span class="tree-count">({{ ns.count }} &middot; {{ formatBytes(ns.total_bytes) }})</span>
                 </div>
                 <div v-if="expandedNamespaces[ns.namespace]" class="tree-children">
+                    <div v-if="treeState[ns.namespace]?.failed" class="tree-message">Could not load this list. <a href="#" @click.prevent="loadTrees([ns.namespace])">Try again</a></div>
+                    <div v-else-if="treeState[ns.namespace]?.loading && !treeState[ns.namespace].loaded" class="tree-message">Loading…</div>
+                    <div v-else-if="treeState[ns.namespace]?.truncated" class="tree-message">Too many to show. The oldest are left out.</div>
                     <template v-for="node in notesTrees[ns.namespace]" :key="node.path">
                         <div v-if="node.type === 'folder'" class="tree-folder">
                             <div class="tree-folder-header" @mousedown.prevent="toggleFolder(ns.namespace, node.path)" @contextmenu="showSyncContextMenu($event, ns.namespace, node.path + '/')" :style="{ paddingLeft: (node.depth * 1.2) + 'em' }">

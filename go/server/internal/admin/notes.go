@@ -42,6 +42,96 @@ type listResult struct {
 	Notes     []notes.ListedNote `json:"notes"`
 }
 
+// readableNamespaces is the names in the body's `namespaces` array, each
+// once, at its first place. Every one is checked for read access, so one
+// unreadable namespace refuses the whole request. done means that the
+// request is answered or failed with err.
+func (rt *ContentRoutes) readableNamespaces(w http.ResponseWriter, r *http.Request, f httpapi.Fields) (names []string, done bool, err error) {
+	elems, valid := f.Array("namespaces")
+	names = make([]string, 0, len(elems))
+	seen := map[string]bool{}
+	for _, e := range elems {
+		var s string
+		if len(e) == 0 || e[0] != '"' || json.Unmarshal(e, &s) != nil || s == "" {
+			valid = false
+			break
+		}
+		if !seen[s] {
+			seen[s] = true
+			names = append(names, s)
+		}
+	}
+	if !valid {
+		return nil, true, httpapi.BadRequest(w, "namespaces must be an array of namespace names")
+	}
+	if len(elems) > maxListNamespaces {
+		return nil, true, httpapi.BadRequest(w, fmt.Sprintf("At most %d namespaces per request", maxListNamespaces))
+	}
+	for _, ns := range names {
+		if err := permissions.ValidateNamespace(ns); err != nil {
+			return nil, true, err
+		}
+		if err := rt.requireAccess(r, ns, permissions.Read); err != nil {
+			return nil, true, err
+		}
+	}
+	return names, false, nil
+}
+
+// maxTreeNotes is the most notes one /admin/notes/tree answer holds, over
+// all its namespaces. It is far more than an account has, and only bounds
+// the memory one request can take (LLM-1437).
+const maxTreeNotes = 20000
+
+// treeResult is one namespace of the tree answer. Truncated says that the
+// namespace has more notes than Notes holds; the oldest are left out.
+type treeResult struct {
+	Namespace string           `json:"namespace"`
+	Notes     []notes.TreeNote `json:"notes"`
+	Truncated bool             `json:"truncated"`
+}
+
+// notesTree is POST /admin/notes/tree: the slug and date of every live note
+// of `namespaces`, for the dashboard's note tree (LLM-1659). With `folder`
+// it is only the notes whose slug starts with that text.
+func (rt *ContentRoutes) notesTree(w http.ResponseWriter, r *http.Request) error {
+	f, ok := httpapi.BodyFields(r)
+	if !ok {
+		return httpapi.NoBody("namespaces")
+	}
+	names, done, err := rt.readableNamespaces(w, r, f)
+	if done {
+		return err
+	}
+	folder, err := f.OptionalString("folder")
+	if err != nil {
+		return err
+	}
+	fence, err := rt.startRead(r, names...)
+	if err != nil {
+		return err
+	}
+	room := rt.treeLimit
+	if room == 0 {
+		room = maxTreeNotes
+	}
+	results := make([]treeResult, 0, len(names))
+	items := make([]permissions.ReadItem, 0, len(names))
+	for _, ns := range names {
+		found, more, err := rt.Notes.Tree(r.Context(), ns, folder, room)
+		if err != nil {
+			return err
+		}
+		room -= len(found)
+		results = append(results, treeResult{Namespace: ns, Notes: found, Truncated: more})
+		items = append(items, permissions.ReadItem{Namespace: ns})
+	}
+	if err := fence.Check(r.Context(), items...); err != nil {
+		return err
+	}
+	return httpapi.WriteJSON(w, http.StatusOK, map[string][]treeResult{"results": results})
+}
+
 // notesList is POST /admin/notes/list: one namespace, or with `namespaces`
 // several in one call (LLM-829). Every namespace of a batch is checked
 // before any is read, so one unreadable namespace refuses the whole batch. A
@@ -53,34 +143,9 @@ func (rt *ContentRoutes) notesList(w http.ResponseWriter, r *http.Request) error
 		return httpapi.NoBody("namespace")
 	}
 	if raw := f.Raw("namespaces"); raw != nil {
-		elems, isArray := f.Array("namespaces")
-		names := make([]string, 0, len(elems))
-		valid := isArray
-		seen := map[string]bool{}
-		for _, e := range elems {
-			var s string
-			if len(e) == 0 || e[0] != '"' || json.Unmarshal(e, &s) != nil || s == "" {
-				valid = false
-				break
-			}
-			if !seen[s] {
-				seen[s] = true
-				names = append(names, s)
-			}
-		}
-		if !valid {
-			return httpapi.BadRequest(w, "namespaces must be an array of namespace names")
-		}
-		if len(elems) > maxListNamespaces {
-			return httpapi.BadRequest(w, fmt.Sprintf("At most %d namespaces per request", maxListNamespaces))
-		}
-		for _, ns := range names {
-			if err := permissions.ValidateNamespace(ns); err != nil {
-				return err
-			}
-			if err := rt.requireAccess(r, ns, permissions.Read); err != nil {
-				return err
-			}
+		names, done, err := rt.readableNamespaces(w, r, f)
+		if done {
+			return err
 		}
 		prefix, err := f.OptionalString("prefix")
 		if err != nil {

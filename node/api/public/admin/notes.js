@@ -50,6 +50,11 @@ mermaid.initialize({
 function useNotes({ api, apiConfirmed, showToast, showConfirm, onEvent }) {
     const notesNamespaces = ref([]);
     const notesTreesRaw = ref({});
+    // One entry per namespace whose tree was asked for:
+    // { loading, loaded, failed, truncated }. No entry: never asked for.
+    const treeState = ref({});
+    const latestTreeRequest = {};            // namespace -> number of its newest request
+    let treeRequestCount = 0;
     const expandedNamespaces = ref({});
     const expandedFolders = ref({});
     const selectedNote = ref(null);
@@ -416,23 +421,45 @@ function useNotes({ api, apiConfirmed, showToast, showConfirm, onEvent }) {
         try {
             const data = await api('/admin/notes/namespaces');
             notesNamespaces.value = data.namespaces;
-            // One request for every tree and one for every share (LLM-829). A
-            // request per namespace (~160 at once) tripped nginx's per-address
-            // burst limit, and the calls that came after it, such as opening a
-            // linked note, failed with 429.
-            const listData = await api('/admin/notes/list', {
-                namespaces: data.namespaces.map(ns => ns.namespace),
-                limit: 500
-            });
-            for (const { namespace, notes } of listData.results) {
-                notesTreesRaw.value[namespace] = buildTree(notes);
-            }
+            // A tree loads when its namespace is expanded (LLM-1659). Here the
+            // ones already on the page are read again, in one request, and
+            // every share in one more. A request per namespace (~160 at once)
+            // tripped nginx's per-address burst limit, and the calls that came
+            // after it, such as opening a linked note, failed with 429 (LLM-829).
+            await loadTrees(data.namespaces.map(ns => ns.namespace).filter(ns => treeState.value[ns]));
             // Load sync mappings, shares, and shared-with-me data
             await loadAllSyncMappings();
             loadTreeShares(data.namespaces);
             loadSharedWithMe();
         } catch (err) {
             console.error('Failed to load notes:', err);
+        }
+    }
+
+    // Load the full trees of these namespaces. Two loads of one namespace can
+    // overlap (expand, then a delete that reloads), and the answers can arrive
+    // in either order, so only the newest request of a namespace may set it.
+    async function loadTrees(namespaces) {
+        if (namespaces.length === 0) return;
+        treeRequestCount++;
+        const request = treeRequestCount;
+        for (const ns of namespaces) {
+            latestTreeRequest[ns] = request;
+            treeState.value[ns] = { ...treeState.value[ns], loading: true, failed: false };
+        }
+        try {
+            const data = await api('/admin/notes/tree', { namespaces });
+            for (const { namespace, notes, truncated } of data.results) {
+                if (latestTreeRequest[namespace] !== request) continue;
+                notesTreesRaw.value[namespace] = buildTree(notes);
+                treeState.value[namespace] = { loading: false, loaded: true, failed: false, truncated };
+            }
+        } catch (err) {
+            console.error('Failed to load the note tree:', err);
+            for (const ns of namespaces) {
+                if (latestTreeRequest[ns] !== request) continue;
+                treeState.value[ns] = { ...treeState.value[ns], loading: false, failed: true };
+            }
         }
     }
 
@@ -454,8 +481,17 @@ function useNotes({ api, apiConfirmed, showToast, showConfirm, onEvent }) {
         return allSyncMappings.value.some(m => m.namespace === namespace && m.slug === slug);
     }
 
+    // Also called with 'shared:<namespace>' keys, whose trees come with
+    // loadSharedWithMe.
     function toggleNamespace(namespace) {
         expandedNamespaces.value[namespace] = !expandedNamespaces.value[namespace];
+        if (expandedNamespaces.value[namespace] && inNoteTree(namespace)) {
+            loadTrees([namespace]);
+        }
+    }
+
+    function inNoteTree(namespace) {
+        return notesNamespaces.value.some(ns => ns.namespace === namespace);
     }
 
     function toggleFolder(namespace, path) {
@@ -478,6 +514,11 @@ function useNotes({ api, apiConfirmed, showToast, showConfirm, onEvent }) {
             }
 
             selectedNote.value = note;
+            // The arrow keys step through the tree, so a note opened from a
+            // link or a search needs its namespace's tree too.
+            if (!treeState.value[namespace] && inNoteTree(namespace)) {
+                loadTrees([namespace]);
+            }
         } catch (err) {
             console.error('Failed to open note:', err);
         }
@@ -847,8 +888,8 @@ function useNotes({ api, apiConfirmed, showToast, showConfirm, onEvent }) {
 
         if (ctx.slug.endsWith('/')) {
             // Folder: list all notes under this prefix and confirm bulk delete
-            api('/admin/notes/list', { namespace: ctx.namespace, prefix: ctx.slug }).then(data => {
-                const notes = data.notes || [];
+            api('/admin/notes/tree', { namespaces: [ctx.namespace], folder: ctx.slug }).then(data => {
+                const { notes, truncated } = data.results[0];
                 if (notes.length === 0) {
                     showToast('Folder is empty', 'info');
                     return;
@@ -857,6 +898,7 @@ function useNotes({ api, apiConfirmed, showToast, showConfirm, onEvent }) {
                 const shown = notes.slice(0, maxShow).map(n => n.slug);
                 let slugList = shown.join('\n  • ');
                 if (notes.length > maxShow) slugList += '\n  … and ' + (notes.length - maxShow) + ' more';
+                if (truncated) slugList += '\n\nThe folder holds more than this. The rest will stay.';
                 showConfirm('Delete ' + notes.length + ' ' + (notes.length === 1 ? 'memory' : 'memories') + ' in "' + ctx.slug + '"?\n\n  • ' + slugList, async () => {
                     let deleted = 0;
                     for (const note of notes) {
@@ -871,7 +913,11 @@ function useNotes({ api, apiConfirmed, showToast, showConfirm, onEvent }) {
                         selectedNote.value = null;
                     }
                     await loadNotes();
-                    showToast(deleted + ' ' + (deleted === 1 ? 'memory' : 'memories') + ' deleted', 'success');
+                    if (deleted < notes.length) {
+                        showToast('Only ' + deleted + ' of ' + notes.length + ' memories deleted', 'error');
+                    } else {
+                        showToast(deleted + ' ' + (deleted === 1 ? 'memory' : 'memories') + ' deleted', 'success');
+                    }
                 });
             }).catch(err => {
                 showToast('Failed to list folder contents: ' + err.message, 'error');
@@ -1109,7 +1155,7 @@ function useNotes({ api, apiConfirmed, showToast, showConfirm, onEvent }) {
     }
 
     return {
-        notesNamespaces, notesTrees, expandedNamespaces, expandedFolders,
+        notesNamespaces, notesTrees, treeState, loadTrees, expandedNamespaces, expandedFolders,
         selectedNote, renderedNoteContent, isMermaid, mermaidContainer, notesSidebarCollapsed, notesFullscreen, toggleFullscreen,
         notesEditing, notesEditTitle, notesEditContent, notesSaving,
         notesSearchQuery, notesSearchResults,
