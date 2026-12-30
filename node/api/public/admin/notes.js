@@ -426,7 +426,10 @@ function useNotes({ api, apiConfirmed, showToast, showConfirm, onEvent }) {
             // every share in one more. A request per namespace (~160 at once)
             // tripped nginx's per-address burst limit, and the calls that came
             // after it, such as opening a linked note, failed with 429 (LLM-829).
-            await loadTrees(data.namespaces.map(ns => ns.namespace).filter(ns => treeState.value[ns]));
+            // The open note's namespace is one of them, also when the note
+            // opened before this list was here.
+            const openNamespace = selectedNote.value?.namespace;
+            await loadTrees(data.namespaces.map(ns => ns.namespace).filter(ns => treeState.value[ns] || ns === openNamespace));
             // Load sync mappings, shares, and shared-with-me data
             await loadAllSyncMappings();
             loadTreeShares(data.namespaces);
@@ -901,13 +904,18 @@ function useNotes({ api, apiConfirmed, showToast, showConfirm, onEvent }) {
                 if (truncated) slugList += '\n\nThe folder holds more than this. The rest will stay.';
                 showConfirm('Delete ' + notes.length + ' ' + (notes.length === 1 ? 'memory' : 'memories') + ' in "' + ctx.slug + '"?\n\n  • ' + slugList, async () => {
                     let deleted = 0;
+                    showToast('Deleting ' + notes.length + ' ' + (notes.length === 1 ? 'memory' : 'memories') + '…', 'info', notes.length * 1000);
                     for (const note of notes) {
+                        // At most 25 requests a second: nginx answers 429 past
+                        // 30 a second (rate-limiting.conf.j2).
+                        const pause = new Promise(resolve => setTimeout(resolve, 40));
                         try {
                             await api('/admin/notes/delete', { namespace: ctx.namespace, slug: note.slug });
                             deleted++;
                         } catch (err) {
                             console.error('Failed to delete ' + note.slug + ':', err);
                         }
+                        await pause;
                     }
                     if (selectedNote.value && selectedNote.value.namespace === ctx.namespace && selectedNote.value.slug.startsWith(ctx.slug)) {
                         selectedNote.value = null;
