@@ -12,6 +12,7 @@ import (
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/jsutil"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/mail"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/providers"
 )
 
@@ -179,11 +180,27 @@ func imageLines(images []mailImage) string {
 	return b.String()
 }
 
-// ackMailSQL acks the mail unless it was unsent. Unsend is the same kind of
-// conditional UPDATE (acked_at IS NULL), so the two cannot both win: once
-// the ack lands the sender can no longer unsend, and an unsend that landed
-// first leaves the ack with no row (LLM-1285).
-const ackMailSQL = "UPDATE mail SET acked_at = NOW() WHERE id = $1 AND to_actor_id = $2 AND acked_at IS NULL AND deleted_at IS NULL"
+// ackMailSQL acks the mail unless it was unsent.
+const ackMailSQL = mail.AckLiveSQL
+
+// notRetried ends the notice of a refusal that a later send can get past.
+const notRetried = "This mail was not answered and will not be tried again. Please send it again later."
+
+// refuseMail tells the sender why their mail gets no answer, then acks the
+// mail. Nothing looks at a refused mail a second time, so without the ack it
+// stayed unread until its sender unsent it (LLM-1660). An error means the
+// notice was not sent; the mail is then not acked here.
+func (s *Service) refuseMail(ctx context.Context, agent *Agent, fromAgent, mailID, subject, notice string) error {
+	if _, err := s.Mail.Send(ctx, fromAgent, agent.Name, subject, notice, mailID); err != nil {
+		return err
+	}
+	// Only logged: the sender has the notice, and returning the error would
+	// send them a second one ("Delivery failed").
+	if _, err := s.DB.Exec(ctx, ackMailSQL, mailID, agent.ActorID); err != nil {
+		s.logVA("refused-mail-ack-failed", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "mailId", Value: mailID}, {Key: "error", Value: err.Error()}})
+	}
+	return nil
+}
 
 // unsentPlaceholder stands in the call log for the text of a mail that was
 // unsent while the model answered it.
@@ -207,13 +224,14 @@ func (s *Service) mailLive(ctx context.Context, mailID string, actorID int) (boo
 
 // HandleDirectMail is handleDirectMail: a virtual agent's reply to mail an
 // agent sent it. The reply is threaded onto the mail and the mail acked. An
-// agent short of settings, rate-limited or over its cost limit sends an
-// [Error] notice instead. A failed call is retried on the backoff, with a
-// [Retrying] notice after the first failure; when it fails for good the
-// mail is acked and a "Delivery failed" notice sent. Learning extraction
-// runs in the background after the reply. No transcript is saved: a virtual
-// agent's transcripts fed only its dream, which LLM-1298 turned off outside
-// the village, and they held every correspondent's mail.
+// agent short of settings, rate-limited, over its cost limit or unable to
+// read the mail's images sends an [Error] notice instead, and the mail is
+// acked and not tried again (refuseMail). A failed call is retried on the
+// backoff, with a [Retrying] notice after the first failure; when it fails
+// for good the mail is acked and a "Delivery failed" notice sent. Learning
+// extraction runs in the background after the reply. No transcript is
+// saved: a virtual agent's transcripts fed only its dream, which LLM-1298
+// turned off outside the village, and they held every correspondent's mail.
 //
 // An error is returned only when the agent or the mail cannot be read; the
 // rest is answered in mail. ctx must outlive a slow provider and the retry
@@ -250,8 +268,8 @@ func (s *Service) HandleDirectMail(ctx context.Context, virtualAgentName, fromAg
 	// Checked after the mail is read, so the notice threads onto its subject.
 	if missing := missingConfigParts(agent); len(missing) > 0 {
 		s.logVA("direct-mail-skip", logger.Fields{{Key: "agent", Value: virtualAgentName}, {Key: "reason", Value: "missing config"}})
-		if _, err := s.Mail.Send(ctx, fromAgent, virtualAgentName, replySubject(m.Subject),
-			unanswerableNotice(virtualAgentName, "missing-config", missing), mailID); err != nil {
+		if err := s.refuseMail(ctx, agent, fromAgent, mailID, replySubject(m.Subject),
+			unanswerableNotice(virtualAgentName, "missing-config", missing)); err != nil {
 			s.logVA("error-feedback-failed", logger.Fields{{Key: "agent", Value: virtualAgentName}, {Key: "error", Value: err.Error()}})
 		}
 		return nil
@@ -299,10 +317,9 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 	if len(m.Images) > 0 {
 		if !providers.SupportsImages(provider, model) {
 			s.logVA("direct-mail-images-unsupported", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "provider", Value: provider}, {Key: "model", Value: model}, {Key: "mailId", Value: mailID}})
-			_, err := s.Mail.Send(ctx, fromAgent, agent.Name, subject,
+			return s.refuseMail(ctx, agent, fromAgent, mailID, subject,
 				fmt.Sprintf("[Error] This mail has %d image attachment(s), and %s's model (%s %s) is not set up to read images, so it was not answered.",
-					len(m.Images), agent.Name, provider, model), mailID)
-			return err
+					len(m.Images), agent.Name, provider, model))
 		}
 		images := make([]providers.Image, len(m.Images))
 		for i, img := range m.Images {
@@ -321,14 +338,11 @@ func (s *Service) answerMail(ctx context.Context, agent *Agent, fromAgent, mailI
 	switch {
 	case errors.As(err, &rateLimited):
 		s.logVA("direct-mail-rate-limited", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "from", Value: fromAgent}, {Key: "mailId", Value: mailID}})
-		_, err := s.Mail.Send(ctx, fromAgent, agent.Name, subject,
-			"[Error] Rate limited — too many API calls. Please wait before trying again.", mailID)
-		return err
+		return s.refuseMail(ctx, agent, fromAgent, mailID, subject, "[Error] Rate limited — too many API calls. "+notRetried)
 	case errors.As(err, &overCost):
 		reason := overCost.Reason
 		s.logVA("direct-mail-over-cost-limit", logger.Fields{{Key: "agent", Value: agent.Name}, {Key: "from", Value: fromAgent}, {Key: "mailId", Value: mailID}, {Key: "reason", Value: reason}})
-		_, err := s.Mail.Send(ctx, fromAgent, agent.Name, subject, "[Error] "+reason, mailID)
-		return err
+		return s.refuseMail(ctx, agent, fromAgent, mailID, subject, "[Error] "+reason+". "+notRetried)
 	case err != nil:
 		return err
 	}

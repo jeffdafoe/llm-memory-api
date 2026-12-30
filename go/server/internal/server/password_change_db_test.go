@@ -66,15 +66,19 @@ func (fx *accountFixture) appToken() string {
 	return auth.HMACToken("test-secret", "norma", salt)
 }
 
-// waitForLock waits until a query in this database waits for a row lock: the
-// request under test is at its guarded write.
-func (fx *accountFixture) waitForLock() {
+// waitForLock waits until a query in this database that is LIKE query waits for
+// a lock: the request under test is at its guarded write. The query is named
+// because others can wait too. auth.Heartbeat stamps actors.last_seen in the
+// background, so a stamp from an earlier request can wait for a locked actor
+// before the request under test has read anything (LLM-1660).
+func (fx *accountFixture) waitForLock(query string) {
 	fx.t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		var n int
 		if err := fx.pool.QueryRow(context.Background(),
-			"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").Scan(&n); err != nil {
+			"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1",
+			query).Scan(&n); err != nil {
 			fx.t.Fatal(err)
 		}
 		if n > 0 {
@@ -82,7 +86,7 @@ func (fx *accountFixture) waitForLock() {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	fx.t.Fatal("no query waited for the row lock")
+	fx.t.Fatalf("no query like %q waited for a lock", query)
 }
 
 // Changing your own password ends your other web sessions and disconnects your
@@ -249,7 +253,7 @@ func TestLoginDuringPasswordChangeDB(t *testing.T) {
 		code, _ := fx.post("", "/admin/login", `{"username":"norma","password":"`+oldPassword+`"}`)
 		answer <- code
 	}()
-	fx.waitForLock()
+	fx.waitForLock("INSERT INTO sessions%")
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +311,7 @@ func TestChangePasswordLosesToResetDB(t *testing.T) {
 			`{"current_password":"`+oldPassword+`","new_password":"a brand new password"}`)
 		answer <- code
 	}()
-	fx.waitForLock()
+	fx.waitForLock("UPDATE actors SET password_hash%")
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
