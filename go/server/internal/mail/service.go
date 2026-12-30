@@ -226,10 +226,18 @@ func (s *Service) insertMail(ctx context.Context, toID, fromID int, subject, bod
 	return id, sentAt, tx.Commit(ctx)
 }
 
+// AckLiveSQL acks one mail unless it was unsent. Unsend is the same kind of
+// conditional UPDATE (acked_at IS NULL), so the two cannot both win: once
+// the ack lands the sender can no longer unsend, and an unsend that landed
+// first leaves the ack with no row (LLM-1285). It is here and not in
+// virtualagent, which uses it too, because that package imports this one.
+const AckLiveSQL = "UPDATE mail SET acked_at = NOW() WHERE id = $1 AND to_actor_id = $2 AND acked_at IS NULL AND deleted_at IS NULL"
+
 // triggerVirtualAgent answers direct mail to a virtual agent from an agent
 // that is not one. A sender without access gets the unanswerable notice,
 // sent AS the virtual agent so it reads as that agent's reply (LLM-669); the
-// virtual-sender check stops the notice from triggering again.
+// virtual-sender check stops the notice from triggering again. The refused
+// mail is then acked, since nothing looks at it a second time (LLM-1660).
 func (s *Service) triggerVirtualAgent(ctx context.Context, toActor, fromActor actors.Actor, toAgent, fromAgent, subject, mailID string) error {
 	recipientVirtual, err := s.isVirtual(ctx, toActor.ID)
 	if err != nil {
@@ -252,7 +260,10 @@ func (s *Service) triggerVirtualAgent(ctx context.Context, toActor, fromActor ac
 		if !strings.HasPrefix(subject, "Re: ") {
 			errSubject = "Re: " + subject
 		}
-		_, err := s.Send(ctx, fromAgent, toAgent, errSubject, s.Agents.UnanswerableNotice(toAgent, "no-access", nil), mailID)
+		if _, err := s.Send(ctx, fromAgent, toAgent, errSubject, s.Agents.UnanswerableNotice(toAgent, "no-access", nil), mailID); err != nil {
+			return err
+		}
+		_, err := s.DB.Exec(ctx, AckLiveSQL, mailID, toActor.ID)
 		return err
 	}
 	if err := s.Agents.HandleDirectMail(ctx, toAgent, fromAgent, mailID); err != nil {

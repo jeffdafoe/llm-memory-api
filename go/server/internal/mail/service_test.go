@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -153,7 +154,8 @@ func TestSendFromSystem(t *testing.T) {
 
 // A sender without access to a virtual recipient gets the notice back, sent
 // as the virtual agent, in reply to the original; the notice itself starts
-// no further dispatch (its sender is virtual).
+// no further dispatch (its sender is virtual). The refused mail is acked
+// (LLM-1660).
 func TestSendToVirtualAgentWithoutAccess(t *testing.T) {
 	s, mock := newService(t)
 	yes, no := true, false
@@ -173,6 +175,8 @@ func TestSendToVirtualAgentWithoutAccess(t *testing.T) {
 	// The notice's own trigger: recipient agent-a is not virtual, so it stops.
 	expectVirtual(mock, 11, &no)
 	expectVirtual(mock, 20, &yes)
+	mock.ExpectExec(regexp.QuoteMeta(AckLiveSQL)).WithArgs(mailID, 20).
+		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 	if _, err := s.Send(context.Background(), "helper", "agent-a", "Question", "Hi", ""); err != nil {
 		t.Fatal(err)

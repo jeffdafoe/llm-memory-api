@@ -10815,8 +10815,15 @@
       "other",
       "va",
       "Re: Build question",
-      "[Error] Rate limited — too many API calls. Please wait before trying again.",
+      "[Error] Rate limited — too many API calls. This mail was not answered and will not be tried again. Please send it again later.",
       "a1b2c3d4-0000-4000-8000-000000000001"
+     ]
+    },
+    {
+     "kind": "mail-ack",
+     "params": [
+      "a1b2c3d4-0000-4000-8000-000000000001",
+      "7"
      ]
     }
    ],
@@ -10966,7 +10973,7 @@
       "other",
       "va",
       "Re: Build question",
-      "[Error] Rate limited — too many API calls. Please wait before trying again.",
+      "[Error] Rate limited — too many API calls. This mail was not answered and will not be tried again. Please send it again later.",
       "a1b2c3d4-0000-4000-8000-000000000001"
      ]
     },
@@ -11191,8 +11198,15 @@
       "other",
       "va",
       "Re: Build question",
-      "[Error] Daily cost limit exceeded ($0.6000 / $0.50)",
+      "[Error] Daily cost limit exceeded ($0.6000 / $0.50). This mail was not answered and will not be tried again. Please send it again later.",
       "a1b2c3d4-0000-4000-8000-000000000001"
+     ]
+    },
+    {
+     "kind": "mail-ack",
+     "params": [
+      "a1b2c3d4-0000-4000-8000-000000000001",
+      "7"
      ]
     }
    ],
@@ -11320,6 +11334,13 @@
       "[Error] va cannot reply: it has no API key set. Its owner can add it in the dashboard (Agents → va).",
       "a1b2c3d4-0000-4000-8000-000000000001"
      ]
+    },
+    {
+     "kind": "mail-ack",
+     "params": [
+      "a1b2c3d4-0000-4000-8000-000000000001",
+      "7"
+     ]
     }
    ],
    "logs": [
@@ -11424,6 +11445,13 @@
       "Re: x",
       "[Error] va cannot reply: it has no API key, provider, model set. Its owner can add them in the dashboard (Agents → va).",
       "a1b2c3d4-0000-4000-8000-000000000001"
+     ]
+    },
+    {
+     "kind": "mail-ack",
+     "params": [
+      "a1b2c3d4-0000-4000-8000-000000000001",
+      "7"
      ]
     }
    ],

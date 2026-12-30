@@ -150,7 +150,7 @@ func TestDirectMailWithImagesSendsThemToTheModel(t *testing.T) {
 }
 
 // A model not known to read images gets no call; the sender is told in a
-// threaded [Error] reply.
+// threaded [Error] reply, and the mail is acked (LLM-1660).
 func TestDirectMailWithImagesToATextModelIsRefused(t *testing.T) {
 	c, _ := imageScenario(t, "openrouter", "meta-llama/llama-3.3-70b")
 	s, r := newService(t, &c.scenario)
@@ -164,8 +164,11 @@ func TestDirectMailWithImagesToATextModelIsRefused(t *testing.T) {
 	if len(r.calls) != 0 {
 		t.Errorf("%d provider call(s); want none", len(r.calls))
 	}
-	sent := false
+	sent, acked := false, false
 	for _, q := range r.queries {
+		if q.Kind == "mail-ack" && *q.Params[0] == c.MailID {
+			acked = true
+		}
 		if q.Kind != "mail-send" {
 			continue
 		}
@@ -176,5 +179,8 @@ func TestDirectMailWithImagesToATextModelIsRefused(t *testing.T) {
 	}
 	if !sent {
 		t.Error("no [Error] reply threaded on the mail")
+	}
+	if !acked {
+		t.Error("the refused mail is not acked")
 	}
 }
