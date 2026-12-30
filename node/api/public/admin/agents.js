@@ -32,6 +32,12 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     const agentExpertiseSaving = ref(false);
     const agentPassphraseConfirming = ref(false);
     const agentNewPassphrase = ref(null);
+    const agentNewPassphraseFor = ref(''); // the agent that it belongs to
+    // True when viewAgent has loaded the instructions and the expertise. Their
+    // Edit buttons wait for it: an editor opened before that starts empty, and
+    // saving it would replace what the server has.
+    const agentDetailLoaded = ref(false);
+    let currentDetailRequest = 0; // goes up when viewAgent starts a load
     const agentProfileEditing = ref(false);
     const agentProfileProvider = ref('');
     const agentProfileModel = ref('');
@@ -265,6 +271,15 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
 
     // ── Agent loading ────────────────────────────────────────────────────────
 
+    // Is the dialog (still) open for this agent? Every `await` lets the page go
+    // on, so the user can close the dialog or open another agent before an answer
+    // comes, and selectedAgent.value is then null or that other agent. A function
+    // that waits keeps the agent's name, and the values it sends, from before
+    // the wait, and asks this before it changes the dialog.
+    function isSelected(name) {
+        return selectedAgent.value !== null && selectedAgent.value.agent === name;
+    }
+
     // Put loaded fields into the open dialog's agent. A load that started before
     // a budget save can answer after it, and its budgets and limits are then the
     // old ones. The caller passes the save count from when its load started; if
@@ -284,6 +299,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
         // The dialog can change to another agent during the load, so keep the
         // counts of all agents.
         const savesAtStart = { ...costBudgetSaves };
+        const openAtStart = selectedAgent.value;
         try {
             const data = await api('/admin/agents');
             agents.value = data.agents;
@@ -298,7 +314,9 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
                 // Merge list data onto existing selectedAgent so detail-only fields (configuration, expertise, etc.) survive
                 if (updated) {
                     mergeIntoSelected(updated, savesAtStart[updated.agent]);
-                } else {
+                } else if (selectedAgent.value === openAtStart) {
+                    // The agent is gone. One opened after this load started can
+                    // be new and so not in this answer: leave its dialog open.
                     selectedAgent.value = null;
                 }
             }
@@ -351,6 +369,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     }
 
     async function saveProfile() {
+        const savedName = selectedAgent.value.agent;
         agentProfileSaving.value = true;
         try {
             // Distinguish empty (= clear quota, fall back to system default)
@@ -378,7 +397,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
                 quotaBytes = bytes;
             }
             const body = {
-                agent: selectedAgent.value.agent,
+                agent: savedName,
                 provider: agentProfileProvider.value || null,
                 model: agentProfileModel.value || null,
                 personality: agentProfilePersonality.value || null,
@@ -389,25 +408,29 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
             // the dialog does not show them and the save leaves them out.
             if (isSuperadmin()) {
                 body.storage_quota = quotaBytes;
-                body.realms = agentProfileRealms.value;
+                body.realms = [...agentProfileRealms.value];
             }
             if (agentProfileApiKey.value) {
                 body.api_key = agentProfileApiKey.value;
             }
             await api('/admin/agents/update', body);
-            selectedAgent.value.provider = agentProfileProvider.value || null;
-            selectedAgent.value.model = agentProfileModel.value || null;
-            selectedAgent.value.personality = agentProfilePersonality.value || null;
-            selectedAgent.value.dream_mode = agentProfileDreamMode.value || 'none';
-            selectedAgent.value.learning_enabled = agentProfileLearningEnabled.value;
-            if (isSuperadmin()) {
-                selectedAgent.value.storage_quota = quotaBytes;
-                selectedAgent.value.realms = [...agentProfileRealms.value];
+            if (isSelected(savedName)) {
+                // From the body, not from the form: the form can hold another
+                // agent's values by now.
+                selectedAgent.value.provider = body.provider;
+                selectedAgent.value.model = body.model;
+                selectedAgent.value.personality = body.personality;
+                selectedAgent.value.dream_mode = body.dream_mode;
+                selectedAgent.value.learning_enabled = body.learning_enabled;
+                if (body.realms) {
+                    selectedAgent.value.storage_quota = body.storage_quota;
+                    selectedAgent.value.realms = body.realms;
+                }
+                if (body.api_key) {
+                    selectedAgent.value.has_api_key = true;
+                }
+                agentProfileEditing.value = false;
             }
-            if (agentProfileApiKey.value) {
-                selectedAgent.value.has_api_key = true;
-            }
-            agentProfileEditing.value = false;
             showToast('Profile updated', 'success');
         } catch (err) {
             console.error('Failed to save profile:', err);
@@ -426,13 +449,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     }
 
     async function saveCostBudget() {
-        // Every `await` below lets the page go on, so the user can open another
-        // agent before an answer comes. selectedAgent.value is then that other
-        // agent: remember which one is saved, and check it after each wait.
         const savedName = selectedAgent.value.agent;
-        function stillSelected() {
-            return selectedAgent.value && selectedAgent.value.agent === savedName;
-        }
         // Disables Save and Cancel. The editor stays open until the new limits
         // are here, so that the dialog never shows the old ones after a save.
         costBudgetSaving.value = true;
@@ -447,7 +464,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
             costBudgetSaves[savedName] = (costBudgetSaves[savedName] || 0) + 1;
             let message = 'Cost budgets updated';
             let messageType = 'success';
-            if (stillSelected()) {
+            if (isSelected(savedName)) {
                 selectedAgent.value.cost_budget_daily = daily;
                 selectedAgent.value.cost_budget_monthly = monthly;
                 // The dialog shows the effective limits, not the budgets. Only
@@ -457,20 +474,20 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
                 // now: the outer "Failed" would be wrong.
                 try {
                     const detail = await api('/admin/agents/read', { agent: savedName });
-                    if (stillSelected()) {
+                    if (isSelected(savedName)) {
                         selectedAgent.value.effective_daily_limit = detail.effective_daily_limit;
                         selectedAgent.value.effective_monthly_limit = detail.effective_monthly_limit;
                     }
                 } catch (err) {
                     console.error('Failed to read the new limits:', err);
-                    if (stillSelected()) {
+                    if (isSelected(savedName)) {
                         message = 'Cost budgets updated, but the new limits could not be loaded. Open the agent again to see them.';
                         messageType = 'info';
                     }
                 }
             }
             // Another agent's editor may be open by now; leave that one alone.
-            if (stillSelected()) {
+            if (isSelected(savedName)) {
                 costBudgetEditing.value = false;
             }
             showToast(message, messageType);
@@ -483,10 +500,13 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
 
     async function loadUsageHistory() {
         if (!selectedAgent.value) return;
+        const name = selectedAgent.value.agent;
         agentUsageLoading.value = true;
         try {
-            const data = await api('/admin/agents/usage', { agent: selectedAgent.value.agent, limit: 50 });
-            agentUsageHistory.value = data.usage;
+            const data = await api('/admin/agents/usage', { agent: name, limit: 50 });
+            if (isSelected(name)) {
+                agentUsageHistory.value = data.usage;
+            }
         } catch (err) {
             console.error('Failed to load usage:', err);
         } finally {
@@ -498,9 +518,11 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     // show the ladders of the selected agent's model.
     async function loadProviderRank() {
         if (!selectedAgent.value) return;
+        const name = selectedAgent.value.agent;
         providerRankLoading.value = true;
         try {
             const data = await api('/admin/agents/provider-rank', {});
+            if (!isSelected(name)) return;
             const model = selectedAgent.value.model;
             providerRank.value = (data.ladders || []).filter(l => l.model === model);
         } catch (err) {
@@ -512,13 +534,18 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
 
     async function viewCallDetail(usageRow) {
         if (!usageRow.call_id) return;
+        const name = selectedAgent.value.agent;
         callDetailLoading.value = true;
         try {
             const data = await api('/admin/agents/call-detail', { call_id: usageRow.call_id });
-            callDetail.value = data.call;
+            if (isSelected(name)) {
+                callDetail.value = data.call;
+            }
         } catch (err) {
             console.error('Failed to load call detail:', err);
-            callDetail.value = null;
+            if (isSelected(name)) {
+                callDetail.value = null;
+            }
         } finally {
             callDetailLoading.value = false;
         }
@@ -542,6 +569,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     }
 
     async function saveSettings() {
+        const savedName = selectedAgent.value.agent;
         agentSettingsSaving.value = true;
         try {
             // Stamp config version from the model registry
@@ -551,22 +579,24 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
                 configCopy._configVersion = version;
             }
             const body = {
-                agent: selectedAgent.value.agent,
+                agent: savedName,
                 configuration: configCopy
             };
             await api('/admin/agents/update', body);
-            selectedAgent.value.configuration = JSON.stringify(configCopy);
-            // Sync legacy columns for display consistency
-            if (agentSettingsConfig.value.cache_prompts !== undefined) {
-                selectedAgent.value.cache_prompts = agentSettingsConfig.value.cache_prompts;
+            if (isSelected(savedName)) {
+                selectedAgent.value.configuration = JSON.stringify(configCopy);
+                // Sync legacy columns for display consistency
+                if (configCopy.cache_prompts !== undefined) {
+                    selectedAgent.value.cache_prompts = configCopy.cache_prompts;
+                }
+                if (configCopy.max_tokens !== undefined) {
+                    selectedAgent.value.max_tokens = configCopy.max_tokens;
+                }
+                if (configCopy.temperature !== undefined) {
+                    selectedAgent.value.temperature = configCopy.temperature;
+                }
+                agentSettingsEditing.value = false;
             }
-            if (agentSettingsConfig.value.max_tokens !== undefined) {
-                selectedAgent.value.max_tokens = agentSettingsConfig.value.max_tokens;
-            }
-            if (agentSettingsConfig.value.temperature !== undefined) {
-                selectedAgent.value.temperature = agentSettingsConfig.value.temperature;
-            }
-            agentSettingsEditing.value = false;
             showToast('Settings updated', 'success');
         } catch (err) {
             console.error('Failed to save settings:', err);
@@ -595,6 +625,12 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
         agentNewPassphrase.value = null;
         loadProviderRegistry();
         agentExpertise.value = [];
+        agentInstructions.value = '';
+        agentDetailLoaded.value = false;
+        // The name is not enough here: when an agent is closed and opened again,
+        // the first load can answer last, with instructions from before a save.
+        currentDetailRequest++;
+        const request = currentDetailRequest;
         // Fetch full agent detail (includes configuration) and instructions in parallel
         try {
             const [detail, instData] = await Promise.all([
@@ -602,7 +638,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
                 api('/admin/agents/instructions/read', { agent: selectedName })
             ]);
             // Guard against selection changing while requests were in flight
-            if (!selectedAgent.value || selectedAgent.value.agent !== selectedName) return;
+            if (request !== currentDetailRequest || !isSelected(selectedName)) return;
             // Merge full detail onto the list item
             mergeIntoSelected(detail, savesAtStart);
             try {
@@ -611,9 +647,12 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
                 agentExpertise.value = [];
             }
             agentInstructions.value = instData.instructions;
+            agentDetailLoaded.value = true;
         } catch (err) {
             console.error('Failed to load agent detail:', err);
-            agentInstructions.value = '';
+            if (request === currentDetailRequest && isSelected(selectedName)) {
+                showToast('Could not load all details of ' + selectedName + '. Open it again to edit them.', 'error');
+            }
         }
     }
 
@@ -629,14 +668,15 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     }
 
     async function saveInstructions() {
+        const savedName = selectedAgent.value.agent;
+        const content = agentInstructionsEditContent.value;
         agentInstructionsSaving.value = true;
         try {
-            await api('/admin/agents/instructions/save', {
-                agent: selectedAgent.value.agent,
-                content: agentInstructionsEditContent.value
-            });
-            agentInstructions.value = agentInstructionsEditContent.value;
-            agentInstructionsEditing.value = false;
+            await api('/admin/agents/instructions/save', { agent: savedName, content });
+            if (isSelected(savedName)) {
+                agentInstructions.value = content;
+                agentInstructionsEditing.value = false;
+            }
         } catch (err) {
             console.error('Failed to save instructions:', err);
             showToast('Failed to save: ' + err.message, 'error');
@@ -657,6 +697,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     }
 
     async function saveExpertise() {
+        const savedName = selectedAgent.value.agent;
         agentExpertiseSaving.value = true;
         try {
             const items = agentExpertiseEditText.value
@@ -664,11 +705,13 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
                 .map(s => s.trim())
                 .filter(s => s.length > 0);
             const data = await api('/admin/agents/expertise/save', {
-                agent: selectedAgent.value.agent,
+                agent: savedName,
                 expertise: items
             });
-            agentExpertise.value = data.expertise;
-            agentExpertiseEditing.value = false;
+            if (isSelected(savedName)) {
+                agentExpertise.value = data.expertise;
+                agentExpertiseEditing.value = false;
+            }
         } catch (err) {
             console.error('Failed to save expertise:', err);
             showToast('Failed to save: ' + err.message, 'error');
@@ -684,10 +727,13 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
         agentPassphraseConfirming.value = false;
         try {
             const data = await apiConfirmed('/admin/agents/reset-passphrase', { agent });
+            // Shown also when the dialog is open for another agent by now: the
+            // server gives it only once. The dialog says whose it is.
             agentNewPassphrase.value = data.passphrase;
+            agentNewPassphraseFor.value = agent;
             await loadAgents();
             const updated = agents.value.find(a => a.agent === agent);
-            if (updated && selectedAgent.value && selectedAgent.value.agent === agent) {
+            if (updated && isSelected(agent)) {
                 Object.assign(selectedAgent.value, updated);
             }
         } catch (err) {
@@ -787,17 +833,20 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     async function deleteAgent() {
         if (!selectedAgent.value) return;
         const name = selectedAgent.value.agent;
+        const actorId = selectedAgent.value.actor_id;
         const confirmed = await showConfirm('Permanently delete "' + name + '" and ALL associated data (notes, mail, chat, discussions)? This cannot be undone.');
         if (!confirmed) return;
         agentDeleting.value = true;
         try {
-            const data = await api('/admin/actors/delete', { actor_id: selectedAgent.value.actor_id });
+            const data = await api('/admin/actors/delete', { actor_id: actorId });
             let msg = 'Deleted "' + name + '"';
             if (data.deleted && data.deleted.virtual_agents && data.deleted.virtual_agents.length > 0) {
                 msg += ' and virtual agents: ' + data.deleted.virtual_agents.join(', ');
             }
             showToast(msg, 'success');
-            selectedAgent.value = null;
+            if (isSelected(name)) {
+                selectedAgent.value = null;
+            }
             loadAgents();
         } catch (err) {
             console.error('Failed to delete agent:', err);
@@ -821,7 +870,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
         // Agent detail
         agentInstructions, agentInstructionsEditing, agentInstructionsExpanded, agentInstructionsEditContent, agentInstructionsSaving,
         agentExpertise, agentExpertiseEditing, agentExpertiseEditText, agentExpertiseSaving,
-        agentPassphraseConfirming, agentNewPassphrase,
+        agentPassphraseConfirming, agentNewPassphrase, agentNewPassphraseFor, agentDetailLoaded,
         agentProfileEditing, agentProfileProvider, agentProfileModel, agentProfileApiKey, agentProfilePersonality, agentProfileDreamMode,
         agentProfileLearningEnabled, agentProfileStorageQuota, agentProfileRealms, agentProfileSaving,
         hostedRealms,
