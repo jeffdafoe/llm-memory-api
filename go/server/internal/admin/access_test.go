@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,6 +98,21 @@ func TestTemplatesSaveTypeOrder(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A welcome-reference template without a slug is refused: two of them would
+// be saved as the same note (LLM-1657).
+func TestTemplatesSaveReferenceNeedsASlug(t *testing.T) {
+	rt, _, _ := newRoutes(t, nil)
+	for _, content := range []string{`no header`, `---\ntitle: T\n---\n\nbody`} {
+		rec := httptest.NewRecorder()
+		if err := rt.templatesSave(rec, request(`{"name":"n","kind":"welcome-reference","content":"`+content+`"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "require a slug") {
+			t.Errorf("%s: %d %s", content, rec.Code, rec.Body)
+		}
 	}
 }
 

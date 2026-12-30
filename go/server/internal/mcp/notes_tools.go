@@ -739,6 +739,11 @@ func (s *Server) grep(ctx context.Context, args *jsutil.Object, c caller) (strin
 // (notes.GrepAnswer.Truncated).
 const grepTruncatedNotice = "INCOMPLETE: the matching notes hold more text than one grep reads. The most recently updated notes come first; older notes, or the last lines of the last note, are left out. To see the rest, use a narrower pattern or one namespace."
 
+// noSavedNotesNotice starts a read_instructions answer until the account saves
+// its first note. The instructions are the same text in every conversation, so
+// without it an agent cannot see that the earlier ones left nothing.
+const noSavedNotesNotice = "**You have no saved notes yet.** Earlier conversations left nothing here for you to read. In this conversation, use save_note to save at least `notes/user-profile` (what you know about your user) and `notes/active-work` (what you are working on). Save them now, not at the end. This notice goes away after your first saved note."
+
 func (s *Server) readInstructions(ctx context.Context, args *jsutil.Object, c caller) (string, error) {
 	config, found, err := agent.LoadInstructions(ctx, s.DB, c.actorID)
 	if err != nil {
@@ -747,7 +752,16 @@ func (s *Server) readInstructions(ctx context.Context, args *jsutil.Object, c ca
 	if !found {
 		return "", errors.New("Agent not found")
 	}
+	saved, err := agent.HasSavedNotes(ctx, s.DB, c.namespace)
+	if err != nil {
+		return "", err
+	}
 	var parts []string
+	// First, so that the agent reads it before the instructions, and a client
+	// that cuts a long answer at its end does not lose it.
+	if !saved {
+		parts = append(parts, noSavedNotesNotice)
+	}
 	globalBootstrap, err := s.Config.Get("global_bootstrap")
 	if err != nil {
 		return "", err

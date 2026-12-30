@@ -29,6 +29,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/mail"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/notes"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/pgbind"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/welcome"
 )
 
 // namePattern is the rule for a new agent name (after trim and lowercase).
@@ -421,6 +422,9 @@ func (rt *Routes) register(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := rt.saveGettingStarted(ctx, agentName, phrase, apiKey, actorID); err != nil {
 		rt.Log.Errorf("Registration welcome-note template error: %s", err)
+	}
+	if err := welcome.SaveReferences(ctx, rt.DB, rt.Notes, agentName, actorID); err != nil {
+		rt.Log.Errorf("Registration welcome-reference template error: %s", err)
 	}
 
 	httpapi.WriteJSON(w, http.StatusOK, struct {

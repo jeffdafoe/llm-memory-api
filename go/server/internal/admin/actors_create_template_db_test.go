@@ -3,35 +3,45 @@ package admin
 import (
 	"context"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/actors"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/config"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/mail"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/memory"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/notes"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/testutil"
 )
 
 // Naming a welcome template on actors/create copies it into the new agent,
 // so it needs templates:read as well as the route's agents:write
 // (LLM-1308). Account 12 holds only agents:write; 14 holds templates:read
-// too. Template 31 is a welcome template, 32 a welcome-note template.
+// too. Template 31 is a welcome template, 32 a welcome-note template. 33 and
+// 34 are welcome-reference templates, which come with any welcome template
+// (LLM-1657); 33 cannot be saved, and that stops neither 34 nor the mail.
 func TestActorsCreateTemplateNeedsTemplatesReadDB(t *testing.T) {
-	pool := testutil.ScratchDB(t, testutil.RealSchema(t)...)
+	pool := testutil.ScratchDB(t, reindexSchema(t)...)
 	seed(t, pool,
-		`INSERT INTO actors (id, name) VALUES (2, 'admin'), (12, 'writer'), (14, 'reader')`,
+		`INSERT INTO actors (id, name) VALUES (1, 'system'), (2, 'admin'), (12, 'writer'), (14, 'reader')`,
 		`UPDATE actors SET created_by = id`,
 		`INSERT INTO admin_permissions (actor_id, resource, action) VALUES
 		    (2, '*', '*'), (12, 'agents', 'write'), (14, 'agents', 'write'), (14, 'templates', 'read')`,
 		`INSERT INTO templates (id, name, kind, content) VALUES
 		    (31, 'secret-welcome', 'welcome', 'secret welcome text'),
-		    (32, 'secret-note', 'welcome-note', 'secret note text')`,
+		    (32, 'secret-note', 'welcome-note', 'secret note text'),
+		    (33, 'too-long', 'welcome-reference', repeat('secret ', 200)),
+		    (34, 'reference', 'welcome-reference', E'---\nslug: instructions/ref\n---\n\nsecret reference for {agent}')`,
 		`SELECT setval(pg_get_serial_sequence('actors', 'id'), 100)`)
 	rt := dbRoutes(pool)
-	rt.Config = config.NewStore()
+	store := config.NewStore()
+	store.Set("note_maximum_size", "1000")
+	rt.Config = store
 	rt.NameChecks = NewNameChecks(nil)
 	rt.Moderator = &countingApprover{}
 	cache := actors.NewCache(pool)
+	rt.Notes = &notes.Service{DB: pool, Config: store, Actors: cache, Memory: &memory.Service{DB: pool, Embedder: embedHook{hook: func([]string) {}}}}
 	rt.Mail = &mail.Service{DB: pool, Actors: cache, Log: logger.New(pool, cache, "")}
 	create := func(id int, name, body string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -79,9 +89,17 @@ func TestActorsCreateTemplateNeedsTemplatesReadDB(t *testing.T) {
 		}
 	}
 
+	if n := count(`SELECT count(*) FROM documents`); n != 0 {
+		t.Errorf("creates without a welcome template saved %d notes", n)
+	}
+
 	// With templates:read the welcome template is applied.
-	if rec := create(14, "reader", `{"name":"welcomed","welcome_template_id":31}`); rec.Code != 200 {
+	rec := create(14, "reader", `{"name":"welcomed","welcome_template_id":31}`)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"welcome_mail_sent":true`) || !strings.Contains(rec.Body.String(), `"warning":"Actor created but welcome template failed: instructions/reference: `) {
 		t.Fatalf("with templates:read: %d %s", rec.Code, rec.Body)
+	}
+	if n := count(`SELECT count(*) FROM documents WHERE namespace = 'welcomed' AND slug = 'instructions/ref' AND content = 'secret reference for welcomed'`); n != 1 {
+		t.Errorf("the reference note was not saved")
 	}
 	if n := count(`SELECT count(*) FROM agent_configuration ac JOIN actors a ON a.id = ac.actor_id
 	    WHERE a.name = 'welcomed' AND ac.startup_instructions = 'secret welcome text'`); n != 1 {

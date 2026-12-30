@@ -17,7 +17,7 @@ import (
 )
 
 // templateKinds are the kinds a template may have.
-var templateKinds = []string{"welcome", "welcome-note"}
+var templateKinds = []string{"welcome", "welcome-note", "welcome-reference"}
 
 // invalidKind is Node's 400 for a kind outside templateKinds: the value as
 // String() wrote it.
@@ -124,6 +124,14 @@ func (rt *Routes) templatesSave(w http.ResponseWriter, r *http.Request) error {
 		}
 		if header, _ := frontmatter.Parse(content); header["subject"] == "" {
 			return httpapi.BadRequest(w, `Welcome templates require a subject in frontmatter (e.g. ---\nsubject: Welcome, {agent}\n---)`)
+		}
+	}
+
+	// Every reference template becomes a note in the same namespace, so each
+	// needs a slug of its own; two without one would collide at signup.
+	if kind == "welcome-reference" && contentIsString {
+		if header, _ := frontmatter.Parse(content); header["slug"] == "" {
+			return httpapi.BadRequest(w, `Welcome-reference templates require a slug in frontmatter (e.g. ---\nslug: instructions/reference\n---)`)
 		}
 	}
 

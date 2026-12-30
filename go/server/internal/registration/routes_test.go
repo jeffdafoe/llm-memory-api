@@ -152,6 +152,7 @@ func (rg *rig) expectPhase3(lockedID int, lockedUsed, wantEmail bool, realm *any
 	for _, kind := range []string{"welcome", "welcome-note"} {
 		rg.mock.ExpectQuery("SELECT content FROM templates WHERE kind").WithArgs(kind).WillReturnRows(pgxmock.NewRows([]string{"content"}))
 	}
+	rg.mock.ExpectQuery("SELECT content FROM templates WHERE kind = 'welcome-reference'").WillReturnRows(pgxmock.NewRows([]string{"content"}))
 }
 
 // expectClaim is actors.ClaimNamespace: the name's folder-move lock
