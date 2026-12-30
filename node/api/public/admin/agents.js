@@ -47,6 +47,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     const costBudgetEditing = ref(false);
     const costBudgetDailyValue = ref('');
     const costBudgetMonthlyValue = ref('');
+    const costBudgetSaving = ref(false);
 
     // Usage history
     const agentUsageHistory = ref([]);
@@ -404,20 +405,57 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     }
 
     async function saveCostBudget() {
+        // Every `await` below lets the page go on, so the user can open another
+        // agent before an answer comes. selectedAgent.value is then that other
+        // agent: remember which one is saved, and check it after each wait.
+        const savedName = selectedAgent.value.agent;
+        function stillSelected() {
+            return selectedAgent.value && selectedAgent.value.agent === savedName;
+        }
+        // Disables the Save button. The editor stays open until the new limits
+        // are here, so that the dialog never shows the old ones after a save.
+        costBudgetSaving.value = true;
         try {
             const daily = costBudgetDailyValue.value === '' ? null : parseFloat(costBudgetDailyValue.value);
             const monthly = costBudgetMonthlyValue.value === '' ? null : parseFloat(costBudgetMonthlyValue.value);
             await api('/admin/agents/update', {
-                agent: selectedAgent.value.agent,
+                agent: savedName,
                 cost_budget_daily: daily,
                 cost_budget_monthly: monthly
             });
-            selectedAgent.value.cost_budget_daily = daily;
-            selectedAgent.value.cost_budget_monthly = monthly;
-            costBudgetEditing.value = false;
-            showToast('Cost budgets updated', 'success');
+            let message = 'Cost budgets updated';
+            let messageType = 'success';
+            if (stillSelected()) {
+                selectedAgent.value.cost_budget_daily = daily;
+                selectedAgent.value.cost_budget_monthly = monthly;
+                // The dialog shows the effective limits, not the budgets. Only
+                // the server can work them out: a blank budget means the
+                // default, and the page does not know the defaults.
+                // This read has its own catch because the budgets are saved by
+                // now: the outer "Failed" would be wrong.
+                try {
+                    const detail = await api('/admin/agents/read', { agent: savedName });
+                    if (stillSelected()) {
+                        selectedAgent.value.effective_daily_limit = detail.effective_daily_limit;
+                        selectedAgent.value.effective_monthly_limit = detail.effective_monthly_limit;
+                    }
+                } catch (err) {
+                    console.error('Failed to read the new limits:', err);
+                    if (stillSelected()) {
+                        message = 'Cost budgets updated, but the new limits could not be loaded. Open the agent again to see them.';
+                        messageType = 'info';
+                    }
+                }
+            }
+            // Another agent's editor may be open by now; leave that one alone.
+            if (stillSelected()) {
+                costBudgetEditing.value = false;
+            }
+            showToast(message, messageType);
         } catch (err) {
             showToast('Failed: ' + err.message, 'error');
+        } finally {
+            costBudgetSaving.value = false;
         }
     }
 
@@ -766,7 +804,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
         hostedRealms,
         loadAgents, viewAgent,
         startEditProfile, onProfileProviderChange, toggleProfileRealm, saveProfile,
-        costBudgetEditing, costBudgetDailyValue, costBudgetMonthlyValue, startEditCostBudget, saveCostBudget,
+        costBudgetEditing, costBudgetDailyValue, costBudgetMonthlyValue, costBudgetSaving, startEditCostBudget, saveCostBudget,
         agentUsageHistory, agentUsageLoading, loadUsageHistory,
         providerRank, providerRankLoading, loadProviderRank,
         callDetail, callDetailLoading, viewCallDetail,

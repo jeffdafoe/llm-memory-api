@@ -194,7 +194,7 @@
                     </div>
                     <div class="dialog-actions" style="margin-top: 8px;">
                         <button class="btn btn-secondary btn-compact" @click="costBudgetEditing = false">Cancel</button>
-                        <button class="btn btn-primary btn-compact" @click="saveCostBudget">Save</button>
+                        <button class="btn btn-primary btn-compact" :disabled="costBudgetSaving" @click="saveCostBudget">Save</button>
                     </div>
                 </div>
                 <!-- Usage history -->
