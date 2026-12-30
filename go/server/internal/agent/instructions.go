@@ -40,6 +40,20 @@ func (in Instructions) Dreams() bool {
 	return m != nil && *m != "" && *m != "none" && *m != "sim-shared"
 }
 
+// HasSavedNotes reports whether the namespace holds a note that somebody
+// chose to keep. The two notes from signup do not count (their slugs are the
+// ones in the default welcome-note and welcome-reference templates), and
+// neither do uploaded conversation logs. Other notes under instructions/ do:
+// memory-sync puts an agent's local memory files there.
+func HasSavedNotes(ctx context.Context, conn db.DB, namespace string) (bool, error) {
+	var saved bool
+	err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM documents
+         WHERE namespace = $1 AND deleted_at IS NULL AND kind <> 'conversation'
+           AND LOWER(slug) NOT IN ('instructions/getting-started', 'instructions/reference'))`,
+		namespace).Scan(&saved)
+	return saved, err
+}
+
 // SaveInstructions sets the agent's startup instructions; nil clears them.
 func SaveInstructions(ctx context.Context, conn db.DB, actorID int, content *string) error {
 	_, err := conn.Exec(ctx, "UPDATE agent_configuration SET startup_instructions = $1 WHERE actor_id = $2", content, actorID)

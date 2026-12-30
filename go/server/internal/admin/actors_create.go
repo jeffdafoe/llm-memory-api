@@ -19,6 +19,7 @@ import (
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/logger"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/notes"
 	"github.com/jeffdafoe/llm-memory-api/go/server/internal/pgbind"
+	"github.com/jeffdafoe/llm-memory-api/go/server/internal/welcome"
 )
 
 // defaultRealm is the realm of an actor whose creator has none.
@@ -395,7 +396,9 @@ func (rt *Routes) templateByID(ctx context.Context, id any, kind string) (frontm
 }
 
 // applyWelcomeTemplate copies a welcome template into the new agent's
-// startup instructions and sends it as mail from system.
+// startup instructions, saves the reference notes that the instructions point
+// at, and sends the template as mail from system. A reference note that fails
+// does not stop the mail.
 func (rt *Routes) applyWelcomeTemplate(ctx context.Context, actorID int, actorName string, templateID any) (bool, error) {
 	header, body, found, err := rt.templateByID(ctx, templateID, "welcome")
 	if err != nil || !found {
@@ -405,11 +408,12 @@ func (rt *Routes) applyWelcomeTemplate(ctx context.Context, actorID int, actorNa
 	if _, err := rt.DB.Exec(ctx, "UPDATE agent_configuration SET startup_instructions = $1 WHERE actor_id = $2", mailBody, actorID); err != nil {
 		return false, err
 	}
+	referenceErr := welcome.SaveReferences(ctx, rt.DB, rt.Notes, actorName, actorID)
 	subject := jsutil.ReplaceAll(header.Get("subject", "Welcome, {agent}"), "{agent}", actorName)
 	if _, err := rt.Mail.Send(ctx, actorName, "system", subject, mailBody, ""); err != nil {
-		return false, err
+		return false, errors.Join(err, referenceErr)
 	}
-	return true, nil
+	return true, referenceErr
 }
 
 // applyWelcomeNoteTemplate saves a welcome-note template as a note in the
