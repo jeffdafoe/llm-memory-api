@@ -49,7 +49,7 @@ func (fx *accountFixture) during(status string, request func()) {
 		defer close(done)
 		request()
 	}()
-	fx.waitForLock()
+	fx.waitForLock("%discussions%")
 	if err := other.Commit(ctx); err != nil {
 		fx.t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestJoinOfDiscussionClosedMeanwhileDB(t *testing.T) {
 				defer close(done)
 				join(fx)
 			}()
-			fx.waitForLock()
+			fx.waitForLock("%chat_message_texts%")
 			if got := fx.participant(60, 2); got != "joined" {
 				t.Errorf("norma is %q before the cancel, want joined", got)
 			}
@@ -192,7 +192,7 @@ func TestTimeoutWaitsForAJoinUnderWayDB(t *testing.T) {
 		defer close(done)
 		fx.want("bob-token", "/discussion/status", `{"discussion_id":60}`, 200, `"status":"waiting"`)
 	}()
-	fx.waitForLock()
+	fx.waitForLock("%discussions%")
 	if err := join.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
