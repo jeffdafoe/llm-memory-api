@@ -25,11 +25,14 @@ type ContentRoutes struct {
 	Chat        *chat.Service
 
 	reindex reindexState
+	// treeLimit replaces maxTreeNotes in tests, when not 0.
+	treeLimit int
 }
 
 // Register adds the routes to the admin mux.
 func (rt *ContentRoutes) Register(mux *httpapi.RawMux) {
 	rt.Handle(mux, "/admin/notes/list", "notes", "read", "notes-list", rt.notesList)
+	rt.Handle(mux, "/admin/notes/tree", "notes", "read", "notes-tree", rt.notesTree)
 	rt.Handle(mux, "/admin/notes/read", "notes", "read", "notes-read", rt.notesRead)
 	rt.Handle(mux, "/admin/notes/save", "notes", "write", "notes-save", rt.notesSave)
 	rt.Handle(mux, "/admin/notes/delete", "notes", "delete", "notes-delete", rt.notesDelete)

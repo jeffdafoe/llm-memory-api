@@ -2764,6 +2764,7 @@ details[open] .summary-chevron { transform: rotate(90deg); }
 
 .tree-chevron { font-size: 10px; width: 1em; text-align: center; transition: transform 150ms ease; }
 .tree-children { margin-left: 4px; }
+.tree-message { padding: 4px 12px 4px 24px; font-size: 12px; color: var(--text-muted); }
 
 .tree-folder-header {
     display: flex;
