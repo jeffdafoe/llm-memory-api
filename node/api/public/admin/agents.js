@@ -37,6 +37,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
     // Edit buttons wait for it: an editor opened before that starts empty, and
     // saving it would replace what the server has.
     const agentDetailLoaded = ref(false);
+    let currentDetailRequest = 0; // goes up when viewAgent starts a load
     const agentProfileEditing = ref(false);
     const agentProfileProvider = ref('');
     const agentProfileModel = ref('');
@@ -298,6 +299,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
         // The dialog can change to another agent during the load, so keep the
         // counts of all agents.
         const savesAtStart = { ...costBudgetSaves };
+        const openAtStart = selectedAgent.value;
         try {
             const data = await api('/admin/agents');
             agents.value = data.agents;
@@ -312,7 +314,9 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
                 // Merge list data onto existing selectedAgent so detail-only fields (configuration, expertise, etc.) survive
                 if (updated) {
                     mergeIntoSelected(updated, savesAtStart[updated.agent]);
-                } else {
+                } else if (selectedAgent.value === openAtStart) {
+                    // The agent is gone. One opened after this load started can
+                    // be new and so not in this answer: leave its dialog open.
                     selectedAgent.value = null;
                 }
             }
@@ -539,7 +543,9 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
             }
         } catch (err) {
             console.error('Failed to load call detail:', err);
-            callDetail.value = null;
+            if (isSelected(name)) {
+                callDetail.value = null;
+            }
         } finally {
             callDetailLoading.value = false;
         }
@@ -621,6 +627,10 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
         agentExpertise.value = [];
         agentInstructions.value = '';
         agentDetailLoaded.value = false;
+        // The name is not enough here: when an agent is closed and opened again,
+        // the first load can answer last, with instructions from before a save.
+        currentDetailRequest++;
+        const request = currentDetailRequest;
         // Fetch full agent detail (includes configuration) and instructions in parallel
         try {
             const [detail, instData] = await Promise.all([
@@ -628,7 +638,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
                 api('/admin/agents/instructions/read', { agent: selectedName })
             ]);
             // Guard against selection changing while requests were in flight
-            if (!isSelected(selectedName)) return;
+            if (request !== currentDetailRequest || !isSelected(selectedName)) return;
             // Merge full detail onto the list item
             mergeIntoSelected(detail, savesAtStart);
             try {
@@ -640,7 +650,7 @@ function useAgents({ api, apiConfirmed, showToast, showConfirm, onEvent, isSuper
             agentDetailLoaded.value = true;
         } catch (err) {
             console.error('Failed to load agent detail:', err);
-            if (isSelected(selectedName)) {
+            if (request === currentDetailRequest && isSelected(selectedName)) {
                 showToast('Could not load all details of ' + selectedName + '. Open it again to edit them.', 'error');
             }
         }
