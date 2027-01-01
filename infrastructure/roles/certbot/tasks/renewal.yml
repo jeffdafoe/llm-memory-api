@@ -35,10 +35,12 @@
 
 # Obtaining the certificate again is how certbot before 2.3 (no "certbot
 # reconfigure") changes a renewal's authenticator.
+# It is a new certificate anyway, so it also gets the curve of main.yml.
 - name: Move those certificates to the nginx authenticator
   command: >
     certbot certonly --nginx
     --non-interactive --force-renewal
+    --key-type ecdsa --elliptic-curve secp384r1
     --cert-name {{ item.item }}
     -d {{ item.item }} -d www.{{ item.item }}
   when: (item.rc | default(1)) == 0
