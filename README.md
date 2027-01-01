@@ -235,8 +235,8 @@ You'll need your own OpenAI API key for embeddings. The [install guide](docs/ins
 
   ```bash
   gh release download vX.Y.Z -R jeffdafoe/llm-memory-api --pattern 'checksums.txt*' --pattern 'mail-send_*_windows_amd64.zip'
-  openssl pkeyutl -verify -pubin -inkey release-ed25519.pub -rawin -in checksums.txt -sigfile checksums.txt.sig
-  openssl pkeyutl -verify -pubin -inkey release-mldsa87.pub -rawin -in checksums.txt -sigfile checksums.txt.mldsa.sig
+  openssl pkeyutl -verify -pubin -inkey release-ed25519.pub -rawin -in checksums.txt -sigfile checksums.txt.sig &&
+  openssl pkeyutl -verify -pubin -inkey release-mldsa87.pub -rawin -in checksums.txt -sigfile checksums.txt.mldsa.sig &&
   sha256sum -c --ignore-missing checksums.txt
   ```
 
@@ -248,7 +248,7 @@ You'll need your own OpenAI API key for embeddings. The [install guide](docs/ins
 
 ### Release keys
 
-Each release has two signatures, and the client tools require both: one by Ed25519 and one by [ML-DSA-87](https://csrc.nist.gov/pubs/fips/204/final), which is made to hold against quantum computers too. Somebody who breaks one of the two algorithms still cannot sign an update. The tools trust two keys of each, built in from [`go/client/internal/selfupdate/`](go/client/internal/selfupdate/):
+Each release has two signatures, and the client tools require both: one by Ed25519 and one by [ML-DSA-87](https://csrc.nist.gov/pubs/fips/204/final), which is designed to resist quantum attacks too. Somebody who breaks one of the two algorithms still cannot sign an update. The tools trust two keys of each, built in from [`go/client/internal/selfupdate/`](go/client/internal/selfupdate/):
 
 | Key | File | Fingerprint |
 |---|---|---|

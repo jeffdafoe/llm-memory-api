@@ -74,7 +74,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 <body>
 <main>
 <h1>Release Keys</h1>
-<p>The client tools of <a href="https://github.com/jeffdafoe/llm-memory-api">llm-memory-api</a> and <a href="https://github.com/jeffdafoe/devsync">devsync</a> install an update only when it has two signatures: one by an Ed25519 key and one by an ML-DSA-87 key shown here. ML-DSA-87 is made to hold against quantum computers too. A backup key signs only when the signing key beside it is lost or stolen. Versions from before the ML-DSA-87 keys check only the Ed25519 signature.</p>
+<p>The client tools of <a href="https://github.com/jeffdafoe/llm-memory-api">llm-memory-api</a> and <a href="https://github.com/jeffdafoe/devsync">devsync</a> install an update only when it has two signatures: one by an Ed25519 key and one by an ML-DSA-87 key shown here. ML-DSA-87 is designed to resist quantum attacks too. A backup key signs only when the signing key beside it is lost or stolen. Versions from before the ML-DSA-87 keys check only the Ed25519 signature.</p>
 <dl>
 {{range .}}<dt>{{.Name}} (<code>{{.File}}</code>)</dt>
 <dd><code>{{.Fingerprint}}</code></dd>

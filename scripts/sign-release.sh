@@ -118,8 +118,8 @@ keys_dir=go/client/internal/selfupdate
 for tool in git go gh openssl sha256sum; do
     command -v "$tool" >/dev/null || die "$tool is not installed"
 done
-# The list is read whole: with grep -q, openssl could fail on a closed pipe.
-grep -q 'ML-DSA-87' <<<"$(openssl list -signature-algorithms 2>/dev/null)" || die "this openssl has no ML-DSA-87; it needs OpenSSL 3.5 or later ($(openssl version))"
+algorithms=$(openssl list -signature-algorithms) || die "openssl cannot list its signature algorithms"
+grep -q 'ML-DSA-87' <<<"$algorithms" || die "this openssl has no ML-DSA-87; it needs OpenSSL 3.5 or later ($(openssl version))"
 repo_root=$(git -C "$script_dir" rev-parse --show-toplevel) || die "$script_dir is not in a git checkout"
 
 work=$(mktemp -d)
@@ -145,13 +145,18 @@ tag_commit() {
 }
 
 # release_state prints the release's draft flag and tag, then one line per
-# file other than the two signatures: "<asset id> <sha256 hex> <name>",
-# sorted. Two equal outputs mean the same draft with the same stored files.
+# file: "<asset id> <sha256 hex> <name>", sorted. Two equal outputs mean the
+# same draft with the same stored files. It is one answer of GitHub, so all
+# of it is from the same moment.
 release_state() {
     gh api "repos/$repo/releases/$release_id" --jq '
         "draft=\(.draft) tag=\(.tag_name)",
-        ([.assets[] | select(.name != "checksums.txt.sig" and .name != "checksums.txt.mldsa.sig")
-            | "\(.id) \(.digest | ltrimstr("sha256:")) \(.name)"] | sort | .[])'
+        (.assets[] | "\(.id) \(.digest | ltrimstr("sha256:")) \(.name)")' | LC_ALL=C sort
+}
+
+# without_signatures drops the two signature files from a release_state.
+without_signatures() {
+    grep -v -e ' checksums\.txt\.sig$' -e ' checksums\.txt\.mldsa\.sig$'
 }
 
 # download_asset writes the stored bytes of asset ID $1 to file $2.
@@ -280,7 +285,9 @@ esac
 # --- 2. checksums.txt describes the draft's files exactly ---
 
 state=$(release_state) || die "could not read release $release_id"
-[ "$(head -n 1 <<<"$state")" = "draft=true tag=$tag" ] || die "release $release_id is no longer a draft for $tag"
+# Signatures from an earlier, interrupted run are replaced in step 7.
+state=$(without_signatures <<<"$state") || die "release $release_id is empty"
+[ "$(grep '^draft=' <<<"$state")" = "draft=true tag=$tag" ] || die "release $release_id is no longer a draft for $tag"
 checksums_line=$(grep ' checksums\.txt$' <<<"$state") || die "the draft has no checksums.txt"
 read -r checksums_id checksums_digest _ <<<"$checksums_line"
 
@@ -290,8 +297,8 @@ download_asset "$checksums_id" "$checksums" || die "could not download checksums
 [ "$(sha256sum <"$checksums" | cut -d' ' -f1)" = "$checksums_digest" ] || die "the downloaded checksums.txt does not match its stored digest"
 
 # GitHub's digests for every stored file except checksums.txt, as
-# "<sha256 hex> <name>". sed with '1d' drops the draft/tag line.
-stored=$(sed '1d' <<<"$state" | awk '$3 != "checksums.txt" { print $2, $3 }' | sort)
+# "<sha256 hex> <name>". sed drops the draft/tag line.
+stored=$(sed '/^draft=/d' <<<"$state" | awk '$3 != "checksums.txt" { print $2, $3 }' | sort)
 # checksums.txt lines are "<sha256 hex>  <name>"; a "*" before the name
 # marks binary mode, and the hex may be upper case.
 listed=$(awk '{ name = $2; sub(/^\*/, "", name); print tolower($1), name }' "$checksums" | sort)
@@ -376,7 +383,7 @@ expected_archives=$(
         done
     done | sort
 )
-draft_archives=$(sed '1d' <<<"$state" | awk '$3 != "checksums.txt" { print $3 }' | sort)
+draft_archives=$(sed '/^draft=/d' <<<"$state" | awk '$3 != "checksums.txt" { print $3 }' | sort)
 if [ "$draft_archives" != "$expected_archives" ]; then
     echo "  archives the release must have, missing from the draft:" >&2
     comm -23 <(echo "$expected_archives") <(echo "$draft_archives") | sed 's/^/    /' >&2
@@ -426,7 +433,7 @@ while read -r -u 3 asset_id digest name; do
         mismatched+=("$name")
     fi
     compared=$((compared + 1))
-done 3< <(sed '1d' <<<"$state")
+done 3< <(sed '/^draft=/d' <<<"$state")
 [ "$compared" -gt 0 ] || die "the draft has no archives"
 [ ${#mismatched[@]} -eq 0 ] || die "CI's binary differs from the local build in: ${mismatched[*]}"
 echo "  all $compared binaries are byte-identical to the local build"
@@ -488,15 +495,10 @@ echo "  uploaded both signatures; the draft's files verify"
 # This narrows the window between the checks and the publish; it cannot
 # close it. A file swapped after this point no longer matches the signed
 # checksums.txt, so the clients refuse it.
-[ "$(release_state)" = "$state" ] || die "release $release_id changed while it was signed (draft flag, tag, or files)"
-# stored_asset prints "<asset id> <sha256 hex>" of the draft's file named $1.
-stored_asset() {
-    gh api "repos/$repo/releases/$release_id" --jq '[.assets[] | select(.name == "'"$1"'") | "\(.id) \(.digest | ltrimstr("sha256:"))"] | join(",")'
-}
-signature_now=$(stored_asset checksums.txt.sig) || die "could not read release $release_id"
-[ "$signature_now" = "$signature_id $(sha256sum <"$signature" | cut -d' ' -f1)" ] || die "checksums.txt.sig in the draft changed after the upload"
-signature_now=$(stored_asset checksums.txt.mldsa.sig) || die "could not read release $release_id"
-[ "$signature_now" = "$mldsa_signature_id $(sha256sum <"$mldsa_signature" | cut -d' ' -f1)" ] || die "checksums.txt.mldsa.sig in the draft changed after the upload"
+expected=$(LC_ALL=C sort <<<"$state
+$signature_id $(sha256sum <"$signature" | cut -d' ' -f1) checksums.txt.sig
+$mldsa_signature_id $(sha256sum <"$mldsa_signature" | cut -d' ' -f1) checksums.txt.mldsa.sig")
+[ "$(release_state)" = "$expected" ] || die "release $release_id changed while it was signed (draft flag, tag, files or signatures)"
 [ "$(tag_commit)" = "$commit" ] || die "tag $tag moved while the release was signed"
 # Step 3 compared the keys with the latest release of that moment.
 latest_now=$(latest_release) || die "could not read the latest release of $repo again"

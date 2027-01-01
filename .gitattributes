@@ -6,3 +6,6 @@
 *.j2 text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+
+# A raw signature, compared byte for byte
+*.sig binary

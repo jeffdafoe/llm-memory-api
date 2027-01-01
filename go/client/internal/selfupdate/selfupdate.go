@@ -9,7 +9,7 @@
 // Before anything is downloaded or replaced, the release's checksums.txt
 // (written by GoReleaser, see .goreleaser.yml) must carry two valid
 // signatures: checksums.txt.sig (Ed25519) and checksums.txt.mldsa.sig
-// (ML-DSA-87, which a quantum computer cannot forge either). Both are
+// (ML-DSA-87, designed to resist quantum attacks too). Both are
 // required, so breaking one of the two algorithms is not enough. Each is
 // made with one of that algorithm's release keys: the signing key, or the
 // backup key that takes over when the signing key is lost or stolen. The
