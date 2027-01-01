@@ -838,7 +838,7 @@ const (
 // hold. An empty one is a key that the maintainer has not given yet.
 const (
     mldsaSigningKeyFingerprint = "m70D0e8fR/2N/cqMffOv+RSdjXxGHfbZjivWhiQd/wA="
-    mldsaBackupKeyFingerprint  = ""
+    mldsaBackupKeyFingerprint  = "PXdBzjZn5l7U/BEb8jM9Mk2o2AAkSKPC3eysvcLCtII="
 )
 
 // This is the release check: CI and release.yml run it, so nothing merges
