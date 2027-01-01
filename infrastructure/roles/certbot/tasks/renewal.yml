@@ -39,6 +39,7 @@
   command: >
     certbot certonly --nginx
     --non-interactive --force-renewal
+    --key-type ecdsa --elliptic-curve secp384r1
     --cert-name {{ item.item }}
     -d {{ item.item }} -d www.{{ item.item }}
   when: (item.rc | default(1)) == 0

@@ -29,11 +29,14 @@
   register: ssl_certs
   loop: "{{ server_name_list }}"
 
+# P-384, because certbot's default, P-256, is deprecated by NIST since
+# 2026-12-30. certbot saves the curve, so renewals keep it.
 - name: Generate SSL certificates
   command: >
     certbot certonly --nginx
     --non-interactive --agree-tos
     --email {{ certbot_email }}
+    --key-type ecdsa --elliptic-curve secp384r1
     --cert-name {{ item.item }}
     -d {{ item.item }} -d www.{{ item.item }}
   when: not item.stat.exists
