@@ -3,13 +3,17 @@
 # sign-release.sh: sign a client release (a v* tag) and publish it.
 #
 # release.yml builds each v* tag into a DRAFT release and cannot publish it.
-# This script, run on Jeff's machine with the release signing key, is how a
-# draft becomes public. The clients' self-update installs only a release
-# whose checksums.txt.sig verifies with one of the public keys built into them
-# (go/client/internal/selfupdate/release-ed25519*.pub: the signing key and the
-# backup key), so a release nobody signed here never reaches a client.
+# This script, run on Jeff's machine with the release signing keys, is how a
+# draft becomes public. The clients' self-update installs only a release with
+# two signatures that verify with the public keys built into them: one by
+# Ed25519 (checksums.txt.sig, release-ed25519*.pub) and one by ML-DSA-87
+# (checksums.txt.mldsa.sig, release-mldsa87*.pub), each by the signing key or
+# the backup key of that algorithm. The files are in
+# go/client/internal/selfupdate. So a release nobody signed here never reaches
+# a client. Clients from before the ML-DSA signature read only the Ed25519 one
+# (LLM-1706).
 #
-# The signature must not vouch for whatever CI produced: a compromised
+# The signatures must not vouch for whatever CI produced: a compromised
 # workflow or CI dependency could build altered binaries and a checksums.txt
 # that matches them. So this script builds every binary itself, from the
 # tagged commit, and signs only if CI's binaries are byte-identical to its
@@ -28,20 +32,21 @@
 #      main, with a matching draft built from it, is refused.
 #   2. checksums.txt lists exactly the draft's other files, each with the
 #      SHA-256 that GitHub reports for the stored file.
-#   3. The private key is one of the approved commit's release keys, and
+#   3. Each private key is one of the approved commit's release keys, and
 #      the clients of the latest published release trust it too. Without
 #      the second check, a release could go out that no installed client
 #      accepts. Every key file of the commit must hold a real key, and
-#      there must be two or more, so that a release always has a backup.
+#      there must be two or more of each algorithm, so that a release
+#      always has a backup.
 #   4. The draft has exactly the archives goreleaser's matrix makes (every
 #      tool for every OS and architecture), each archive holds only what
 #      goreleaser puts in it (scripts/release-archive), and each binary is
 #      byte-identical to a local build of the commit (a clean, temporary
 #      git worktree; the toolchain from go/client/go.mod).
-#   5. Sign the exact bytes of checksums.txt (Ed25519, OpenSSL).
-#   6. Verify the signature with that key's committed public key.
-#   7. Upload checksums.txt.sig to the draft, download both files back and
-#      check they are the ones signed and verified.
+#   5. Sign the exact bytes of checksums.txt with both keys (OpenSSL).
+#   6. Verify each signature with that key's committed public key.
+#   7. Upload both signatures to the draft, download the three files back
+#      and check they are the ones signed and verified.
 #   8. Check again that the release is the same draft, with the same files
 #      and digests, that the tag still names the same commit, and that the
 #      latest published release is still the one of step 3.
@@ -49,18 +54,20 @@
 #      (v1.7.0-rc1) is published as a pre-release, never as latest.
 #
 # Usage:
-#   RELEASE_SIGNING_KEY="C:/path/to/release-ed25519.key" scripts/sign-release.sh [-R owner/repo] vX.Y.Z <commit>
+#   RELEASE_SIGNING_KEY="C:/path/to/release-ed25519.key" RELEASE_SIGNING_KEY_MLDSA="C:/path/to/release-mldsa87.key" \
+#       scripts/sign-release.sh [-R owner/repo] vX.Y.Z <commit>
 #
 # <commit> is the full 40-character ID of the commit approved for release.
-# RELEASE_SIGNING_KEY is the path of the PKCS#8 PEM private key: the signing
-# key or the backup key. The script says which one it is. It only passes the
-# path to openssl; it never prints or copies the key.
+# RELEASE_SIGNING_KEY (Ed25519) and RELEASE_SIGNING_KEY_MLDSA (ML-DSA-87) are
+# the paths of the PKCS#8 PEM private keys: for each, the signing key or the
+# backup key. The script says which one it is. It only passes the paths to
+# openssl; it never prints or copies a key.
 # -R picks another repository, for a test against a scratch repository. The
 # default is jeffdafoe/llm-memory-api.
 #
 # Run it from a checkout of this repository (it adds a temporary worktree
 # there). Needs bash, git, go, gh (logged in, with write access to the
-# repository), sha256sum and OpenSSL 3.0 or later. Go downloads the
+# repository), sha256sum and OpenSSL 3.5 or later. Go downloads the
 # toolchain that go.mod names and the modules (checked against go.sum).
 # Runs in Git Bash on Windows and on Linux. The rebuild takes a minute or
 # two.
@@ -76,7 +83,7 @@ die() {
 }
 
 usage() {
-    echo "usage: RELEASE_SIGNING_KEY=\"<private key file>\" $0 [-R owner/repo] vX.Y.Z <approved commit>" >&2
+    echo "usage: RELEASE_SIGNING_KEY=\"<Ed25519 private key file>\" RELEASE_SIGNING_KEY_MLDSA=\"<ML-DSA-87 private key file>\" $0 [-R owner/repo] vX.Y.Z <approved commit>" >&2
     exit 2
 }
 
@@ -100,6 +107,9 @@ approved_commit=$2
 key=${RELEASE_SIGNING_KEY:-}
 [ -n "$key" ] || die "RELEASE_SIGNING_KEY is not set; set it to the path of the release signing key"
 [ -f "$key" ] || die "RELEASE_SIGNING_KEY names no file: $key"
+mldsa_key=${RELEASE_SIGNING_KEY_MLDSA:-}
+[ -n "$mldsa_key" ] || die "RELEASE_SIGNING_KEY_MLDSA is not set; set it to the path of the ML-DSA-87 release signing key"
+[ -f "$mldsa_key" ] || die "RELEASE_SIGNING_KEY_MLDSA names no file: $mldsa_key"
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # Where the release keys are in a commit of this repository.
@@ -108,6 +118,8 @@ keys_dir=go/client/internal/selfupdate
 for tool in git go gh openssl sha256sum; do
     command -v "$tool" >/dev/null || die "$tool is not installed"
 done
+algorithms=$(openssl list -signature-algorithms) || die "openssl cannot list its signature algorithms"
+grep -q 'ML-DSA-87' <<<"$algorithms" || die "this openssl has no ML-DSA-87; it needs OpenSSL 3.5 or later ($(openssl version))"
 repo_root=$(git -C "$script_dir" rev-parse --show-toplevel) || die "$script_dir is not in a git checkout"
 
 work=$(mktemp -d)
@@ -133,13 +145,18 @@ tag_commit() {
 }
 
 # release_state prints the release's draft flag and tag, then one line per
-# file other than checksums.txt.sig: "<asset id> <sha256 hex> <name>",
-# sorted. Two equal outputs mean the same draft with the same stored files.
+# file: "<asset id> <sha256 hex> <name>", sorted. Two equal outputs mean the
+# same draft with the same stored files. It is one answer of GitHub, so all
+# of it is from the same moment.
 release_state() {
     gh api "repos/$repo/releases/$release_id" --jq '
         "draft=\(.draft) tag=\(.tag_name)",
-        ([.assets[] | select(.name != "checksums.txt.sig")
-            | "\(.id) \(.digest | ltrimstr("sha256:")) \(.name)"] | sort | .[])'
+        (.assets[] | "\(.id) \(.digest | ltrimstr("sha256:")) \(.name)")' | LC_ALL=C sort
+}
+
+# without_signatures drops the two signature files from a release_state.
+without_signatures() {
+    grep -v -e ' checksums\.txt\.sig$' -e ' checksums\.txt\.mldsa\.sig$'
 }
 
 # download_asset writes the stored bytes of asset ID $1 to file $2.
@@ -147,33 +164,84 @@ download_asset() {
     gh api -H "Accept: application/octet-stream" "repos/$repo/releases/assets/$1" >"$2"
 }
 
-# fingerprint prints the fingerprint of an Ed25519 key: its raw 32-byte
-# public key in base64, the form the README and /release-keys use. The
-# arguments name the key for `openssl pkey`. Standard input and error stay
-# connected, so openssl can ask for a passphrase and say what is wrong. The base64 of the DER public key
-# is a fixed 16 characters (they say "Ed25519") and then the fingerprint.
-# Anything else, such as an RSA key or a file that is not a key, fails.
+# fingerprint prints the fingerprint of a key of algorithm $1 (ed25519 or
+# mldsa87), the form the README and /release-keys use. The other arguments
+# name the key for `openssl pkey`. Standard input and error stay connected, so
+# openssl can ask for a passphrase and say what is wrong.
+#
+# The base64 of the DER public key starts with fixed characters that say which
+# algorithm it is. For Ed25519 the fingerprint is the rest: the raw 32-byte
+# key. An ML-DSA-87 key has 2592 bytes, so its fingerprint is the SHA-256 of
+# the DER. Anything else, such as an RSA key, the other algorithm, or a file
+# that is not a key, fails.
 fingerprint() {
-    local der
+    local algorithm=$1 der
+    shift
     der=$(openssl pkey "$@" -pubout -outform DER | base64 | tr -d '\r\n') || return 1
-    [[ $der =~ ^MCowBQYDK2VwAyEA([A-Za-z0-9+/]{43}=)$ ]] || return 1
-    echo "${BASH_REMATCH[1]}"
+    case $algorithm in
+        ed25519)
+            [[ $der =~ ^MCowBQYDK2VwAyEA([A-Za-z0-9+/]{43}=)$ ]] || return 1
+            echo "${BASH_REMATCH[1]}"
+            ;;
+        mldsa87)
+            [[ $der == MIIKMjALBglghkgBZQMEAxMDggoh* && ${#der} -eq 3488 ]] || return 1
+            base64 -d <<<"$der" | openssl dgst -sha256 -binary | base64
+            ;;
+        *) return 1 ;;
+    esac
 }
 
-# release_keys copies the release key files of commit $1 into directory $2
-# and prints "<fingerprint> <file name>" for each; "unusable <file name>" is
-# a file that holds no Ed25519 public key.
+# release_keys copies the release key files of algorithm $1 in commit $2 into
+# directory $3 and prints "<fingerprint> <file name>" for each; "unusable
+# <file name>" is a file that holds no public key of that algorithm.
 release_keys() {
     local path name print
-    mkdir "$2" || return 1
-    git -C "$repo_root" ls-tree --name-only "$1" "$keys_dir/" >"$2/list" || return 1
+    mkdir "$3" || return 1
+    git -C "$repo_root" ls-tree --name-only "$2" "$keys_dir/" >"$3/list" || return 1
     while read -r path; do
         name=${path##*/}
-        [[ $name == release-ed25519*.pub ]] || continue
-        git -C "$repo_root" show "$1:$path" >"$2/$name" </dev/null || return 1
-        print=$(fingerprint -pubin -in "$2/$name" </dev/null 2>/dev/null) || print=unusable
+        [[ $name == release-"$1"*.pub ]] || continue
+        git -C "$repo_root" show "$2:$path" >"$3/$name" </dev/null || return 1
+        print=$(fingerprint "$1" -pubin -in "$3/$name" </dev/null 2>/dev/null) || print=unusable
         echo "$print $name"
-    done <"$2/list"
+    done <"$3/list"
+}
+
+# find_signer checks the release keys of algorithm $1 built into the approved
+# commit, and that the private key file $2, from the variable named $3, is one
+# of them. It prints the keys and sets signer_file and signer.
+find_signer() {
+    local algorithm=$1 key_file=$2 variable=$3 trusted
+    trusted=$(release_keys "$algorithm" "$commit" "$work/keys-$algorithm") || die "could not read the release keys of $commit"
+    [ -n "$trusted" ] || die "$commit has no $algorithm release keys in $keys_dir"
+    echo "  $algorithm release keys built into $tag:"
+    sed 's/^/    /' <<<"$trusted"
+    if grep -q '^unusable ' <<<"$trusted"; then
+        die "a release key file of $commit does not hold an $algorithm public key; clients built from it would miss that key"
+    fi
+    [ "$(cut -d' ' -f1 <<<"$trusted" | sort -u | wc -l)" -ge 2 ] || die "$commit has fewer than two different $algorithm release keys; a lost key could then not be replaced"
+    signer=$(fingerprint "$algorithm" -in "$key_file") || die "$variable does not hold an $algorithm private key that openssl can read: $key_file"
+    signer_file=$(awk -v f="$signer" '$1 == f { print $2; exit }' <<<"$trusted")
+    [ -n "$signer_file" ] || die "$variable is not a release key of $commit; its fingerprint is $signer"
+    echo "  signing with $signer_file, fingerprint $signer"
+}
+
+# check_latest_trusts checks that the clients on the latest release
+# ($latest_tag, $latest_commit) trust the key that find_signer found for
+# algorithm $1.
+check_latest_trusts() {
+    local algorithm=$1 installed
+    installed=$(release_keys "$algorithm" "$latest_commit" "$work/latest-keys-$algorithm") || die "could not read the release keys of $latest_tag"
+    if [ -z "$installed" ]; then
+        echo "  $latest_tag, the latest release, has no $algorithm release keys, so its clients check no $algorithm signature"
+    elif grep -q -F "$signer " <<<"$installed"; then
+        echo "  clients on $latest_tag, the latest release, trust this key"
+    else
+        echo "  $algorithm release keys built into $latest_tag, the latest release:" >&2
+        sed 's/^/    /' <<<"$installed" >&2
+        [ "${HAND_INSTALL_RELEASE:-}" = "$tag" ] || die "clients on $latest_tag do not trust $signer_file, so they would refuse this release; sign it with a key they have"
+        echo "  WARNING: clients on $latest_tag do not trust $signer_file. They refuse $tag, and need an install by hand." >&2
+    fi
 }
 
 # latest_release prints the tag of the latest published release, or nothing
@@ -217,7 +285,9 @@ esac
 # --- 2. checksums.txt describes the draft's files exactly ---
 
 state=$(release_state) || die "could not read release $release_id"
-[ "$(head -n 1 <<<"$state")" = "draft=true tag=$tag" ] || die "release $release_id is no longer a draft for $tag"
+# Signatures from an earlier, interrupted run are replaced in step 7.
+state=$(without_signatures <<<"$state") || die "release $release_id is empty"
+[ "$(grep '^draft=' <<<"$state")" = "draft=true tag=$tag" ] || die "release $release_id is no longer a draft for $tag"
 checksums_line=$(grep ' checksums\.txt$' <<<"$state") || die "the draft has no checksums.txt"
 read -r checksums_id checksums_digest _ <<<"$checksums_line"
 
@@ -227,8 +297,8 @@ download_asset "$checksums_id" "$checksums" || die "could not download checksums
 [ "$(sha256sum <"$checksums" | cut -d' ' -f1)" = "$checksums_digest" ] || die "the downloaded checksums.txt does not match its stored digest"
 
 # GitHub's digests for every stored file except checksums.txt, as
-# "<sha256 hex> <name>". sed with '1d' drops the draft/tag line.
-stored=$(sed '1d' <<<"$state" | awk '$3 != "checksums.txt" { print $2, $3 }' | sort)
+# "<sha256 hex> <name>". sed drops the draft/tag line.
+stored=$(sed '/^draft=/d' <<<"$state" | awk '$3 != "checksums.txt" { print $2, $3 }' | sort)
 # checksums.txt lines are "<sha256 hex>  <name>"; a "*" before the name
 # marks binary mode, and the hex may be upper case.
 listed=$(awk '{ name = $2; sub(/^\*/, "", name); print tolower($1), name }' "$checksums" | sort)
@@ -242,24 +312,10 @@ if [ "$stored" != "$listed" ]; then
 fi
 echo "  checksums.txt lists the draft's $(wc -l <<<"$listed") files with their stored digests"
 
-# --- 3. The private key is one that the clients trust ---
+# --- 3. The private keys are ones that the clients trust ---
 
 # The tagged commit is fetched by its ID from the repository the draft is in.
 git -C "$repo_root" fetch --quiet --no-tags "https://github.com/$repo.git" "$commit" </dev/null || die "could not fetch $commit from $repo"
-
-trusted=$(release_keys "$commit" "$work/keys") || die "could not read the release keys of $commit"
-[ -n "$trusted" ] || die "$commit has no release keys in $keys_dir"
-echo "  release keys built into $tag:"
-sed 's/^/    /' <<<"$trusted"
-if grep -q '^unusable ' <<<"$trusted"; then
-    die "a release key file of $commit does not hold an Ed25519 public key; clients built from it would miss that key"
-fi
-[ "$(cut -d' ' -f1 <<<"$trusted" | sort -u | wc -l)" -ge 2 ] || die "$commit has fewer than two different release keys; a lost key could then not be replaced"
-
-signer=$(fingerprint -in "$key") || die "RELEASE_SIGNING_KEY does not hold an Ed25519 private key that openssl can read: $key"
-signer_file=$(awk -v f="$signer" '$1 == f { print $2; exit }' <<<"$trusted")
-[ -n "$signer_file" ] || die "RELEASE_SIGNING_KEY is not a release key of $commit; its fingerprint is $signer"
-echo "  signing with $signer_file, fingerprint $signer"
 
 # The clients that will read this release run an earlier one, and trust the
 # keys built into that. (A pre-release has to pass too, although no client
@@ -268,22 +324,21 @@ echo "  signing with $signer_file, fingerprint $signer"
 # (README, "Both keys are lost").
 latest_tag=$(latest_release) || die "could not read the latest release of $repo"
 if [ -z "$latest_tag" ]; then
-    echo "  $repo has no published release, so there is no client to compare the key with"
+    echo "  $repo has no published release, so there is no client to compare the keys with"
 else
     latest_commit=$(gh api "repos/$repo/commits/refs/tags/$latest_tag" --jq .sha) || die "could not read the commit of $latest_tag, the latest release"
     git -C "$repo_root" fetch --quiet --no-tags "https://github.com/$repo.git" "$latest_commit" </dev/null || die "could not fetch $latest_commit ($latest_tag) from $repo"
-    installed=$(release_keys "$latest_commit" "$work/latest-keys") || die "could not read the release keys of $latest_tag"
-    if [ -z "$installed" ]; then
-        echo "  $latest_tag, the latest release, has no release keys, so its clients check no signature"
-    elif grep -q -F "$signer " <<<"$installed"; then
-        echo "  clients on $latest_tag, the latest release, trust this key"
-    else
-        echo "  release keys built into $latest_tag, the latest release:" >&2
-        sed 's/^/    /' <<<"$installed" >&2
-        [ "${HAND_INSTALL_RELEASE:-}" = "$tag" ] || die "clients on $latest_tag do not trust $signer_file, so they would refuse this release; sign it with a key they have"
-        echo "  WARNING: clients on $latest_tag do not trust $signer_file. They refuse $tag, and need an install by hand." >&2
-    fi
 fi
+
+find_signer ed25519 "$key" RELEASE_SIGNING_KEY
+[ -z "$latest_tag" ] || check_latest_trusts ed25519
+ed25519_signer="$signer_file, fingerprint $signer"
+ed25519_public=$work/keys-ed25519/$signer_file
+
+find_signer mldsa87 "$mldsa_key" RELEASE_SIGNING_KEY_MLDSA
+[ -z "$latest_tag" ] || check_latest_trusts mldsa87
+mldsa_signer="$signer_file, fingerprint $signer"
+mldsa_public=$work/keys-mldsa87/$signer_file
 
 # --- 4. CI's binaries are byte-identical to a local build ---
 
@@ -328,7 +383,7 @@ expected_archives=$(
         done
     done | sort
 )
-draft_archives=$(sed '1d' <<<"$state" | awk '$3 != "checksums.txt" { print $3 }' | sort)
+draft_archives=$(sed '/^draft=/d' <<<"$state" | awk '$3 != "checksums.txt" { print $3 }' | sort)
 if [ "$draft_archives" != "$expected_archives" ]; then
     echo "  archives the release must have, missing from the draft:" >&2
     comm -23 <(echo "$expected_archives") <(echo "$draft_archives") | sed 's/^/    /' >&2
@@ -378,57 +433,74 @@ while read -r -u 3 asset_id digest name; do
         mismatched+=("$name")
     fi
     compared=$((compared + 1))
-done 3< <(sed '1d' <<<"$state")
+done 3< <(sed '/^draft=/d' <<<"$state")
 [ "$compared" -gt 0 ] || die "the draft has no archives"
 [ ${#mismatched[@]} -eq 0 ] || die "CI's binary differs from the local build in: ${mismatched[*]}"
 echo "  all $compared binaries are byte-identical to the local build"
 
 # --- 5. Sign ---
 
+# -rawin: the signature is over the file's bytes, not over a hash of them,
+# which is what the clients check. ML-DSA gets no context string.
 signature=$work/checksums.txt.sig
-# -rawin: pure Ed25519 over the file's bytes, which is what the clients'
-# ed25519.Verify checks.
-openssl pkeyutl -sign -inkey "$key" -rawin -in "$checksums" -out "$signature" || die "signing failed"
-size=$(wc -c <"$signature" | tr -d ' ')
-[ "$size" -eq 64 ] || die "the signature is $size bytes; an Ed25519 signature is 64"
+mldsa_signature=$work/checksums.txt.mldsa.sig
+openssl pkeyutl -sign -inkey "$key" -rawin -in "$checksums" -out "$signature" || die "signing with the Ed25519 key failed"
+openssl pkeyutl -sign -inkey "$mldsa_key" -rawin -in "$checksums" -out "$mldsa_signature" || die "signing with the ML-DSA-87 key failed"
 
-# --- 6. Verify with the key the clients have ---
+# --- 6. Verify with the keys the clients have ---
 
-public_key=$work/keys/$signer_file
-openssl pkeyutl -verify -pubin -inkey "$public_key" -rawin -in "$checksums" -sigfile "$signature" >/dev/null \
-    || die "the signature does not verify with $signer_file"
-echo "  signed checksums.txt; the signature verifies with $signer_file"
+# check_signatures verifies both signature files, $2 (Ed25519) and $3
+# (ML-DSA-87), over the exact bytes of $1.
+check_signatures() {
+    local size
+    size=$(wc -c <"$2" | tr -d ' ')
+    [ "$size" -eq 64 ] || die "the Ed25519 signature is $size bytes, not 64"
+    size=$(wc -c <"$3" | tr -d ' ')
+    [ "$size" -eq 4627 ] || die "the ML-DSA-87 signature is $size bytes, not 4627"
+    openssl pkeyutl -verify -pubin -inkey "$ed25519_public" -rawin -in "$1" -sigfile "$2" >/dev/null \
+        || die "the Ed25519 signature does not verify with ${ed25519_public##*/}"
+    openssl pkeyutl -verify -pubin -inkey "$mldsa_public" -rawin -in "$1" -sigfile "$3" >/dev/null \
+        || die "the ML-DSA-87 signature does not verify with ${mldsa_public##*/}"
+}
+check_signatures "$checksums" "$signature" "$mldsa_signature"
+echo "  signed checksums.txt; both signatures verify"
 
 # --- 7. Upload, and check what the draft now holds ---
 
-# A checksums.txt.sig from an earlier, interrupted run is replaced.
-old_signatures=$(gh api "repos/$repo/releases/$release_id" --jq '.assets[] | select(.name == "checksums.txt.sig") | .id') \
-    || die "could not read release $release_id"
-for old_id in $old_signatures; do
-    gh api -X DELETE "repos/$repo/releases/assets/$old_id" >/dev/null || die "could not delete the old checksums.txt.sig"
-done
-signature_id=$(gh api -X POST "https://uploads.github.com/repos/$repo/releases/$release_id/assets?name=checksums.txt.sig" \
-    -H "Content-Type: application/octet-stream" --input "$signature" --jq .id) || die "upload of checksums.txt.sig failed"
+# upload_signature puts file $1 into the draft under its own name and prints
+# the new asset's ID. One from an earlier, interrupted run is replaced.
+upload_signature() {
+    local name=${1##*/} old_ids old_id
+    old_ids=$(gh api "repos/$repo/releases/$release_id" --jq '.assets[] | select(.name == "'"$name"'") | .id') || return 1
+    for old_id in $old_ids; do
+        gh api -X DELETE "repos/$repo/releases/assets/$old_id" >/dev/null || return 1
+    done
+    gh api -X POST "https://uploads.github.com/repos/$repo/releases/$release_id/assets?name=$name" \
+        -H "Content-Type: application/octet-stream" --input "$1" --jq .id
+}
+signature_id=$(upload_signature "$signature") || die "upload of checksums.txt.sig failed"
+mldsa_signature_id=$(upload_signature "$mldsa_signature") || die "upload of checksums.txt.mldsa.sig failed"
 
 download_asset "$checksums_id" "$work/checksums.check" || die "could not download checksums.txt back from the draft"
 download_asset "$signature_id" "$work/signature.check" || die "could not download checksums.txt.sig back from the draft"
+download_asset "$mldsa_signature_id" "$work/mldsa-signature.check" || die "could not download checksums.txt.mldsa.sig back from the draft"
 cmp -s "$checksums" "$work/checksums.check" || die "checksums.txt in the draft changed while it was signed"
 cmp -s "$signature" "$work/signature.check" || die "checksums.txt.sig in the draft is not the one uploaded"
-openssl pkeyutl -verify -pubin -inkey "$public_key" -rawin -in "$work/checksums.check" -sigfile "$work/signature.check" >/dev/null \
-    || die "the files in the draft do not verify"
-echo "  uploaded checksums.txt.sig; the draft's files verify"
+cmp -s "$mldsa_signature" "$work/mldsa-signature.check" || die "checksums.txt.mldsa.sig in the draft is not the one uploaded"
+check_signatures "$work/checksums.check" "$work/signature.check" "$work/mldsa-signature.check"
+echo "  uploaded both signatures; the draft's files verify"
 
 # --- 8. Same draft, same files, same commit ---
 
 # This narrows the window between the checks and the publish; it cannot
 # close it. A file swapped after this point no longer matches the signed
 # checksums.txt, so the clients refuse it.
-[ "$(release_state)" = "$state" ] || die "release $release_id changed while it was signed (draft flag, tag, or files)"
-signature_now=$(gh api "repos/$repo/releases/$release_id" --jq '[.assets[] | select(.name == "checksums.txt.sig") | "\(.id) \(.digest | ltrimstr("sha256:"))"] | join(",")') \
-    || die "could not read release $release_id"
-[ "$signature_now" = "$signature_id $(sha256sum <"$signature" | cut -d' ' -f1)" ] || die "checksums.txt.sig in the draft changed after the upload"
+expected=$(LC_ALL=C sort <<<"$state
+$signature_id $(sha256sum <"$signature" | cut -d' ' -f1) checksums.txt.sig
+$mldsa_signature_id $(sha256sum <"$mldsa_signature" | cut -d' ' -f1) checksums.txt.mldsa.sig")
+[ "$(release_state)" = "$expected" ] || die "release $release_id changed while it was signed (draft flag, tag, files or signatures)"
 [ "$(tag_commit)" = "$commit" ] || die "tag $tag moved while the release was signed"
-# Step 3 compared the key with the latest release of that moment.
+# Step 3 compared the keys with the latest release of that moment.
 latest_now=$(latest_release) || die "could not read the latest release of $repo again"
 [ "$latest_now" = "$latest_tag" ] || die "another release was published while this one was signed; run the script again"
 
@@ -451,4 +523,6 @@ if [ "$published" != "draft=false tag=$tag prerelease=$prerelease" ]; then
     echo "sign-release: GitHub accepted the publish, but release $release_id reads as: $published; check it on GitHub" >&2
     exit 1
 fi
-echo "Published $tag (release $release_id), signed with $signer_file, fingerprint $signer."
+echo "Published $tag (release $release_id), signed with:"
+echo "  $ed25519_signer"
+echo "  $mldsa_signer"

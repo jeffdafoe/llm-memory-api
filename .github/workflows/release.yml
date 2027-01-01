@@ -7,8 +7,9 @@ name: Release
 # scripts/sign-release.sh, run on Jeff's machine with a release key (which
 # GitHub never holds), rebuilds every binary from the tagged commit,
 # and only if CI's binaries are byte-identical signs checksums.txt, uploads
-# checksums.txt.sig and publishes the release. The clients' self-update installs only a release
-# whose checksums.txt.sig verifies (LLM-1297), so a stolen token or a
+# the two signatures (checksums.txt.sig, checksums.txt.mldsa.sig) and
+# publishes the release. The clients' self-update installs only a release
+# whose signatures both verify (LLM-1297, LLM-1706), so a stolen token or a
 # compromised workflow cannot ship an update. The published release is the
 # repository's "latest" release, which the clients' self-update and the VPS
 # tools page read. The server has its own release line on server-v* tags
@@ -136,4 +137,4 @@ jobs:
       - name: Leave the release as a draft for signing
         if: steps.existing.outputs.published != 'true'
         run: |
-          echo "::notice::$TAG is a draft. Sign and publish it with: RELEASE_SIGNING_KEY=/path/to/release-ed25519.key scripts/sign-release.sh $TAG <approved commit ID>"
+          echo "::notice::$TAG is a draft. Sign and publish it with: RELEASE_SIGNING_KEY=/path/to/release-ed25519.key RELEASE_SIGNING_KEY_MLDSA=/path/to/release-mldsa87.key scripts/sign-release.sh $TAG <approved commit ID>"

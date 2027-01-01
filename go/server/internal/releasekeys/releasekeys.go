@@ -23,7 +23,9 @@ type key struct {
 	Name string
 	// File is the public key's file name in the repositories.
 	File string
-	// Fingerprint is the raw 32-byte Ed25519 public key in base64.
+	// Fingerprint is, in base64, the raw 32-byte public key for Ed25519, and
+	// the SHA-256 of the DER public key for ML-DSA-87, whose key has 2592
+	// bytes.
 	Fingerprint string
 }
 
@@ -31,8 +33,10 @@ type key struct {
 // (go/client/internal/selfupdate). TestPageMatchesTheKeyFiles compares the
 // two.
 var keys = []key{
-	{"Signing key", "release-ed25519.pub", "K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc="},
-	{"Backup key", "release-ed25519-backup.pub", "ewkcNYKazqLkemunSTVSHL5ESd857a2zEesBQeS+nRM="},
+	{"Ed25519 signing key", "release-ed25519.pub", "K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc="},
+	{"Ed25519 backup key", "release-ed25519-backup.pub", "ewkcNYKazqLkemunSTVSHL5ESd857a2zEesBQeS+nRM="},
+	{"ML-DSA-87 signing key", "release-mldsa87.pub", "m70D0e8fR/2N/cqMffOv+RSdjXxGHfbZjivWhiQd/wA="},
+	{"ML-DSA-87 backup key", "release-mldsa87-backup.pub", "PXdBzjZn5l7U/BEb8jM9Mk2o2AAkSKPC3eysvcLCtII="},
 }
 
 // Register adds GET /release-keys (and HEAD, which the mux answers with GET).
@@ -64,17 +68,20 @@ a { color: var(--link); }
 dt { margin-top: 1rem; font-weight: 600; }
 dd { margin: .25rem 0 0; padding: .5rem .6rem; border: 1px solid var(--line); overflow-wrap: anywhere; }
 code { font-size: .9em; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
 <main>
 <h1>Release Keys</h1>
-<p>The client tools of <a href="https://github.com/jeffdafoe/llm-memory-api">llm-memory-api</a> and <a href="https://github.com/jeffdafoe/devsync">devsync</a> install an update only when one of these Ed25519 keys signed it. The backup key signs only when the signing key is lost or stolen.</p>
+<p>The client tools of <a href="https://github.com/jeffdafoe/llm-memory-api">llm-memory-api</a> and <a href="https://github.com/jeffdafoe/devsync">devsync</a> install an update only when it has two signatures: one by an Ed25519 key and one by an ML-DSA-87 key shown here. ML-DSA-87 is designed to resist quantum attacks too. A backup key signs only when the signing key beside it is lost or stolen. Versions from before the ML-DSA-87 keys check only the Ed25519 signature.</p>
 <dl>
 {{range .}}<dt>{{.Name}} (<code>{{.File}}</code>)</dt>
 <dd><code>{{.Fingerprint}}</code></dd>
 {{end}}</dl>
-<p>To check a key file from either repository, open it: the line between BEGIN and END must be <code>MCowBQYDK2VwAyEA</code> followed by the fingerprint shown here.</p>
+<p>To check an Ed25519 key file from either repository, open it: the line between BEGIN and END must be <code>MCowBQYDK2VwAyEA</code> followed by the fingerprint shown here.</p>
+<p>To check an ML-DSA-87 key file, run this with OpenSSL 3.5 or later. It must print the fingerprint shown here:</p>
+<pre><code>openssl pkey -pubin -in release-mldsa87.pub -outform DER | openssl dgst -sha256 -binary | base64</code></pre>
 </main>
 </body>
 </html>
