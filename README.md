@@ -222,23 +222,25 @@ You'll need your own OpenAI API key for embeddings. The [install guide](docs/ins
 - **Updates:** set `memory_api_release` in `/opt/llm-memory-api/infrastructure/local-secrets.yml` to the new server tag, then run `sudo bash /opt/llm-memory-api/deploy.sh`. The deploy checks out that tag, installs its release, and applies the database migrations the new version adds.
 - **Without a tag**, the install follows `main`, and each deploy installs the latest commit's build (amd64 only). This is how the hosted instance runs.
 - **Every build is verified before it is installed.** CI signs a build provenance attestation for each release file and each per-commit build ([GitHub artifact attestations](https://docs.github.com/en/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds), Sigstore). The deploy installs a pinned [cosign](https://github.com/sigstore/cosign) and refuses any file whose attestation is missing or names another workflow. You can check a file yourself with `gh attestation verify <file> -R jeffdafoe/llm-memory-api`.
-- **Client releases are signed with a key that GitHub never holds** (see [Release keys](#release-keys)). A `vX.Y.Z` tag on a commit on `main` makes `release.yml` build the tools, attest them, and leave the release as a **draft**. The workflow cannot publish it. The maintainer publishes it from the machine that holds the signing key:
+- **Client releases are signed with two keys that GitHub never holds** (see [Release keys](#release-keys)). A `vX.Y.Z` tag on a commit on `main` makes `release.yml` build the tools, attest them, and leave the release as a **draft**. The workflow cannot publish it. The maintainer publishes it from the machine that holds the signing keys:
 
   ```bash
-  RELEASE_SIGNING_KEY="/path/to/release-ed25519.key" scripts/sign-release.sh vX.Y.Z <commit>
+  RELEASE_SIGNING_KEY="/path/to/release-ed25519.key" RELEASE_SIGNING_KEY_MLDSA="/path/to/release-mldsa87.key" \
+      scripts/sign-release.sh vX.Y.Z <commit>
   ```
 
-  `<commit>` is the full ID of the commit the maintainer approved for the release; it comes from the maintainer, not from GitHub. The script works on that one draft, by its release ID. It checks that the tag names the approved commit, that the commit is on `main`, and that `checksums.txt` lists exactly the draft's files with the SHA-256 digests GitHub reports for them. The draft must have every archive goreleaser's matrix makes (each tool for Linux, Windows and macOS on amd64 and arm64) and nothing else, and each archive may hold only the binary, `README.md` and `LICENSE` (the last two identical to the commit's). The key must be one of the release keys built into the approved commit, and the tools of the latest published release must trust it too; the script says which key it is and gives its fingerprint. Then it builds every tool itself from the approved commit, in a clean temporary worktree with the Go toolchain that `go/client/go.mod` names, and stops unless each binary in the draft is byte-identical to its own build. The builds are reproducible because they use `-trimpath`, so the same commit gives the same bytes on Windows and Linux. A compromised workflow or build step therefore cannot get altered binaries signed. A malicious dependency already pinned in `go/client/go.sum` is in both builds, so this check does not catch it; the Dependabot cooldown and the review of dependency updates cover that. The script runs from a checkout of this repository and needs `git`, `go`, `gh` and OpenSSL 3. It signs the exact bytes of `checksums.txt` (Ed25519), verifies the signature with that key's committed public half, uploads `checksums.txt.sig`, and checks again that the draft, its files and the tag are unchanged. Then it publishes the release as latest (a `vX.Y.Z-suffix` tag as a pre-release). It stops before publishing on any error. The tools' self-update refuses a release whose `checksums.txt.sig` is missing or does not verify, so a release that was not signed this way, or a file changed after signing, never reaches a tool through self-update.
+  `<commit>` is the full ID of the commit the maintainer approved for the release; it comes from the maintainer, not from GitHub. The script works on that one draft, by its release ID. It checks that the tag names the approved commit, that the commit is on `main`, and that `checksums.txt` lists exactly the draft's files with the SHA-256 digests GitHub reports for them. The draft must have every archive goreleaser's matrix makes (each tool for Linux, Windows and macOS on amd64 and arm64) and nothing else, and each archive may hold only the binary, `README.md` and `LICENSE` (the last two identical to the commit's). Each key must be one of the release keys built into the approved commit, and the tools of the latest published release must trust it too; the script says which keys they are and gives their fingerprints. Then it builds every tool itself from the approved commit, in a clean temporary worktree with the Go toolchain that `go/client/go.mod` names, and stops unless each binary in the draft is byte-identical to its own build. The builds are reproducible because they use `-trimpath`, so the same commit gives the same bytes on Windows and Linux. A compromised workflow or build step therefore cannot get altered binaries signed. A malicious dependency already pinned in `go/client/go.sum` is in both builds, so this check does not catch it; the Dependabot cooldown and the review of dependency updates cover that. The script runs from a checkout of this repository and needs `git`, `go`, `gh` and OpenSSL 3.5 or later. It signs the exact bytes of `checksums.txt` twice, with Ed25519 (`checksums.txt.sig`) and with ML-DSA-87 (`checksums.txt.mldsa.sig`), verifies each signature with that key's committed public half, uploads both, and checks again that the draft, its files and the tag are unchanged. Then it publishes the release as latest (a `vX.Y.Z-suffix` tag as a pre-release). It stops before publishing on any error. The tools' self-update refuses a release when either signature is missing or does not verify, so a release that was not signed this way, or a file changed after signing, never reaches a tool through self-update.
 
-  To check a download yourself, with a copy of the public key that you got from this repository (not from the release):
+  To check a download yourself, with copies of the public keys that you got from this repository (not from the release):
 
   ```bash
   gh release download vX.Y.Z -R jeffdafoe/llm-memory-api --pattern 'checksums.txt*' --pattern 'mail-send_*_windows_amd64.zip'
   openssl pkeyutl -verify -pubin -inkey release-ed25519.pub -rawin -in checksums.txt -sigfile checksums.txt.sig
+  openssl pkeyutl -verify -pubin -inkey release-mldsa87.pub -rawin -in checksums.txt -sigfile checksums.txt.mldsa.sig
   sha256sum -c --ignore-missing checksums.txt
   ```
 
-  If the release was signed with the backup key, use `release-ed25519-backup.pub`. `openssl` prints `Signature Verified Successfully`, and `sha256sum` prints `OK` for the archive.
+  The ML-DSA-87 check needs OpenSSL 3.5 or later; releases up to v1.11.0 have only the Ed25519 signature. If the release was signed with a backup key, use the `-backup.pub` file. `openssl` prints `Signature Verified Successfully` each time, and `sha256sum` prints `OK` for the archive.
 
   A tool built before signing was added does not check signatures, so its own next update trusts `checksums.txt` alone. Install the first signed release by hand and check it as above; from then on the tool checks every update.
 
@@ -246,16 +248,24 @@ You'll need your own OpenAI API key for embeddings. The [install guide](docs/ins
 
 ### Release keys
 
-The client tools trust two Ed25519 keys, built in from [`go/client/internal/selfupdate/`](go/client/internal/selfupdate/):
+Each release has two signatures, and the client tools require both: one by Ed25519 and one by [ML-DSA-87](https://csrc.nist.gov/pubs/fips/204/final), which is made to hold against quantum computers too. Somebody who breaks one of the two algorithms still cannot sign an update. The tools trust two keys of each, built in from [`go/client/internal/selfupdate/`](go/client/internal/selfupdate/):
 
 | Key | File | Fingerprint |
 |---|---|---|
-| Signing key: signs every release | `release-ed25519.pub` | `K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc=` |
-| Backup key: signs only when the signing key is lost or stolen | `release-ed25519-backup.pub` | `ewkcNYKazqLkemunSTVSHL5ESd857a2zEesBQeS+nRM=` |
+| Ed25519 signing key: signs every release | `release-ed25519.pub` | `K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc=` |
+| Ed25519 backup key: signs only when the signing key is lost or stolen | `release-ed25519-backup.pub` | `ewkcNYKazqLkemunSTVSHL5ESd857a2zEesBQeS+nRM=` |
+| ML-DSA-87 signing key: signs every release | `release-mldsa87.pub` | `m70D0e8fR/2N/cqMffOv+RSdjXxGHfbZjivWhiQd/wA=` |
+| ML-DSA-87 backup key: signs only when the signing key is lost or stolen | `release-mldsa87-backup.pub` | `BACKUP-KEY-NOT-IN-YET` |
 
-A release signed with either key is accepted. [devsync](https://github.com/jeffdafoe/devsync) has the same two keys. The maintainer keeps the private half of the backup key apart from the machine that holds the signing key. GitHub has neither.
+For each algorithm, the signing key and the backup key are equally good. [devsync](https://github.com/jeffdafoe/devsync) has the same four keys. The maintainer keeps the private halves of the backup keys apart from the machine that holds the signing keys. GitHub has none of them.
 
-The fingerprint is the raw public key in base64. To check a key file, open it: the line between BEGIN and END must be `MCowBQYDK2VwAyEA` followed by the fingerprint. The fingerprints are also at [llm-memory.net/release-keys](https://llm-memory.net/release-keys), outside GitHub.
+The fingerprint of an Ed25519 key is the raw public key in base64. To check a key file, open it: the line between BEGIN and END must be `MCowBQYDK2VwAyEA` followed by the fingerprint. An ML-DSA-87 key is too long for that, so its fingerprint is a SHA-256. This prints it (OpenSSL 3.5 or later):
+
+```bash
+openssl pkey -pubin -in release-mldsa87.pub -outform DER | openssl dgst -sha256 -binary | base64
+```
+
+The fingerprints are also at [llm-memory.net/release-keys](https://llm-memory.net/release-keys), outside GitHub.
 
 #### Change or replace a release key
 
@@ -265,7 +275,9 @@ Three facts decide the steps:
 - The update check looks only at the latest release. So each release must be signed with a key that the installed versions already have. `sign-release.sh` refuses a key that the latest release does not have. It cannot see installs older than that.
 - This repository and [devsync](https://github.com/jeffdafoe/devsync) have the same keys. Make each change in both.
 
-The updater and `sign-release.sh` trust every file with a name like `release-ed25519*.pub`. A key change touches the key file, the fingerprints in this README, the self-update's test (`selfupdate_test.go`) and the server's `/release-keys` page (`go/server/internal/releasekeys/`). The tests fail until they all agree. The live page changes only when the server is deployed. Take the fingerprint from the person who made the key, not from the file.
+The steps below are for one key, of either algorithm. Their file names are for Ed25519; for ML-DSA-87 read `release-mldsa87` in each. The other algorithm's key goes on signing as before. If one machine held both signing keys and was lost or broken into, do the steps for both keys in the same release.
+
+The updater and `sign-release.sh` trust every file with a name like `release-ed25519*.pub` or `release-mldsa87*.pub`. A key change touches the key file, the fingerprints in this README, the self-update's test (`selfupdate_test.go`) and the server's `/release-keys` page (`go/server/internal/releasekeys/`). The tests fail until they all agree. The live page changes only when the server is deployed. Take the fingerprint from the person who made the key, not from the file.
 
 **Planned change of the signing key**
 
@@ -300,7 +312,8 @@ The updater and `sign-release.sh` trust every file with a name like `release-ed2
 
 **What this does not solve**
 
-- A stolen key is not revoked. Until an install has the release that drops the key, it still accepts what the thief signs.
+- A stolen key is not revoked. Until an install has the release that drops the key, it still accepts that key's signature.
+- Tools from before the ML-DSA-87 signature (up to v1.11.0) check only the Ed25519 one. Each release keeps it, so they can still update.
 - Tools from before the backup key was added trust only the signing key `K3Q1…`. If that key is lost, they need an install by hand. If it is stolen, they accept what the thief signs until someone installs a newer version by hand.
 - An install that skips the release with the new key refuses later releases that only the new key signed. It needs one more release signed with the backup key, or an install by hand.
 

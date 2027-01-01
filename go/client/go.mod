@@ -1,6 +1,7 @@
 module github.com/jeffdafoe/llm-memory-api/go/client
 
-go 1.26.0
+// crypto/mldsa (the self-update) is new in Go 1.27.
+go 1.27.0
 
 toolchain go1.27.5
 

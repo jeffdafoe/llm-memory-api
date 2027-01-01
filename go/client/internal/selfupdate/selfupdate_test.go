@@ -3,7 +3,7 @@ package selfupdate
 // These tests run the update against a fake GitHub: an httptest server (a
 // real HTTP server on a random local port, started and stopped by the
 // test) that serves the "latest release" API response, the release archive
-// checksums.txt and checksums.txt.sig. The package-level seams in
+// checksums.txt and its two signatures. The package-level seams in
 // selfupdate.go point the code at that server, stub out the final binary
 // swap, so the test binary on disk is never touched, and replace the
 // release keys with throwaway keys that each test generates.
@@ -16,6 +16,7 @@ import (
     "crypto/ecdsa"
     "crypto/ed25519"
     "crypto/elliptic"
+    "crypto/mldsa"
     "crypto/rand"
     "crypto/sha256"
     "crypto/x509"
@@ -66,8 +67,12 @@ type fakeRelease struct {
     // bytes that are served. The default signs those bytes with that key: a
     // validly signed release.
     signature func(trusted ed25519.PrivateKey, checksums []byte) []byte
-    // signedByBackup signs checksums.txt with the backup key instead.
+    // signedByBackup signs checksums.txt with the backup keys instead.
     signedByBackup bool
+    // The same three for checksums.txt.mldsa.sig, the ML-DSA-87 signature.
+    omitMLDSASignature   bool
+    mldsaSignatureStatus int
+    mldsaSignature       func(trusted *mldsa.PrivateKey, checksums []byte) []byte
 }
 
 // replaceCall records what the update tried to install.
@@ -87,6 +92,8 @@ type fakeGitHub struct {
     // signingKey and backupKey are the two keys the updater trusts in this
     // test.
     signingKey, backupKey ed25519.PrivateKey
+    // mldsaSigningKey and mldsaBackupKey are the same for ML-DSA-87.
+    mldsaSigningKey, mldsaBackupKey *mldsa.PrivateKey
 }
 
 // newSigningKey generates a throwaway Ed25519 key pair and returns the
@@ -105,6 +112,29 @@ func newSigningKey(t *testing.T) (ed25519.PrivateKey, []byte) {
     return private, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
 }
 
+// newMLDSAKey does the same for ML-DSA, with the format of release-mldsa87.pub.
+func newMLDSAKey(t *testing.T, params mldsa.Parameters) (*mldsa.PrivateKey, []byte) {
+    t.Helper()
+    private, err := mldsa.GenerateKey(params)
+    if err != nil {
+        t.Fatal(err)
+    }
+    der, err := x509.MarshalPKIXPublicKey(private.PublicKey())
+    if err != nil {
+        t.Fatal(err)
+    }
+    return private, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+}
+
+// signMLDSA signs as `openssl pkeyutl -sign -rawin` does: no context string.
+func signMLDSA(key *mldsa.PrivateKey, message []byte) []byte {
+    signature, err := key.Sign(nil, message, &mldsa.Options{})
+    if err != nil {
+        panic(err)
+    }
+    return signature
+}
+
 // startFakeGitHub serves release under archiveName and points the package
 // seams at it. The t.Cleanup calls restore the seams after the test, like
 // a tearDown().
@@ -117,7 +147,7 @@ func startFakeGitHub(t *testing.T, archiveName string, release fakeRelease) *fak
     t.Cleanup(server.Close)
     fake.url = server.URL
 
-    // The updater trusts these two keys for the length of the test.
+    // The updater trusts these keys for the length of the test.
     trustedKey, trustedKeyPEM := newSigningKey(t)
     var backupKeyPEM []byte
     fake.backupKey, backupKeyPEM = newSigningKey(t)
@@ -131,11 +161,26 @@ func startFakeGitHub(t *testing.T, archiveName string, release fakeRelease) *fak
         signature = ed25519.Sign(trustedKey, release.checksums)
     }
 
+    var mldsaKeyPEM, mldsaBackupKeyPEM []byte
+    fake.mldsaSigningKey, mldsaKeyPEM = newMLDSAKey(t, mldsa.MLDSA87())
+    fake.mldsaBackupKey, mldsaBackupKeyPEM = newMLDSAKey(t, mldsa.MLDSA87())
+    var mldsaSignature []byte
+    if release.mldsaSignature != nil {
+        mldsaSignature = release.mldsaSignature(fake.mldsaSigningKey, release.checksums)
+    } else if release.signedByBackup {
+        mldsaSignature = signMLDSA(fake.mldsaBackupKey, release.checksums)
+    } else {
+        mldsaSignature = signMLDSA(fake.mldsaSigningKey, release.checksums)
+    }
+
     assets := []asset{{Name: archiveName, BrowserDownloadURL: server.URL + "/download/" + archiveName}}
     if release.checksums != nil {
         assets = append(assets, asset{Name: checksumsAssetName, BrowserDownloadURL: server.URL + "/download/" + checksumsAssetName})
         if !release.omitSignature {
             assets = append(assets, asset{Name: signatureAssetName, BrowserDownloadURL: server.URL + "/download/" + signatureAssetName})
+        }
+        if !release.omitMLDSASignature {
+            assets = append(assets, asset{Name: mldsaSignatureAssetName, BrowserDownloadURL: server.URL + "/download/" + mldsaSignatureAssetName})
         }
     }
 
@@ -172,15 +217,23 @@ func startFakeGitHub(t *testing.T, archiveName string, release fakeRelease) *fak
         }
         w.Write(signature)
     })
+    mux.HandleFunc("/download/"+mldsaSignatureAssetName, func(w http.ResponseWriter, r *http.Request) {
+        if release.mldsaSignatureStatus != 0 {
+            w.WriteHeader(release.mldsaSignatureStatus)
+            return
+        }
+        w.Write(mldsaSignature)
+    })
 
-    savedBase, savedReplace, savedOutput, savedVersion, savedKeys := apiBaseURL, replaceExecutable, output, Version, releaseKeys
+    savedBase, savedReplace, savedOutput, savedVersion, savedKeys, savedMLDSAKeys := apiBaseURL, replaceExecutable, output, Version, releaseKeys, mldsaReleaseKeys
     t.Cleanup(func() {
-        apiBaseURL, replaceExecutable, output, Version, releaseKeys = savedBase, savedReplace, savedOutput, savedVersion, savedKeys
+        apiBaseURL, replaceExecutable, output, Version, releaseKeys, mldsaReleaseKeys = savedBase, savedReplace, savedOutput, savedVersion, savedKeys, savedMLDSAKeys
     })
     apiBaseURL = server.URL
     output = &fake.out
     Version = testOldVersion
     releaseKeys = []releaseKey{{"signing.pub", trustedKeyPEM}, {"backup.pub", backupKeyPEM}}
+    mldsaReleaseKeys = []releaseKey{{"mldsa-signing.pub", mldsaKeyPEM}, {"mldsa-backup.pub", mldsaBackupKeyPEM}}
     replaceExecutable = func(binaryName string, data []byte) error {
         fake.replaced = &replaceCall{binaryName: binaryName, data: data}
         return nil
@@ -635,7 +688,141 @@ func TestCheckRejectsWhenNoKeyIsUsable(t *testing.T) {
     }
 }
 
-// The fingerprints of the release keys: the raw 32-byte public key in
+// --- Check against the second signature (checksums.txt.mldsa.sig) ---
+
+// In each case the Ed25519 signature is good, so only the ML-DSA check can
+// refuse the release. This is somebody who can forge Ed25519.
+func TestCheckRejectsWithoutAGoodMLDSASignature(t *testing.T) {
+    otherKey, _ := newMLDSAKey(t, mldsa.MLDSA87())
+    smallerKey, _ := newMLDSAKey(t, mldsa.MLDSA65())
+    tests := []struct {
+        label  string
+        change func(release *fakeRelease)
+        reason string
+    }{
+        {"no such file", func(r *fakeRelease) { r.omitMLDSASignature = true }, "has no checksums.txt.mldsa.sig (its second signature is missing)"},
+        {"unreadable", func(r *fakeRelease) { r.mldsaSignatureStatus = http.StatusNotFound }, "download checksums.txt.mldsa.sig returned 404"},
+        {"another key", func(r *fakeRelease) {
+            r.mldsaSignature = func(_ *mldsa.PrivateKey, checksums []byte) []byte { return signMLDSA(otherKey, checksums) }
+        }, "checksums.txt.mldsa.sig does not verify checksums.txt with any release key this version trusts"},
+        {"another release", func(r *fakeRelease) {
+            r.mldsaSignature = func(trusted *mldsa.PrivateKey, checksums []byte) []byte {
+                return signMLDSA(trusted, append([]byte("x"), checksums...))
+            }
+        }, "checksums.txt.mldsa.sig does not verify"},
+        {"made with a context string", func(r *fakeRelease) {
+            r.mldsaSignature = func(trusted *mldsa.PrivateKey, checksums []byte) []byte {
+                signature, err := trusted.Sign(nil, checksums, &mldsa.Options{Context: "other"})
+                if err != nil {
+                    panic(err)
+                }
+                return signature
+            }
+        }, "checksums.txt.mldsa.sig does not verify"},
+        {"one bit changed", func(r *fakeRelease) {
+            r.mldsaSignature = func(trusted *mldsa.PrivateKey, checksums []byte) []byte {
+                signature := signMLDSA(trusted, checksums)
+                signature[100] ^= 1
+                return signature
+            }
+        }, "checksums.txt.mldsa.sig does not verify"},
+        {"ML-DSA-65", func(r *fakeRelease) {
+            r.mldsaSignature = func(_ *mldsa.PrivateKey, checksums []byte) []byte { return signMLDSA(smallerKey, checksums) }
+        }, "checksums.txt.mldsa.sig is 3309 bytes; an ML-DSA-87 signature is 4627"},
+        {"empty", func(r *fakeRelease) {
+            r.mldsaSignature = func(*mldsa.PrivateKey, []byte) []byte { return nil }
+        }, "checksums.txt.mldsa.sig is 0 bytes"},
+        {"over the size cap", func(r *fakeRelease) {
+            r.mldsaSignature = func(trusted *mldsa.PrivateKey, checksums []byte) []byte {
+                return bytes.Repeat(signMLDSA(trusted, checksums), 2)
+            }
+        }, "checksums.txt.mldsa.sig is larger than 8192 bytes"},
+    }
+    for _, tc := range tests {
+        t.Run(tc.label, func(t *testing.T) {
+            archiveName, release := signedRelease(t)
+            tc.change(&release)
+            fake := startFakeGitHub(t, archiveName, release)
+
+            Check(testBinary)
+
+            assertNotReplaced(t, fake, tc.reason)
+            assertNoArchiveRequest(t, fake)
+        })
+    }
+}
+
+// One lost key of the two algorithms: its backup signs beside the other
+// algorithm's signing key.
+func TestCheckInstallsReleaseSignedByOneBackupKey(t *testing.T) {
+    archiveName, release := signedRelease(t)
+    fake := startFakeGitHub(t, archiveName, release)
+    if err := verifyChecksumsMLDSASignature(release.checksums, signMLDSA(fake.mldsaBackupKey, release.checksums)); err != nil {
+        t.Error(err)
+    }
+    // The fake release itself: Ed25519 by the backup, ML-DSA by the signing key.
+    release.signedByBackup = true
+    release.mldsaSignature = signMLDSA
+    fake = startFakeGitHub(t, archiveName, release)
+
+    Check(testBinary)
+
+    if fake.replaced == nil {
+        t.Fatalf("binary was not replaced; output:\n%s", &fake.out)
+    }
+}
+
+// A damaged ML-DSA key file is never trusted and does not stop the other
+// key; with no usable one nothing is installed, although Ed25519 is good.
+func TestCheckWithUnusableMLDSAKeyFiles(t *testing.T) {
+    bad := releaseKey{"bad.pub", []byte("NOT A KEY\n")}
+    archiveName, release := signedRelease(t)
+
+    fake := startFakeGitHub(t, archiveName, release)
+    mldsaReleaseKeys = []releaseKey{bad, mldsaReleaseKeys[0]}
+    Check(testBinary)
+    if fake.replaced == nil {
+        t.Errorf("one bad file: binary was not replaced; output:\n%s", &fake.out)
+    }
+
+    for label, keys := range map[string][]releaseKey{"only a bad file": {bad}, "no files": {}} {
+        fake = startFakeGitHub(t, archiveName, release)
+        mldsaReleaseKeys = keys
+        Check(testBinary)
+        t.Log(label)
+        assertNotReplaced(t, fake, "this build has no usable release key for checksums.txt.mldsa.sig")
+        assertNoArchiveRequest(t, fake)
+    }
+}
+
+// scripts/sign-release.sh signs with OpenSSL, so what OpenSSL writes must be
+// what this package reads. The files are from OpenSSL 4.1 and a throwaway key:
+//
+//    openssl genpkey -algorithm ML-DSA-87 -out throwaway.key
+//    openssl pkey -in throwaway.key -pubout -out openssl-mldsa87.pub
+//    openssl pkeyutl -sign -inkey throwaway.key -rawin -in openssl-checksums.txt -out openssl-checksums.txt.mldsa.sig
+func TestVerifyMLDSASignatureMadeByOpenSSL(t *testing.T) {
+    read := func(name string) []byte {
+        data, err := os.ReadFile("testdata/" + name)
+        if err != nil {
+            t.Fatal(err)
+        }
+        return data
+    }
+    saved := mldsaReleaseKeys
+    t.Cleanup(func() { mldsaReleaseKeys = saved })
+    mldsaReleaseKeys = []releaseKey{{"openssl-mldsa87.pub", read("openssl-mldsa87.pub")}}
+    checksums, signature := read("openssl-checksums.txt"), read("openssl-checksums.txt.mldsa.sig")
+
+    if err := verifyChecksumsMLDSASignature(checksums, signature); err != nil {
+        t.Error(err)
+    }
+    if err := verifyChecksumsMLDSASignature(append(checksums, '\n'), signature); err == nil {
+        t.Error("the signature was accepted for other bytes")
+    }
+}
+
+// The fingerprints of the Ed25519 keys: the raw 32-byte public key in
 // base64. They are written here a second time on purpose. A key file that
 // changes without a change here fails the test below.
 //
@@ -644,6 +831,14 @@ func TestCheckRejectsWhenNoKeyIsUsable(t *testing.T) {
 const (
     signingKeyFingerprint = "K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc="
     backupKeyFingerprint  = "ewkcNYKazqLkemunSTVSHL5ESd857a2zEesBQeS+nRM="
+)
+
+// The fingerprints of the ML-DSA-87 keys: the SHA-256 of the public key in
+// DER form, in base64, because the key itself has 2592 bytes. The same rules
+// hold. An empty one is a key that the maintainer has not given yet.
+const (
+    mldsaSigningKeyFingerprint = "m70D0e8fR/2N/cqMffOv+RSdjXxGHfbZjivWhiQd/wA="
+    mldsaBackupKeyFingerprint  = ""
 )
 
 // This is the release check: CI and release.yml run it, so nothing merges
@@ -697,6 +892,74 @@ func TestReleaseKeysAreTheRealOnes(t *testing.T) {
         }
         if n := bytes.Count(readme, []byte("| `"+key.file+"` |")); n != 1 {
             t.Errorf("README.md has %d table rows for %s, want 1", n, key.file)
+        }
+    }
+}
+
+// The same check for the ML-DSA-87 keys.
+func TestMLDSAReleaseKeysAreTheRealOnes(t *testing.T) {
+    want := map[string]string{
+        "release-mldsa87.pub":        mldsaSigningKeyFingerprint,
+        "release-mldsa87-backup.pub": mldsaBackupKeyFingerprint,
+    }
+    readme, err := os.ReadFile("../../../../README.md")
+    if err != nil {
+        t.Fatal(err)
+    }
+    if len(mldsaReleaseKeys) != len(want) {
+        t.Errorf("the trust set has %d keys, want %d", len(mldsaReleaseKeys), len(want))
+    }
+    seen := map[string]bool{}
+    for _, key := range mldsaReleaseKeys {
+        fingerprint, known := want[key.file]
+        if !known {
+            t.Errorf("%s is trusted, but this test does not name it", key.file)
+            continue
+        }
+        if fingerprint == "" {
+            t.Errorf("%s: the real key is not in yet. Put its public half in the file, and the fingerprint the maintainer gives in this test, the README and the server's /release-keys page", key.file)
+            continue
+        }
+        if seen[fingerprint] {
+            t.Errorf("%s: the same key twice; the backup must be another key", key.file)
+        }
+        seen[fingerprint] = true
+        public, err := parseMLDSAReleasePublicKey(key.pem)
+        if err != nil {
+            t.Errorf("%s: %v", key.file, err)
+            continue
+        }
+        der, err := x509.MarshalPKIXPublicKey(public)
+        if err != nil {
+            t.Fatal(err)
+        }
+        sum := sha256.Sum256(der)
+        if got := base64.StdEncoding.EncodeToString(sum[:]); got != fingerprint {
+            t.Errorf("%s holds the key %s, want %s", key.file, got, fingerprint)
+        }
+        // The whole file is compared, so nothing else can hide in it.
+        if !bytes.Equal(key.pem, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})) {
+            t.Errorf("%s holds more than its key", key.file)
+        }
+        if row := "| `" + key.file + "` | `" + fingerprint + "` |"; !bytes.Contains(readme, []byte(row)) {
+            t.Errorf("README.md has no table row with %s", row)
+        }
+        if n := bytes.Count(readme, []byte("| `"+key.file+"` |")); n != 1 {
+            t.Errorf("README.md has %d table rows for %s, want 1", n, key.file)
+        }
+    }
+}
+
+func TestParseMLDSAReleasePublicKeyRejectsOtherKeys(t *testing.T) {
+    _, ed25519PEM := newSigningKey(t)
+    _, mldsa65PEM := newMLDSAKey(t, mldsa.MLDSA65())
+    for want, data := range map[string][]byte{
+        "not a PEM public key":                  []byte("m70D0e8fR/2N"),
+        "ed25519.PublicKey, not an ML-DSA-87":   ed25519PEM,
+        "an ML-DSA-65 key, not an ML-DSA-87 key": mldsa65PEM,
+    } {
+        if _, err := parseMLDSAReleasePublicKey(data); err == nil || !strings.Contains(err.Error(), want) {
+            t.Errorf("got %v; want an error containing %q", err, want)
         }
     }
 }
@@ -919,7 +1182,7 @@ func runDownload(t *testing.T, format string, archive []byte, truncate bool) (*f
         checksums:       checksumsFile(map[string]string{archiveName: sha256Hex(archive)}),
         truncateArchive: truncate,
     })
-    err := downloadAndReplace(testBinary, fake.url+"/download/"+archiveName, archiveName, fake.url+"/download/"+checksumsAssetName, fake.url+"/download/"+signatureAssetName)
+    err := downloadAndReplace(testBinary, fake.url+"/download/"+archiveName, archiveName, fake.url+"/download/"+checksumsAssetName, fake.url+"/download/"+signatureAssetName, fake.url+"/download/"+mldsaSignatureAssetName)
     return fake, err
 }
 

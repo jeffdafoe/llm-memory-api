@@ -1,6 +1,9 @@
 package releasekeys
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,7 +30,7 @@ func get(t *testing.T, method string) *httptest.ResponseRecorder {
 // in the way the page tells a reader to compare them. This fails while the
 // backup key is still a placeholder.
 func TestPageMatchesTheKeyFiles(t *testing.T) {
-	files, err := filepath.Glob(keyFilesDir + "/release-ed25519*.pub")
+	files, err := filepath.Glob(keyFilesDir + "/release-*.pub")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,14 +54,32 @@ func TestPageMatchesTheKeyFiles(t *testing.T) {
 			t.Error(err)
 			continue
 		}
-		want := "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA" + k.Fingerprint + "\n-----END PUBLIC KEY-----\n"
-		if k.Fingerprint == "" || string(data) != want {
+		if k.Fingerprint == "" || fileFingerprint(k.File, data) != k.Fingerprint {
 			t.Errorf("%s: the page says %q, the file holds:\n%s", k.File, k.Fingerprint, data)
 		}
 		if !strings.Contains(body, "<code>"+k.Fingerprint+"</code>") {
 			t.Errorf("the page does not show the fingerprint of %s", k.File)
 		}
 	}
+}
+
+// fileFingerprint works out a key file's fingerprint the way the page tells a
+// reader to, or returns "" when the file does not have the expected form.
+func fileFingerprint(name string, data []byte) string {
+	if strings.HasPrefix(name, "release-ed25519") {
+		line, ok := strings.CutPrefix(string(data), "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA")
+		line, ended := strings.CutSuffix(line, "\n-----END PUBLIC KEY-----\n")
+		if !ok || !ended {
+			return ""
+		}
+		return line
+	}
+	block, rest := pem.Decode(data)
+	if block == nil || len(rest) > 0 {
+		return ""
+	}
+	sum := sha256.Sum256(block.Bytes)
+	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
 func TestPageHeaders(t *testing.T) {
